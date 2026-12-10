@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=KyoteiMania
+Comment=Previous-day trifecta prediction (4 boats, main line, confidence). No betting function.
+TryExec=/usr/bin/kyoteimania
+Exec=/usr/bin/kyoteimania
+Icon=share/images/kyoteimania.png
+Terminal=false
+Categories=Utility;
+StartupNotify=false
