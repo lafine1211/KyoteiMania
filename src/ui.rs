@@ -98,6 +98,8 @@ pub const DIM: u16 = rgb(130, 130, 130);
 /// 画面下の操作の案内。小さい文字でも読めるよう、DIM より明るくする。
 pub const FOOT: u16 = rgb(205, 205, 205);
 pub const HI: u16 = rgb(255, 210, 0);
+/// ★の色(通常、グレー)。ボックス向きの目安(b1)のレースだけ、黄色(HI)にする。
+pub const STAR: u16 = rgb(170, 170, 170);
 pub const SEL: u16 = rgb(30, 60, 110);
 pub const BAR: u16 = rgb(40, 40, 40);
 pub const RED: u16 = rgb(230, 60, 60);

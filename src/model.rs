@@ -128,6 +128,33 @@ pub struct Prediction {
     pub p_line: f64,
     pub p_box: f64,
     pub star: u8,
+    /// 勝ちやすさ(1着の確率)の上位4艇が4艇と同じで、順位の入れ替わりが大きい。ボックス向きの目安(検証中)。
+    pub b1: bool,
+}
+
+/// 順位の入れ替わりの合計が、この値以上なら b1。
+pub const B1_MIN_DIST: u32 = 4;
+
+/// 1着の確率の上位4艇が3着以内の確率の上位4艇と同じか(agree)と、6艇の順位の差の合計(dist)。
+/// 順位は確率の大きい順、同じなら艇番の小さい順。
+pub fn agreement(perms: &[[usize; 3]], p: &[f64], top3: &[f64; 6]) -> (bool, u32) {
+    let mut w1 = [0.0f64; 6];
+    for (i, c) in perms.iter().enumerate() {
+        w1[c[0]] += p[i];
+    }
+    let ranks = |v: &[f64; 6]| {
+        let mut o: Vec<usize> = (0..6).collect();
+        o.sort_by(|&a, &b| v[b].partial_cmp(&v[a]).unwrap().then(a.cmp(&b)));
+        let mut r = [0usize; 6];
+        for (k, &j) in o.iter().enumerate() {
+            r[j] = k;
+        }
+        r
+    };
+    let (r1, r3) = (ranks(&w1), ranks(top3));
+    let agree = (0..6).all(|j| (r1[j] < 4) == (r3[j] < 4));
+    let dist = (0..6).map(|j| r1[j].abs_diff(r3[j]) as u32).sum();
+    (agree, dist)
 }
 
 pub fn predict(pr: &Params, perms: &[[usize; 3]], x: &[[f64; NF]; 6]) -> Prediction {
@@ -181,7 +208,9 @@ pub fn select(pr: &Params, perms: &[[usize; 3]], mut p: Vec<f64>, scratched: &[u
     let line: Vec<usize> = inside[..6.min(inside.len())].to_vec();
     let p_line: f64 = line.iter().map(|&i| p[i]).sum();
     let star = 1 + pr.cuts.iter().filter(|&&c| c <= p_line).count() as u8;
-    Prediction { p, top3, four, line, p_line, p_box, star }
+    let (agree, dist) = agreement(perms, &p, &top3);
+    let b1 = scratched.is_empty() && agree && dist >= B1_MIN_DIST;
+    Prediction { p, top3, four, line, p_line, p_box, star, b1 }
 }
 
 /// Return (in 100-yen units) of buying every combo in `bets` for 100 yen each, given the race result.
@@ -206,4 +235,53 @@ pub fn settle(perms: &[[usize; 3]], bets: &[usize], r: &crate::data::RaceResult)
 /// Combos inside the four boats.
 pub fn box_combos(perms: &[[usize; 3]], four: &[usize]) -> Vec<usize> {
     (0..perms.len()).filter(|&i| perms[i].iter().all(|j| four.contains(j))).collect()
+}
+
+#[cfg(test)]
+mod b1_tests {
+    use super::*;
+
+    /// 別の実装(Python)で計算した値と同じになることを確かめる。入力は 3 つの重みから作った確率。
+    fn case(e: [[f64; 6]; 3]) -> (bool, u32) {
+        let perms = perms();
+        let s: Vec<f64> = e.iter().map(|x| x.iter().sum()).collect();
+        let p: Vec<f64> = perms
+            .iter()
+            .map(|&[a, b, c]| e[0][a] / s[0] * e[1][b] / (s[1] - e[1][a]) * e[2][c] / (s[2] - e[2][a] - e[2][b]))
+            .collect();
+        let mut top3 = [0.0; 6];
+        for (i, c) in perms.iter().enumerate() {
+            for &j in c {
+                top3[j] += p[i];
+            }
+        }
+        agreement(&perms, &p, &top3)
+    }
+
+    #[test]
+    fn agreement_matches_the_reference() {
+        let same = [2.0, 1.5, 1.0, 0.5, 0.2, 0.1];
+        assert_eq!(case([same, same, same]), (true, 0));
+        assert_eq!(case([[1.0; 6]; 3]), (true, 0));
+        assert_eq!(
+            case([[3.0, 0.5, 0.4, 0.3, 1.0, 0.2], [1.0, 0.9, 0.8, 0.7, 0.6, 0.5], [0.5, 0.6, 1.8, 1.7, 0.4, 0.3]]),
+            (false, 8)
+        );
+        assert_eq!(
+            case([[0.2, 0.3, 2.5, 0.4, 0.5, 0.6], [0.9, 1.1, 1.0, 2.4, 0.5, 0.4], [0.3, 0.9, 1.2, 1.0, 1.1, 2.0]]),
+            (false, 6)
+        );
+        assert_eq!(
+            case([[2.1, 0.3, 1.7, 0.9, 2.7, 0.3], [2.1, 2.6, 0.8, 2.7, 2.6, 0.2], [2.2, 0.1, 1.6, 1.4, 0.7, 1.0]]),
+            (true, 4)
+        );
+        assert_eq!(
+            case([[1.2, 2.4, 1.0, 1.9, 1.6, 0.4], [2.3, 2.5, 1.5, 1.2, 2.8, 1.2], [2.7, 1.3, 1.2, 1.1, 0.3, 0.9]]),
+            (true, 6)
+        );
+        assert_eq!(
+            case([[2.6, 0.2, 0.5, 2.8, 2.5, 0.8], [1.1, 0.2, 0.5, 0.1, 1.8, 1.9], [0.5, 2.5, 1.5, 1.8, 2.0, 0.7]]),
+            (true, 10)
+        );
+    }
 }

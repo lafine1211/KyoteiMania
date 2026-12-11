@@ -496,7 +496,7 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                     t.draw(fb, 32.0, yf, &it.race.deadline, 13.0, FG);
                     match &it.pred {
                         Some(p) => {
-                            t.draw(fb, 72.0, yf, &stars(p.star), 12.0, HI);
+                            t.draw(fb, 72.0, yf, &stars(p.star), 12.0, if p.b1 { HI } else { STAR });
                             for (k, &b) in p.four.iter().enumerate() {
                                 boat_badge(fb, t, 140 + k as i32 * 16, y + 2, b as u32 + 1, 13);
                             }
@@ -621,7 +621,7 @@ fn draw_detail(fb: &mut Fb, t: &Text, app: &App, ymd: &str, it: &Item, res: Opti
     }
     // right: star, line or box
     let x0 = 124.0;
-    t.draw(fb, x0, 17.0, &stars(p.star), 14.0, HI);
+    t.draw(fb, x0, 17.0, &stars(p.star), 14.0, if p.b1 { HI } else { STAR });
     if mark {
         t.draw_right(fb, fb.w as f32 - 4.0, 17.0, "印", 13.0, HI);
     }
@@ -691,6 +691,15 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "のめり込みの相談は、公的な相談窓口へ。".into(),
             "中止・欠場は公式の発表をご覧ください。".into(),
             "欠場の艇を含む買い目と中止のレースは返還。".into(),
+        ],
+        vec![
+            "黄色の★: ボックス向きの目安".into(),
+            "3着以内に入りやすい4艇が、1着になりやすい".into(),
+            "上位4艇と同じで、順位の入れ替わりが大きい".into(),
+            "レースです。過去の集計では、ボックスの".into(),
+            "回収率が4ポイントほど高めでした。".into(),
+            "それでも100%には届きません。".into(),
+            "この目安は今も検証中です。".into(),
         ],
     ];
     let page = &pages[app.help_page.min(pages.len() - 1)];
