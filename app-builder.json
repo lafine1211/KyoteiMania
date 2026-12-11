@@ -1,6 +1,6 @@
 {
   "package_name": "kyoteimania",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "app_name": "KyoteiMania",
   "bin_name": "kyoteimania",
   "description": "Previous-day trifecta prediction for Japanese boat racing",
