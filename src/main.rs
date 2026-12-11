@@ -370,8 +370,15 @@ fn header(fb: &mut Fb, t: &Text, app: &App, title: &str) {
     t.draw_right(fb, x - 6.0, 1.0, &snd, 12.0, DIM);
 }
 
+/// 画面下の操作の案内。13 px で描き、幅に収まらない長さのときだけ縮める。
 fn footer(fb: &mut Fb, t: &Text, s: &str) {
-    t.draw(fb, 2.0, fb.h as f32 - 14.0, s, 11.0, DIM);
+    let avail = fb.w as f32 - 4.0;
+    let mut size = 13.0_f32;
+    let w = t.width(s, size);
+    if w > avail {
+        size = (size * avail / w).max(9.0);
+    }
+    t.draw(fb, 2.0, fb.h as f32 - (size + 3.0), s, size, FOOT);
 }
 
 fn star_stat<'a>(pr: &'a Params, star: u8) -> Option<&'a model::StarStat> {

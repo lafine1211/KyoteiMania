@@ -95,6 +95,8 @@ pub fn unpack(c: u16) -> (f32, f32, f32) {
 pub const BG: u16 = rgb(0, 0, 0);
 pub const FG: u16 = rgb(235, 235, 235);
 pub const DIM: u16 = rgb(130, 130, 130);
+/// 画面下の操作の案内。小さい文字でも読めるよう、DIM より明るくする。
+pub const FOOT: u16 = rgb(205, 205, 205);
 pub const HI: u16 = rgb(255, 210, 0);
 pub const SEL: u16 = rgb(30, 60, 110);
 pub const BAR: u16 = rgb(40, 40, 40);
