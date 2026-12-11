@@ -453,7 +453,7 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                     }
                 }
                 let s5 = format!("★×{n5}"); // number of ★5 races at this venue
-                t.draw(fb, 180.0, yf, &s5, 13.0, if n5 > 0 { HI } else { DIM });
+                t.draw(fb, 180.0, yf, &s5, 13.0, if n5 > 0 { STAR } else { DIM });
                 let marked = its.iter().filter(|it| app.marks.contains(&race_key(&ymd, &it.race))).count();
                 if marked > 0 {
                     t.draw_right(fb, fb.w as f32 - 4.0, yf, &format!("印{marked}"), 13.0, HI);
@@ -661,6 +661,9 @@ fn draw_detail(fb: &mut Fb, t: &Text, app: &App, ymd: &str, it: &Item, res: Opti
     footer(fb, t, "B本線/ボックス S印 Z←C→前後 Esc戻る H説明");
 }
 
+/// 説明の画面のページ数(draw_help の pages と同じ数にする)。
+const HELP_PAGES: usize = 4;
+
 fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
     header(fb, t, app, "説明");
     let pages: Vec<Vec<String>> = vec![
@@ -702,6 +705,7 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "この目安は今も検証中です。".into(),
         ],
     ];
+    debug_assert_eq!(pages.len(), HELP_PAGES);
     let page = &pages[app.help_page.min(pages.len() - 1)];
     for (i, l) in page.iter().enumerate() {
         t.draw(fb, 6.0, 20.0 + i as f32 * 17.0, l, 13.0, FG);
@@ -816,7 +820,7 @@ fn main() {
                 (_, KEY_R) => refresh.store(true, Ordering::SeqCst),
                 (Screen::Help, KEY_ESC | KEY_BACKSPACE | KEY_H) => app.screen = app.back,
                 (Screen::Help, KEY_LEFT | KEY_Z) => app.help_page = app.help_page.saturating_sub(1),
-                (Screen::Help, KEY_RIGHT | KEY_C) => app.help_page = (app.help_page + 1).min(2),
+                (Screen::Help, KEY_RIGHT | KEY_C) => app.help_page = (app.help_page + 1).min(HELP_PAGES - 1),
                 (s, KEY_H) => {
                     app.back = s;
                     app.screen = Screen::Help;
