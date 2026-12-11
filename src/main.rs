@@ -380,7 +380,7 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                     );
                     footer(fb, t, &line);
                 }
-                _ => footer(fb, t, "↑↓ Enter選択 T日の切替 H説明 M音 Q終了"),
+                _ => footer(fb, t, "F↑X↓ Enter選択 T日の切替 H説明 M音 Q終了"),
             }
         }
         Screen::Races | Screen::Detail => {
@@ -430,7 +430,7 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                         t.draw_right(fb, fb.w as f32 - 4.0, yf, &fmt_left(left), 13.0, c);
                     }
                 }
-                footer(fb, t, "↑↓ Enter詳細 S印(締切の知らせ) T日の切替 Esc戻る");
+                footer(fb, t, "F↑X↓ Enter詳細 S印(締切の知らせ) T日の切替 Esc戻る");
             } else if let Some(it) = its.get(app.race_sel) {
                 let res = day.results.as_ref().and_then(|m| m.get(&(it.race.venue, it.race.rno)));
                 draw_detail(fb, t, app, &ymd, it, res, sod, pr, perms, vname);
@@ -506,7 +506,7 @@ fn draw_detail(fb: &mut Fb, t: &Text, app: &App, ymd: &str, it: &Item, res: Opti
     let adjusted = it.pred.as_ref().map(|p| if scr.is_empty() { p.clone() } else { model::select(pr, perms, p.p.clone(), &scr) });
     let Some(p) = &adjusted else {
         t.draw(fb, 8.0, 60.0, "このレースは番組表を読めなかったため予想がありません", 12.0, FG);
-        footer(fb, t, "Esc戻る ←→前後");
+        footer(fb, t, "Esc戻る Z←C→前後");
         return;
     };
     // left: six boats
@@ -570,7 +570,7 @@ fn draw_detail(fb: &mut Fb, t: &Text, app: &App, ymd: &str, it: &Item, res: Opti
         "欠場の艇を除いて予想し直しました(★は目安)".to_string()
     };
     t.draw(fb, 2.0, 124.0, &format!("{}  {}", r.name, note), 11.0, DIM);
-    footer(fb, t, "B本線/ボックス S印 ←→前後 Esc戻る H説明");
+    footer(fb, t, "B本線/ボックス S印 Z←C→前後 Esc戻る H説明");
 }
 
 fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
@@ -608,7 +608,7 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
     for (i, l) in page.iter().enumerate() {
         t.draw(fb, 6.0, 20.0 + i as f32 * 17.0, l, 13.0, FG);
     }
-    footer(fb, t, &format!("←→ ページ {}/{}  Esc戻る", app.help_page + 1, pages.len()));
+    footer(fb, t, &format!("Z←C→ ページ {}/{}  Esc戻る", app.help_page + 1, pages.len()));
 }
 
 fn check_alerts(app: &mut App, store: &Store) {
@@ -717,16 +717,16 @@ fn main() {
                 }
                 (_, KEY_R) => refresh.store(true, Ordering::SeqCst),
                 (Screen::Help, KEY_ESC | KEY_BACKSPACE | KEY_H) => app.screen = app.back,
-                (Screen::Help, KEY_LEFT | KEY_COMMA) => app.help_page = app.help_page.saturating_sub(1),
-                (Screen::Help, KEY_RIGHT | KEY_SLASH) => app.help_page = (app.help_page + 1).min(2),
+                (Screen::Help, KEY_LEFT | KEY_Z) => app.help_page = app.help_page.saturating_sub(1),
+                (Screen::Help, KEY_RIGHT | KEY_C) => app.help_page = (app.help_page + 1).min(2),
                 (s, KEY_H) => {
                     app.back = s;
                     app.screen = Screen::Help;
                     app.help_page = 0;
                 }
                 (Screen::Venues, KEY_ESC | KEY_BACKSPACE) => STOP.store(true, Ordering::SeqCst),
-                (Screen::Venues, KEY_UP | KEY_SEMICOLON) => app.venue_sel = app.venue_sel.saturating_sub(1),
-                (Screen::Venues, KEY_DOWN | KEY_DOT) => app.venue_sel += 1,
+                (Screen::Venues, KEY_UP | KEY_F) => app.venue_sel = app.venue_sel.saturating_sub(1),
+                (Screen::Venues, KEY_DOWN | KEY_X) => app.venue_sel += 1,
                 (Screen::Venues, KEY_ENTER) => {
                     app.screen = Screen::Races;
                     app.scroll = 0;
@@ -782,12 +782,12 @@ fn main() {
                     app.screen = Screen::Venues;
                     app.scroll = 0;
                 }
-                (Screen::Races, KEY_UP | KEY_SEMICOLON) => app.race_sel = app.race_sel.saturating_sub(1),
-                (Screen::Races, KEY_DOWN | KEY_DOT) => app.race_sel += 1,
+                (Screen::Races, KEY_UP | KEY_F) => app.race_sel = app.race_sel.saturating_sub(1),
+                (Screen::Races, KEY_DOWN | KEY_X) => app.race_sel += 1,
                 (Screen::Races, KEY_ENTER) => app.screen = Screen::Detail,
                 (Screen::Detail, KEY_ESC | KEY_BACKSPACE) => app.screen = Screen::Races,
-                (Screen::Detail, KEY_LEFT | KEY_COMMA | KEY_UP | KEY_SEMICOLON) => app.race_sel = app.race_sel.saturating_sub(1),
-                (Screen::Detail, KEY_RIGHT | KEY_SLASH | KEY_DOWN | KEY_DOT) => app.race_sel += 1,
+                (Screen::Detail, KEY_LEFT | KEY_Z | KEY_UP | KEY_F) => app.race_sel = app.race_sel.saturating_sub(1),
+                (Screen::Detail, KEY_RIGHT | KEY_C | KEY_DOWN | KEY_X) => app.race_sel += 1,
                 (Screen::Detail, KEY_B) => app.show_box = !app.show_box,
                 (Screen::Detail, 2..=7) => {
                     let j = (k - 2) as usize; // KEY_1 = 2 .. KEY_6 = 7
