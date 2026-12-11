@@ -32,6 +32,8 @@ struct Item {
 #[allow(dead_code)]
 struct Day {
     ymd: String,
+    prog: Vec<u8>,      // program file, kept to rebuild when a newer table arrives
+    table_asof: String, // table used for the predictions ("" = none)
     items: Vec<Item>,
     results: Option<HashMap<(u32, u32), data::RaceResult>>,
 }
@@ -61,7 +63,9 @@ fn load_fan(name: &str) -> Result<HashMap<u32, Racer>, String> {
             // remove older periods: only the file in force is kept
             if let Ok(rd) = std::fs::read_dir(&dir) {
                 for e in rd.flatten() {
-                    let _ = std::fs::remove_file(e.path());
+                    if e.path().extension().map(|x| x == "lzh").unwrap_or(false) {
+                        let _ = std::fs::remove_file(e.path());
+                    }
                 }
             }
             let _ = std::fs::write(&path, &b);
@@ -71,17 +75,58 @@ fn load_fan(name: &str) -> Result<HashMap<u32, Racer>, String> {
     Ok(data::parse_fan(&data::unlzh(&bytes)?))
 }
 
-fn build_day(ymd: &str, prog_lzh: &[u8], fan: &HashMap<u32, Racer>, pr: &Params, perms: &[[usize; 3]]) -> Result<Day, String> {
+fn build_day(ymd: &str, prog_lzh: &[u8], fan: &HashMap<u32, Racer>, table: Option<&data::Table>, pr: &Params, perms: &[[usize; 3]]) -> Result<Day, String> {
     let text = data::sjis(&data::unlzh(prog_lzh)?);
     let races = data::parse_program(&text);
     let items = races
         .into_iter()
         .map(|race| {
-            let pred = model::features(&race, fan).map(|x| model::predict(pr, perms, &x));
+            let pred = model::features(&race, fan, ymd, table).map(|x| model::predict(pr, perms, &x));
             Item { race, pred }
         })
         .collect();
-    Ok(Day { ymd: ymd.to_string(), items, results: None })
+    let table_asof = table.map(|t| t.asof.clone()).unwrap_or_default();
+    Ok(Day { ymd: ymd.to_string(), prog: prog_lzh.to_vec(), table_asof, items, results: None })
+}
+
+/// Grades and racer x venue counts: the newest two tables, kept on the SD card (one write per day).
+struct Tables {
+    list: Vec<data::Table>, // newest first
+}
+
+impl Tables {
+    fn dir() -> std::path::PathBuf {
+        fan_cache_dir().join("table")
+    }
+    fn load() -> Tables {
+        let mut list: Vec<data::Table> = ["new.json.gz", "old.json.gz"]
+            .iter()
+            .filter_map(|f| std::fs::read(Self::dir().join(f)).ok())
+            .filter_map(|b| data::parse_table(&b).ok())
+            .collect();
+        list.sort_by(|a, b| b.asof.cmp(&a.asof));
+        Tables { list }
+    }
+    fn newest(&self) -> &str {
+        self.list.first().map(|t| t.asof.as_str()).unwrap_or("")
+    }
+    /// The newest table with only results from before `ymd`.
+    fn pick(&self, ymd: &str) -> Option<&data::Table> {
+        self.list.iter().find(|t| t.asof.as_str() < ymd)
+    }
+    fn add(&mut self, gz: &[u8]) -> Result<bool, String> {
+        let t = data::parse_table(gz)?;
+        if t.asof.as_str() <= self.newest() {
+            return Ok(false);
+        }
+        let dir = Self::dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::rename(dir.join("new.json.gz"), dir.join("old.json.gz"));
+        let _ = std::fs::write(dir.join("new.json.gz"), gz);
+        self.list.insert(0, t);
+        self.list.truncate(2);
+        Ok(true)
+    }
 }
 
 fn add_days(ymd: &str, n: i64) -> String {
@@ -113,6 +158,8 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
     let pr = model::params();
     let perms = model::perms();
     let mut fans: HashMap<String, HashMap<u32, Racer>> = HashMap::new();
+    let mut tables = Tables::load();
+    let mut table_try: (String, u32, Option<Instant>) = (String::new(), 0, None); // day, tries, last
     loop {
         if STOP.load(Ordering::SeqCst) {
             return;
@@ -120,6 +167,40 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
         let manual = refresh.swap(false, Ordering::SeqCst);
         let (today, sod) = jst_now();
         let yesterday = add_days(&today, -1);
+        // table: wanted when it does not count yesterday yet; 30 minutes apart, 6 tries a day
+        if table_try.0 != today {
+            table_try = (today.clone(), 0, None);
+        }
+        if tables.newest() < yesterday.as_str()
+            && (manual || (table_try.1 < 6 && table_try.2.map(|t| t.elapsed() >= Duration::from_secs(1800)).unwrap_or(true)))
+        {
+            let got = data::fetch(data::TABLE_URL).and_then(|b| tables.add(&b));
+            if !matches!(got, Ok(true)) {
+                table_try.1 += 1;
+                table_try.2 = Some(Instant::now());
+            }
+            // rebuild days whose predictions used an older table than the one now in force
+            let stale: Vec<(String, Vec<u8>)> = {
+                let st = store.lock().unwrap();
+                st.days
+                    .values()
+                    .filter(|d| tables.pick(&d.ymd).map(|t| t.asof.as_str()).unwrap_or("") != d.table_asof)
+                    .map(|d| (d.ymd.clone(), d.prog.clone()))
+                    .collect()
+            };
+            for (ymd, prog) in stale {
+                let fname = data::fan_for(&ymd);
+                if let Some(fan) = fans.get(&fname) {
+                    if let Ok(mut day) = build_day(&ymd, &prog, fan, tables.pick(&ymd), &pr, &perms) {
+                        let mut st = store.lock().unwrap();
+                        if let Some(old) = st.days.get_mut(&ymd) {
+                            day.results = old.results.take();
+                            *old = day;
+                        }
+                    }
+                }
+            }
+        }
         let mut want = vec![today.clone(), yesterday.clone()];
         if sod >= 17 * 3600 {
             want.push(add_days(&today, 1));
@@ -147,7 +228,7 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
                     fans.insert(fname.clone(), load_fan(&fname)?);
                 }
                 let b = data::fetch(&data::program_url(&ymd))?;
-                build_day(&ymd, &b, &fans[&fname], &pr, &perms)
+                build_day(&ymd, &b, &fans[&fname], tables.pick(&ymd), &pr, &perms)
             })();
             let mut st = store.lock().unwrap();
             match res {
@@ -577,14 +658,14 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
     header(fb, t, app, "説明");
     let pages: Vec<Vec<String>> = vec![
         vec![
-            "前日の番組表と期別成績だけで3連単を予想します。".into(),
+            "前日までの情報で3連単を予想します。".into(),
+            "番組表・期別成績・グレード・選手の場ごとの成績".into(),
             "展示・気象・オッズは使いません。".into(),
             "4艇: 3着以内に入る確率の高い4艇".into(),
             "本線: 4艇の中で確率の高い6点".into(),
             "★: 本線が当たる見込みの5段階".into(),
             "場の一覧の★×N: その場の★5のレースの数".into(),
             "T: 今日・明日・昨日。昨日は結果と的中を表示".into(),
-            "投票の機能はありません。購入は20歳以上。".into(),
         ],
         {
             let mut v = vec![format!("過去の成績(学習 {})", pr.train), "★  本線的中 回収率 ボックス的中 回収率".into()];
@@ -596,6 +677,7 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             v
         },
         vec![
+            "投票の機能はありません。購入は20歳以上。".into(),
             "どの買い方も回収率は100%に届きません。".into(),
             "続けて買うと、平均では損をします。".into(),
             "予想は参考です。無理のない範囲で。".into(),

@@ -244,3 +244,46 @@ pub fn parse_results(text: &str) -> HashMap<(u32, u32), RaceResult> {
     }
     out
 }
+
+/// Daily table published with the app's GitHub releases: meeting grades and racer x venue counts.
+pub const TABLE_URL: &str = "https://github.com/lafine1211/KyoteiMania/releases/download/data/kyoteimania-data.json.gz";
+
+#[derive(serde::Deserialize, Default, Clone)]
+pub struct Table {
+    /// Last day whose results are counted (YYYYMMDD).
+    pub asof: String,
+    /// "YYYYMMDD-JJ" -> SG, G1, G2, G3, Lady, Venus, Rookie, Takumi, Ippan.
+    pub grades: HashMap<String, String>,
+    /// racer -> [finishes, top 3, wins], all venues.
+    pub a: HashMap<String, [u32; 3]>,
+    /// "racer-venue" -> [finishes, top 3, wins].
+    pub v: HashMap<String, [u32; 3]>,
+}
+
+pub fn parse_table(gz: &[u8]) -> Result<Table, String> {
+    let mut s = String::new();
+    flate2::read::GzDecoder::new(gz).read_to_string(&mut s).map_err(|e| format!("table: {e}"))?;
+    let t: Table = serde_json::from_str(&s).map_err(|e| format!("table: {e}"))?;
+    if t.asof.len() != 8 {
+        return Err("table: asof".into());
+    }
+    Ok(t)
+}
+
+impl Table {
+    pub fn grade(&self, ymd: &str, venue: u32) -> &str {
+        self.grades.get(&format!("{ymd}-{venue:02}")).map(|s| s.as_str()).unwrap_or("Ippan")
+    }
+    /// Affinity features (same as data/affinity_table.py feats in the research code).
+    pub fn affinity(&self, toban: u32, venue: u32) -> [f64; 3] {
+        let a = self.a.get(&toban.to_string()).copied().unwrap_or([0; 3]);
+        let v = self.v.get(&format!("{toban}-{venue}")).copied().unwrap_or([0; 3]);
+        let (an, at, aw) = (a[0] as f64, a[1] as f64, a[2] as f64);
+        let (vn, vt, vw) = (v[0] as f64, v[1] as f64, v[2] as f64);
+        let at3 = (at + 10.0 * 0.5) / (an + 10.0);
+        let aw1 = (aw + 10.0 / 6.0) / (an + 10.0);
+        let vt3 = (vt + 5.0 * at3) / (vn + 5.0);
+        let vw1 = (vw + 5.0 * aw1) / (vn + 5.0);
+        [(vt3 - at3) * 10.0, (vw1 - aw1) * 10.0, vn.min(60.0) / 10.0]
+    }
+}

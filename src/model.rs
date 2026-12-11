@@ -1,9 +1,9 @@
 //! Previous-day trifecta model: stage-wise conditional logits for 1st, 2nd and 3rd place.
-use crate::data::{Race, Racer};
+use crate::data::{Race, Racer, Table};
 use serde::Deserialize;
 use std::collections::HashMap;
 
-pub const NF: usize = 59;
+pub const NF: usize = 71;
 const LANE_W: [f64; 6] = [0.55, 0.14, 0.12, 0.11, 0.05, 0.02];
 const LANE_P2: [f64; 6] = [0.72, 0.38, 0.33, 0.30, 0.17, 0.10];
 
@@ -64,13 +64,20 @@ fn truthy(x: Option<f64>) -> Option<f64> {
 }
 
 /// Feature rows for the six boats (the order the weights were trained with).
-pub fn features(race: &Race, fan: &HashMap<u32, Racer>) -> Option<[[f64; NF]; 6]> {
+/// `table`: grades and counts from days before `ymd` (None: plain meeting, no history).
+pub fn features(race: &Race, fan: &HashMap<u32, Racer>, ymd: &str, table: Option<&Table>) -> Option<[[f64; NF]; 6]> {
     if !race.complete() {
         return None;
     }
     let boats: Vec<_> = race.boats.iter().map(|b| b.clone().unwrap()).collect();
     let mnw = boats.iter().map(|b| b.nw).sum::<f64>() / 6.0;
     let rc = rclass(&race.name);
+    let empty = Table::default();
+    let tb = table.unwrap_or(&empty);
+    let gr = tb.grade(ymd, race.venue);
+    let top = gr == "SG" || gr == "G1";
+    let women = gr == "Lady" || gr == "Venus";
+    let rookie = gr == "Rookie";
     let mut rows = [[0.0; NF]; 6];
     for (j, v) in boats.iter().enumerate() {
         let q = fan.get(&v.toban);
@@ -102,6 +109,10 @@ pub fn features(race: &Race, fan: &HashMap<u32, Racer>) -> Option<[[f64; NF]; 6]
             r.push(b(j == 0 && rc == m));
         }
         r.extend([b(j == 0 && race.rno <= 4), b(j == 0 && race.rno >= 11), b(j == 0) * v.nw, b(j == 0) * cw * 10.0, b(j == 1) * cw * 10.0]);
+        let dn = v.nw - mnw;
+        r.extend([b(j == 0 && top), b(j == 0 && gr == "G2"), b(j == 0 && gr == "G3"), b(j == 0 && women), b(j == 0 && rookie), b(j == 0 && gr == "Takumi")]);
+        r.extend([b(top) * dn, b(women) * dn, b(rookie) * dn]);
+        r.extend(tb.affinity(v.toban, race.venue));
         rows[j].copy_from_slice(&r);
     }
     Some(rows)
