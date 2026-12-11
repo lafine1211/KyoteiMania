@@ -240,7 +240,7 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
                     let ent = st.tries.entry(ymd.clone()).or_insert((0, None));
                     ent.0 += 1;
                     ent.1 = Some(Instant::now());
-                    st.message = if ymd == today { format!("取得できません: {}", e.chars().take(30).collect::<String>()) } else { String::new() };
+                    st.message = if ymd == today { if e.is_ascii() { format!("取得できません: {}", e.chars().take(30).collect::<String>()) } else { e.chars().take(30).collect::<String>() } } else { String::new() };
                 }
             }
         }

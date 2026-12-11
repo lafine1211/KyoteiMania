@@ -33,9 +33,23 @@ pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
         .output()
         .map_err(|e| format!("curl: {e}"))?;
     if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().chars().take(80).collect());
+        return Err(fetch_error(out.status.code(), &String::from_utf8_lossy(&out.stderr)));
     }
     Ok(out.stdout)
+}
+
+/// What the screen says when curl fails (one line, 30 characters or fewer). The cause the person can act on comes
+/// first: with Wi-Fi down curl only said "curl: (6) Could not resolve host", cut to 30 characters.
+pub fn fetch_error(code: Option<i32>, stderr: &str) -> String {
+    match code {
+        // could not resolve the name / could not connect / network unreachable
+        Some(5..=7) => "ネットにつながっていません。Wi-Fiを確かめてください".into(),
+        Some(28) => "応答がありません。Wi-Fiを確かめてください".into(),
+        Some(35 | 60) => "安全な接続ができません。時刻を確かめてください".into(),
+        // HTTP 404 and the like: the file is not there yet
+        Some(22) => "まだ公開されていません".into(),
+        _ => stderr.trim().chars().take(30).collect(),
+    }
 }
 
 /// The first file inside an lzh archive (raw bytes, CRC checked).
@@ -285,5 +299,22 @@ impl Table {
         let vt3 = (vt + 5.0 * at3) / (vn + 5.0);
         let vw1 = (vw + 5.0 * aw1) / (vn + 5.0);
         [(vt3 - at3) * 10.0, (vw1 - aw1) * 10.0, vn.min(60.0) / 10.0]
+    }
+}
+
+#[cfg(test)]
+mod fetch_error_tests {
+    use super::fetch_error;
+
+    #[test]
+    fn a_dead_wifi_says_so_in_one_short_line() {
+        for code in [5, 6, 7, 28] {
+            let m = fetch_error(Some(code), "curl: (6) Could not resolve host: www1.mbrace.or.jp");
+            assert!(m.contains("Wi-Fi"), "{code}: {m}");
+            assert!(m.chars().count() <= 30, "{m}");
+        }
+        assert_eq!(fetch_error(Some(22), "curl: (22) The requested URL returned error: 404"), "まだ公開されていません");
+        assert!(fetch_error(Some(60), "").contains("時刻"));
+        assert_eq!(fetch_error(Some(3), "curl: (3) URL rejected: Bad hostname here"), "curl: (3) URL rejected: Bad ho");
     }
 }
