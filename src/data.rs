@@ -26,17 +26,25 @@ pub fn fan_for(ymd: &str) -> String {
 /// User-Agent sent with every download (a common desktop Firefox).
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux aarch64; rv:146.0) Gecko/20100101 Firefox/146.0";
 
-/// Download with the system curl (installed on CardputerZero). Up to 8 MB, 20 s.
+/// Download with the system curl (installed on CardputerZero). Up to 8 MB, 45 s (the site can take 10 s to answer).
 pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
     let out = std::process::Command::new("curl")
-        .args(["-sSfL", "--max-time", "20", "--max-filesize", "8388608", "-A", USER_AGENT, url])
+        .args(["-sSfL", "--connect-timeout", "10", "--max-time", "45", "--retry", "1", "--max-filesize", "8388608", "-A", USER_AGENT, url])
         .output()
         .map_err(|e| format!("curl: {e}"))?;
     if !out.status.success() {
+        // 通信そのものの失敗(名前を引けない、つながらない、時間切れなど)が続いた数。成功すると 0 に戻る
+        if matches!(out.status.code(), Some(6 | 7 | 28 | 35 | 52 | 55 | 56)) {
+            NET_FAILS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         return Err(fetch_error(out.status.code(), &String::from_utf8_lossy(&out.stderr)));
     }
+    NET_FAILS.store(0, std::sync::atomic::Ordering::SeqCst);
     Ok(out.stdout)
 }
+
+/// 続けて通信に失敗した回数(取得に成功すると 0)。
+pub static NET_FAILS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// What the screen says when curl fails (one line, 30 characters or fewer). The cause the person can act on comes
 /// first: with Wi-Fi down curl only said "curl: (6) Could not resolve host", cut to 30 characters.

@@ -387,6 +387,8 @@ impl Backlight {
 pub const SLEEP_AFTER: Duration = Duration::from_secs(30);
 
 pub const KEY_T: u16 = 20;
+pub const KEY_TAB: u16 = 15;
+pub const KEY_P: u16 = 25;
 pub const KEY_S: u16 = 31;
 pub const KEY_H: u16 = 35;
 pub const KEY_B: u16 = 48;

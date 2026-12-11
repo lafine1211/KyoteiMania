@@ -56,6 +56,22 @@ Description: Previous-day trifecta prediction for Japanese boat racing
  the official files itself. No betting function.
 CTRL
 
+cat > \"\${STAGE}/DEBIAN/postrm\" <<'POSTRM'
+#!/bin/sh
+# アンインストールすると、残したキャッシュと設定も消す
+set -e
+case \"\$1\" in
+  remove|purge)
+    rm -rf /dev/shm/kyoteimania
+    for d in /root /home/*; do
+      rm -rf \"\$d/.local/share/kyoteimania\" \"\$d/.config/kyoteimania\"
+    done
+    ;;
+esac
+exit 0
+POSTRM
+chmod 0755 \"\${STAGE}/DEBIAN/postrm\"
+
 dpkg-deb --build --root-owner-group \"\${STAGE}\" \"build/${DEB_NAME}\"
 rm -rf \"\${STAGE}\"
 dpkg-deb -I \"build/${DEB_NAME}\"

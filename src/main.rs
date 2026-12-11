@@ -45,9 +45,86 @@ struct Store {
     tries: HashMap<String, (u32, Option<Instant>)>, // ymd -> (failures today, last try)
 }
 
+/// 設定「キャッシュをSDに残す」。しない(既定)なら、取得したファイルは /dev/shm(再起動で消える)に置く。
+static CACHE_SD: AtomicBool = AtomicBool::new(false);
+/// 設定「通信に失敗が続いたら Wi-Fi をつなぎ直す」。既定はしない。
+static WIFI_RESET: AtomicBool = AtomicBool::new(false);
+/// 設定を「する」に変えた直後に立てる。読み込み済みの番組表と表を、SDに書き直す。
+static RESAVE: AtomicBool = AtomicBool::new(false);
+
+fn home_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
+}
+
+fn sd_cache_dir() -> std::path::PathBuf {
+    home_dir().join(".local/share/kyoteimania")
+}
+
+fn settings_path() -> std::path::PathBuf {
+    home_dir().join(".config/kyoteimania/settings.json")
+}
+
+fn load_settings() {
+    if let Ok(b) = std::fs::read(settings_path()) {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b) {
+            CACHE_SD.store(v.get("cache_sd").and_then(|x| x.as_bool()).unwrap_or(false), Ordering::SeqCst);
+            WIFI_RESET.store(v.get("wifi_reset").and_then(|x| x.as_bool()).unwrap_or(false), Ordering::SeqCst);
+        }
+    }
+    if !CACHE_SD.load(Ordering::SeqCst) {
+        // 残さない設定のとき、以前の版が SD に置いた番組表と表は消す(期別成績は残す)
+        let _ = std::fs::remove_dir_all(sd_cache_dir().join("prog"));
+        let _ = std::fs::remove_dir_all(sd_cache_dir().join("table"));
+    }
+}
+
+/// 設定を書くのは、設定の画面で変えたときだけ。
+fn save_settings() {
+    let p = settings_path();
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(p, serde_json::json!({ "cache_sd": CACHE_SD.load(Ordering::SeqCst), "wifi_reset": WIFI_RESET.load(Ordering::SeqCst) }).to_string());
+}
+
+/// 番組表と、選手と場の表の置き場所。設定に従う。
+fn cache_dir() -> std::path::PathBuf {
+    if CACHE_SD.load(Ordering::SeqCst) {
+        sd_cache_dir()
+    } else {
+        std::path::PathBuf::from(SHM_DIR).join("kyoteimania")
+    }
+}
+
+/// 期別成績の置き場所。設定にかかわらず SD に置く(期ごとに 1 回だけ書く)。
 fn fan_cache_dir() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    std::path::PathBuf::from(home).join(".local/share/kyoteimania")
+    sd_cache_dir()
+}
+
+/// 番組表の LZH を、取得したまま(圧縮したまま)置く。昨日より前の日のファイルは消す。
+fn prog_cache_path(ymd: &str) -> std::path::PathBuf {
+    cache_dir().join("prog").join(format!("b{}.lzh", &ymd[2..]))
+}
+
+fn read_prog_cache(ymd: &str) -> Option<Vec<u8>> {
+    std::fs::read(prog_cache_path(ymd)).ok()
+}
+
+fn write_prog_cache(ymd: &str, bytes: &[u8], keep_from: &str) {
+    let p = prog_cache_path(ymd);
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+        if let Ok(rd) = std::fs::read_dir(d) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                let day = name.strip_prefix('b').and_then(|x| x.strip_suffix(".lzh")).map(|x| format!("20{x}"));
+                if day.map(|dd| dd.as_str() < keep_from).unwrap_or(false) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+    let _ = std::fs::write(p, bytes);
 }
 
 /// Period stats: SD cache (written once per period), else download and keep.
@@ -92,20 +169,22 @@ fn build_day(ymd: &str, prog_lzh: &[u8], fan: &HashMap<u32, Racer>, table: Optio
 /// Grades and racer x venue counts: the newest two tables, kept on the SD card (one write per day).
 struct Tables {
     list: Vec<data::Table>, // newest first
+    raw: Vec<Vec<u8>>,      // 取得したままの gz(list と同じ並び)
 }
 
 impl Tables {
     fn dir() -> std::path::PathBuf {
-        fan_cache_dir().join("table")
+        cache_dir().join("table")
     }
     fn load() -> Tables {
-        let mut list: Vec<data::Table> = ["new.json.gz", "old.json.gz"]
+        let mut both: Vec<(data::Table, Vec<u8>)> = ["new.json.gz", "old.json.gz"]
             .iter()
             .filter_map(|f| std::fs::read(Self::dir().join(f)).ok())
-            .filter_map(|b| data::parse_table(&b).ok())
+            .filter_map(|b| data::parse_table(&b).ok().map(|t| (t, b)))
             .collect();
-        list.sort_by(|a, b| b.asof.cmp(&a.asof));
-        Tables { list }
+        both.sort_by(|a, b| b.0.asof.cmp(&a.0.asof));
+        let (list, raw) = both.into_iter().unzip();
+        Tables { list, raw }
     }
     fn newest(&self) -> &str {
         self.list.first().map(|t| t.asof.as_str()).unwrap_or("")
@@ -125,7 +204,19 @@ impl Tables {
         let _ = std::fs::write(dir.join("new.json.gz"), gz);
         self.list.insert(0, t);
         self.list.truncate(2);
+        self.raw.insert(0, gz.to_vec());
+        self.raw.truncate(2);
         Ok(true)
+    }
+    /// 置き場所が変わったとき(設定を「する」にしたとき)に、いまの表を書き直す。
+    fn resave(&self) {
+        let dir = Self::dir();
+        let _ = std::fs::create_dir_all(&dir);
+        for (i, name) in ["new.json.gz", "old.json.gz"].iter().enumerate() {
+            if let Some(b) = self.raw.get(i) {
+                let _ = std::fs::write(dir.join(name), b);
+            }
+        }
     }
 }
 
@@ -152,27 +243,94 @@ fn add_days(ymd: &str, n: i64) -> String {
     format!("{:04}{:02}{:02}", yr, mo, dd)
 }
 
+/// Wi-Fi をつなぎ直す。NetworkManager の切断と接続を試し、許可がなければ電波の入れ直しを試す。
+/// 成功したかどうかを返す。
+fn reset_wifi() -> bool {
+    let run = |args: &[&str]| {
+        std::process::Command::new("nmcli")
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    let dev = std::process::Command::new("nmcli")
+        .args(["-t", "-f", "DEVICE,TYPE", "device"])
+        .output()
+        .ok()
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .find_map(|l| l.strip_suffix(":wifi").map(|d| d.to_string()))
+        });
+    let Some(dev) = dev else { return false };
+    let ok = if run(&["device", "disconnect", &dev]) {
+        std::thread::sleep(Duration::from_secs(3));
+        run(&["device", "connect", &dev])
+    } else {
+        run(&["radio", "wifi", "off"]) && {
+            std::thread::sleep(Duration::from_secs(3));
+            run(&["radio", "wifi", "on"])
+        }
+    };
+    if ok {
+        std::thread::sleep(Duration::from_secs(15)); // 接続し直して、アドレスをもらうまで
+    }
+    ok
+}
+
+/// 取得に失敗してから、次に試すまでの間。失敗が続くほど長くし、30 分を上限にする。
+fn retry_wait(failures: u32) -> Duration {
+    const STEPS: [u64; 5] = [30, 60, 180, 600, 1800];
+    Duration::from_secs(STEPS[(failures.saturating_sub(1) as usize).min(STEPS.len() - 1)])
+}
+
 /// Background loader: today's program at start and after the date changes; tomorrow's after 17:00.
-/// A failed download waits 30 minutes; at most 3 tries per file per day. `refresh` retries now.
+/// A failed download is tried again after 30 s, 1 min, 3 min, 10 min, then every 30 minutes. `refresh` retries now.
 fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
     let pr = model::params();
     let perms = model::perms();
     let mut fans: HashMap<String, HashMap<u32, Racer>> = HashMap::new();
     let mut tables = Tables::load();
     let mut table_try: (String, u32, Option<Instant>) = (String::new(), 0, None); // day, tries, last
+    let mut last_wifi_reset: Option<Instant> = None;
     loop {
         if STOP.load(Ordering::SeqCst) {
             return;
         }
         let manual = refresh.swap(false, Ordering::SeqCst);
+        // 通信の失敗が 3 回続いたら(設定が「する」のときだけ)Wi-Fi をつなぎ直す。10 分に 1 回まで
+        if WIFI_RESET.load(Ordering::SeqCst)
+            && data::NET_FAILS.load(Ordering::SeqCst) >= 3
+            && last_wifi_reset.map(|t: Instant| t.elapsed() >= Duration::from_secs(600)).unwrap_or(true)
+        {
+            last_wifi_reset = Some(Instant::now());
+            store.lock().unwrap().message = "Wi-Fiをつなぎ直しています".into();
+            let ok = reset_wifi();
+            data::NET_FAILS.store(0, Ordering::SeqCst);
+            store.lock().unwrap().message = if ok { "Wi-Fiをつなぎ直しました".into() } else { "Wi-Fiをつなぎ直せませんでした".into() };
+            if ok {
+                refresh.store(true, Ordering::SeqCst);
+            }
+        }
         let (today, sod) = jst_now();
         let yesterday = add_days(&today, -1);
+        if RESAVE.swap(false, Ordering::SeqCst) {
+            tables.resave();
+            let st = store.lock().unwrap();
+            for (ymd, day) in st.days.iter() {
+                if *ymd >= yesterday {
+                    write_prog_cache(ymd, &day.prog, &yesterday);
+                }
+            }
+        }
         // table: wanted when it does not count yesterday yet; 30 minutes apart, 6 tries a day
         if table_try.0 != today {
             table_try = (today.clone(), 0, None);
         }
         if tables.newest() < yesterday.as_str()
-            && (manual || (table_try.1 < 6 && table_try.2.map(|t| t.elapsed() >= Duration::from_secs(1800)).unwrap_or(true)))
+            && (manual || table_try.2.map(|t| t.elapsed() >= retry_wait(table_try.1)).unwrap_or(true))
         {
             let got = data::fetch(data::TABLE_URL).and_then(|b| tables.add(&b));
             if !matches!(got, Ok(true)) {
@@ -213,7 +371,7 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
                     false
                 } else {
                     let (n, last) = st.tries.get(&ymd).cloned().unwrap_or((0, None));
-                    manual || (n < 3 && last.map(|t| t.elapsed() >= Duration::from_secs(1800)).unwrap_or(true))
+                    manual || last.map(|t| t.elapsed() >= retry_wait(n)).unwrap_or(true)
                 }
             };
             if !due {
@@ -227,8 +385,20 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
                 if !fans.contains_key(&fname) {
                     fans.insert(fname.clone(), load_fan(&fname)?);
                 }
-                let b = data::fetch(&data::program_url(&ymd))?;
-                build_day(&ymd, &b, &fans[&fname], tables.pick(&ymd), &pr, &perms)
+                let b = match read_prog_cache(&ymd) {
+                    Some(b) => b,
+                    None => {
+                        let b = data::fetch(&data::program_url(&ymd))?;
+                        data::unlzh(&b)?; // 保存の前に確かめる
+                        write_prog_cache(&ymd, &b, &yesterday);
+                        b
+                    }
+                };
+                let built = build_day(&ymd, &b, &fans[&fname], tables.pick(&ymd), &pr, &perms);
+                if built.is_err() {
+                    let _ = std::fs::remove_file(prog_cache_path(&ymd)); // 壊れた保存は使わない
+                }
+                built
             })();
             let mut st = store.lock().unwrap();
             match res {
@@ -282,7 +452,7 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
             }
         }
         for _ in 0..50 {
-            if refresh.load(Ordering::SeqCst) || STOP.load(Ordering::SeqCst) {
+            if refresh.load(Ordering::SeqCst) || RESAVE.load(Ordering::SeqCst) || STOP.load(Ordering::SeqCst) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(200));
@@ -298,6 +468,7 @@ enum Screen {
     Races,
     Detail,
     Help,
+    Settings,
 }
 
 struct App {
@@ -316,6 +487,10 @@ struct App {
     status: Status,
     help_page: usize,
     scratched: HashMap<String, Vec<usize>>,
+    by_time: bool,  // true: 全場のレースを時間順に並べた一覧
+    upcoming: bool, // by_time のとき true: 今の時刻以降のレースだけ
+    only_b1: bool,  // by_time のとき true: 黄色の★のレースだけ(全日)
+    settings_sel: usize, // 設定の画面で選んでいる項目
 }
 
 const VOLUMES: [f32; 3] = [0.3, 0.6, 1.0];
@@ -347,6 +522,36 @@ fn fmt_left(sec: i64) -> String {
     } else {
         format!("{}時間", sec / 3600)
     }
+}
+
+/// 一覧に出すレース。by_time のときは、全場のレースを締切の時刻順(同じ時刻は場の番号順)に並べる。
+/// b1_only なら、黄色の★(ボックス向きの目安)のレースだけにする。
+/// from が Some(今の時刻の秒)なら、締切が 1 分前より後のレースだけにする(今日の「これから」の一覧)。
+fn race_list<'a>(day: &'a Day, by_time: bool, from: Option<i64>, b1_only: bool, venue: Option<u32>) -> Vec<&'a Item> {
+    let mut v: Vec<&Item> = day
+        .items
+        .iter()
+        .filter(|it| by_time || Some(it.race.venue) == venue)
+        .filter(|it| !b1_only || it.pred.as_ref().map(|p| p.b1).unwrap_or(false))
+        .filter(|it| from.map(|sod| deadline_sec(&it.race).map(|d| d - sod > -60).unwrap_or(true)).unwrap_or(true))
+        .collect();
+    if by_time {
+        v.sort_by_key(|it| (deadline_sec(&it.race).unwrap_or(i64::MAX), it.race.venue, it.race.rno));
+    }
+    v
+}
+
+/// 時間順の一覧が「これから」だけのとき、今の時刻を返す(今日だけ)。
+fn from_now(app: &App, sod: i64) -> Option<i64> {
+    if app.by_time && app.upcoming && !app.only_b1 && app.day_ofs == 0 {
+        Some(sod)
+    } else {
+        None
+    }
+}
+
+fn venue_name(v: u32) -> &'static str {
+    data::VENUES[(v as usize).saturating_sub(1).min(23)]
 }
 
 fn venues_of(day: &Day) -> Vec<u32> {
@@ -397,6 +602,10 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
     let dlabel = format!("{}{}/{}", dname, ymd[4..6].trim_start_matches('0'), &ymd[6..]);
     if app.screen == Screen::Help {
         draw_help(fb, t, app, pr);
+        return;
+    }
+    if app.screen == Screen::Settings {
+        draw_settings(fb, t, app);
         return;
     }
     let Some(day) = store.days.get(&ymd) else {
@@ -453,10 +662,12 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                     }
                 }
                 let s5 = format!("★×{n5}"); // number of ★5 races at this venue
-                t.draw(fb, 180.0, yf, &s5, 13.0, if n5 > 0 { STAR } else { DIM });
+                // 黄色の★のレースが 1 つでもある場は黄色、ほかは灰色(★5 がなければ暗い灰色)
+                let any_b1 = its.iter().any(|it| it.pred.as_ref().map(|p| p.b1).unwrap_or(false));
+                t.draw(fb, 180.0, yf, &s5, 13.0, if any_b1 { HI } else if n5 > 0 { STAR } else { DIM });
                 let marked = its.iter().filter(|it| app.marks.contains(&race_key(&ymd, &it.race))).count();
                 if marked > 0 {
-                    t.draw_right(fb, fb.w as f32 - 4.0, yf, &format!("印{marked}"), 13.0, HI);
+                    t.draw_right(fb, fb.w as f32 - 4.0, yf, &format!("通知{marked}"), 13.0, HI);
                 }
             }
             match day.results.as_ref().map(|_| tally(day, perms, None)) {
@@ -468,16 +679,25 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                     );
                     footer(fb, t, &line);
                 }
-                _ => footer(fb, t, "F↑X↓ Enter選択 T日の切替 H説明 M音 Q終了"),
+                _ => footer(fb, t, "F↑X↓ Enter選択 Tab時間順 T日の切替 H説明 Q終了"),
             }
         }
         Screen::Races | Screen::Detail => {
             let v = vs[app.venue_sel];
-            let its: Vec<&Item> = day.items.iter().filter(|it| it.race.venue == v).collect();
+            let its = race_list(day, app.by_time, from_now(app, sod), app.only_b1, Some(v));
             app.race_sel = app.race_sel.min(its.len().saturating_sub(1));
-            let vname = data::VENUES[(v as usize).saturating_sub(1).min(23)];
+            let vname = venue_name(v);
             if app.screen == Screen::Races {
-                header(fb, t, app, &format!("{vname} {dlabel}"));
+                let title = if app.by_time && app.only_b1 {
+                    format!("黄色の★ {dlabel}")
+                } else if app.by_time && app.upcoming && app.day_ofs == 0 {
+                    format!("これから {dlabel}")
+                } else if app.by_time {
+                    format!("時間順 {dlabel}")
+                } else {
+                    format!("{vname} {dlabel}")
+                };
+                header(fb, t, app, &title);
                 const ROW: i32 = 17;
                 let rows = 8usize;
                 if app.race_sel < app.scroll {
@@ -492,21 +712,29 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                         fb.rect(0, y, fb.w as i32, ROW, SEL);
                     }
                     let yf = y as f32;
-                    t.draw_right(fb, 26.0, yf, &format!("{}R", it.race.rno), 13.0, FG);
-                    t.draw(fb, 32.0, yf, &it.race.deadline, 13.0, FG);
+                    // 場ごとの一覧は R・時刻・★・4艇、時間順の一覧は 時刻・場・R・★・4艇 の並び
+                    let (x_star, x_boat, x_mark) = if app.by_time { (112.0, 180.0, 246.0) } else { (72.0, 140.0, 210.0) };
+                    if app.by_time {
+                        t.draw(fb, 2.0, yf, &it.race.deadline, 13.0, FG);
+                        t.draw(fb, 42.0, yf, venue_name(it.race.venue), 13.0, FG);
+                        t.draw_right(fb, 106.0, yf, &format!("{}R", it.race.rno), 13.0, FG);
+                    } else {
+                        t.draw_right(fb, 26.0, yf, &format!("{}R", it.race.rno), 13.0, FG);
+                        t.draw(fb, 32.0, yf, &it.race.deadline, 13.0, FG);
+                    }
                     match &it.pred {
                         Some(p) => {
-                            t.draw(fb, 72.0, yf, &stars(p.star), 12.0, if p.b1 { HI } else { STAR });
+                            t.draw(fb, x_star, yf, &stars(p.star), 12.0, if p.b1 { HI } else { STAR });
                             for (k, &b) in p.four.iter().enumerate() {
-                                boat_badge(fb, t, 140 + k as i32 * 16, y + 2, b as u32 + 1, 13);
+                                boat_badge(fb, t, x_boat as i32 + k as i32 * 16, y + 2, b as u32 + 1, 13);
                             }
                         }
                         None => {
-                            t.draw(fb, 72.0, yf, "予想なし", 12.0, DIM);
+                            t.draw(fb, x_star, yf, "予想なし", 12.0, DIM);
                         }
                     }
                     if app.marks.contains(&race_key(&ymd, &it.race)) {
-                        t.draw(fb, 210.0, yf, "印", 13.0, HI);
+                        t.draw(fb, x_mark, yf, "通知", 13.0, HI);
                     }
                     let res = day.results.as_ref().and_then(|m| m.get(&(it.race.venue, it.race.rno)));
                     if let Some(r) = res {
@@ -518,13 +746,21 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                         t.draw_right(fb, fb.w as f32 - 4.0, yf, &fmt_left(left), 13.0, c);
                     }
                 }
-                footer(fb, t, "F↑X↓ Enter詳細 S印(締切の知らせ) T日の切替 Esc戻る");
+                if its.is_empty() {
+                    let msg = if app.only_b1 { "黄色の★のレースはありません" } else { "これから出るレースはありません" };
+                    t.draw(fb, 8.0, 60.0, msg, 14.0, FG);
+                }
+                if app.by_time {
+                    footer(fb, t, "F↑X↓ Enter詳細 Tab切替 S締切通知 T日の切替 Esc戻る");
+                } else {
+                    footer(fb, t, "F↑X↓ Enter詳細 Tab時間順 S締切通知 T日の切替 Esc戻る");
+                }
             } else if let Some(it) = its.get(app.race_sel) {
                 let res = day.results.as_ref().and_then(|m| m.get(&(it.race.venue, it.race.rno)));
-                draw_detail(fb, t, app, &ymd, it, res, sod, pr, perms, vname);
+                draw_detail(fb, t, app, &ymd, it, res, sod, pr, perms, venue_name(it.race.venue));
             }
         }
-        Screen::Help => {}
+        Screen::Help | Screen::Settings => {}
     }
     if let Some((msg, at)) = &app.banner {
         if at.elapsed() < Duration::from_secs(10) {
@@ -623,7 +859,7 @@ fn draw_detail(fb: &mut Fb, t: &Text, app: &App, ymd: &str, it: &Item, res: Opti
     let x0 = 124.0;
     t.draw(fb, x0, 17.0, &stars(p.star), 14.0, if p.b1 { HI } else { STAR });
     if mark {
-        t.draw_right(fb, fb.w as f32 - 4.0, 17.0, "印", 13.0, HI);
+        t.draw_right(fb, fb.w as f32 - 4.0, 17.0, "通知", 13.0, HI);
     }
     let ss = star_stat(pr, p.star);
     if !app.show_box {
@@ -658,11 +894,64 @@ fn draw_detail(fb: &mut Fb, t: &Text, app: &App, ymd: &str, it: &Item, res: Opti
         "欠場の艇を除いて予想し直しました(★は目安)".to_string()
     };
     t.draw(fb, 2.0, 124.0, &format!("{}  {}", r.name, note), 11.0, DIM);
-    footer(fb, t, "B本線/ボックス S印 Z←C→前後 Esc戻る H説明");
+    footer(fb, t, "B本線/ボックス S締切通知 Z←C→前後 Esc戻る H説明");
+}
+
+fn draw_settings(fb: &mut Fb, t: &Text, app: &App) {
+    header(fb, t, app, "設定");
+    let cache = CACHE_SD.load(Ordering::SeqCst);
+    let wifi = WIFI_RESET.load(Ordering::SeqCst);
+    let rows = [("キャッシュをSDに残す", cache), ("通信が続けて失敗したらWi-Fiをつなぎ直す", wifi)];
+    for (i, (name, on)) in rows.iter().enumerate() {
+        let y = 18 + i as i32 * 17;
+        if i == app.settings_sel {
+            fb.rect(0, y, fb.w as i32, 17, SEL);
+        }
+        t.draw(fb, 4.0, y as f32, name, if i == 1 { 11.0 } else { 13.0 }, FG);
+        t.draw_right(fb, fb.w as f32 - 4.0, y as f32, if *on { "する" } else { "しない" }, 13.0, HI);
+    }
+    let lines: [&str; 6] = match (app.settings_sel, cache, wifi) {
+        (0, true, _) => [
+            "取得したファイルを、圧縮したままSDに残します。",
+            "再起動のあとも使い、昨日より前の日は消します。",
+            "SDカードは、書き込める回数に限りがあります。",
+            "この設定は書き込みを増やし、寿命を縮めます。",
+            "番組表と選手と場の表は、1日1回書きます。",
+            "期別成績は、設定にかかわらず期ごとに1回残します。",
+        ],
+        (0, false, _) => [
+            "番組表と選手と場の表は、メモリ上に置き、",
+            "再起動すると消えます。SDには書きません。",
+            "期別成績だけは、期ごとに1回SDに残します。",
+            "「する」にすると、番組表と表も残せますが、",
+            "SDカードへの書き込みが増え、寿命を縮めます。",
+            "",
+        ],
+        (_, _, true) => [
+            "通信の失敗が3回続いたら、Wi-Fiを切って、",
+            "つなぎ直します(10分に1回まで)。",
+            "つなぎ直している間は、ほかのアプリの通信も",
+            "途切れます。端末のnmcliを使い、許可がなければ",
+            "何もしません。",
+            "",
+        ],
+        (_, _, false) => [
+            "通信の失敗が続いても、Wi-Fiには触りません。",
+            "「する」にすると、3回続けて通信に失敗したとき、",
+            "Wi-Fiを切って、つなぎ直します(10分に1回まで)。",
+            "つなぎ直している間は、ほかのアプリの通信も",
+            "途切れます。",
+            "",
+        ],
+    };
+    for (i, l) in lines.iter().enumerate() {
+        t.draw(fb, 6.0, 56.0 + i as f32 * 16.0, l, 12.0, FG);
+    }
+    footer(fb, t, "F↑X↓ 選ぶ  Enter 切替  Esc戻る");
 }
 
 /// 説明の画面のページ数(draw_help の pages と同じ数にする)。
-const HELP_PAGES: usize = 4;
+const HELP_PAGES: usize = 5;
 
 fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
     header(fb, t, app, "説明");
@@ -696,13 +985,23 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "欠場の艇を含む買い目と中止のレースは返還。".into(),
         ],
         vec![
-            "黄色の★: ボックス向きの目安".into(),
-            "3着以内に入りやすい4艇が、1着になりやすい".into(),
-            "上位4艇と同じで、順位の入れ替わりが大きい".into(),
-            "レースです。過去の集計では、ボックスの".into(),
-            "回収率が4ポイントほど高めでした。".into(),
-            "それでも100%には届きません。".into(),
-            "この目安は今も検証中です。".into(),
+            "黄色の★の見方".into(),
+            "3着以内に入りやすい4艇と、1着になりやすい".into(),
+            "上位4艇が同じで、順位の差が大きいレースです。".into(),
+            "過去3年のボックスの回収率は、黄色が約77%、".into(),
+            "それ以外が約73%でした。".into(),
+            "どちらも100%には届きません。".into(),
+            "過去の集計で、今後も同じとは限りません。".into(),
+        ],
+        vec![
+            "キー操作".into(),
+            "F↑ X↓: 選ぶ  Enter: 開く  Esc: 戻る".into(),
+            "Z← C→: 詳細で前後のレース".into(),
+            "Tab: 場→これから→時間順→黄色の★のみ".into(),
+            "T: 今日・明日・昨日  B: 本線とボックス".into(),
+            "S: 締切の5分前と3分前に、音と表示で知らせる".into(),
+            "1〜6: 欠場の艇を入れて、予想し直す".into(),
+            "M: 音  V: 音量  R: 取り直し  P: 設定".into(),
         ],
     ];
     debug_assert_eq!(pages.len(), HELP_PAGES);
@@ -744,6 +1043,7 @@ fn check_alerts(app: &mut App, store: &Store) {
 
 
 fn main() {
+    load_settings();
     unsafe {
         let h = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
         libc::signal(libc::SIGTERM, h);
@@ -786,6 +1086,10 @@ fn main() {
         status: read_status(),
         help_page: 0,
         scratched: HashMap::new(),
+        by_time: false,
+        upcoming: false,
+        only_b1: false,
+        settings_sel: 0,
     };
     let mut backlight = Backlight::new();
     let mut last_input = Instant::now();
@@ -821,6 +1125,31 @@ fn main() {
                 (Screen::Help, KEY_ESC | KEY_BACKSPACE | KEY_H) => app.screen = app.back,
                 (Screen::Help, KEY_LEFT | KEY_Z) => app.help_page = app.help_page.saturating_sub(1),
                 (Screen::Help, KEY_RIGHT | KEY_C) => app.help_page = (app.help_page + 1).min(HELP_PAGES - 1),
+                (Screen::Settings, KEY_ESC | KEY_BACKSPACE | KEY_P) => app.screen = app.back,
+                (Screen::Settings, KEY_UP | KEY_F) => app.settings_sel = app.settings_sel.saturating_sub(1),
+                (Screen::Settings, KEY_DOWN | KEY_X) => app.settings_sel = (app.settings_sel + 1).min(1),
+                (Screen::Settings, KEY_ENTER | KEY_LEFT | KEY_RIGHT | KEY_Z | KEY_C) if app.settings_sel == 1 => {
+                    WIFI_RESET.fetch_xor(true, Ordering::SeqCst);
+                    save_settings();
+                }
+                (Screen::Settings, KEY_ENTER | KEY_LEFT | KEY_RIGHT | KEY_Z | KEY_C) => {
+                    let on = !CACHE_SD.load(Ordering::SeqCst);
+                    CACHE_SD.store(on, Ordering::SeqCst);
+                    save_settings();
+                    if !on {
+                        // しないに戻したら、SDに残っていた番組表と表を消す(期別成績は残す)
+                        let _ = std::fs::remove_dir_all(sd_cache_dir().join("prog"));
+                        let _ = std::fs::remove_dir_all(sd_cache_dir().join("table"));
+                    }
+                    // 置き場所が変わるので、読み込み済みのファイルを書き直す
+                    if on {
+                        RESAVE.store(true, Ordering::SeqCst);
+                    }
+                }
+                (s, KEY_P) => {
+                    app.back = s;
+                    app.screen = Screen::Settings;
+                }
                 (s, KEY_H) => {
                     app.back = s;
                     app.screen = Screen::Help;
@@ -829,7 +1158,69 @@ fn main() {
                 (Screen::Venues, KEY_ESC | KEY_BACKSPACE) => STOP.store(true, Ordering::SeqCst),
                 (Screen::Venues, KEY_UP | KEY_F) => app.venue_sel = app.venue_sel.saturating_sub(1),
                 (Screen::Venues, KEY_DOWN | KEY_X) => app.venue_sel += 1,
+                (Screen::Venues, KEY_TAB) => {
+                    // 全場のレースを時間順に並べた一覧へ。今日は、今の時刻以降のレースだけから始める
+                    app.by_time = true;
+                    app.only_b1 = false;
+                    app.upcoming = app.day_ofs == 0;
+                    app.screen = Screen::Races;
+                    app.scroll = 0;
+                    app.race_sel = 0;
+                }
+                (Screen::Races, KEY_TAB) => {
+                    let (_, sod) = jst_now();
+                    let st = store.lock().unwrap();
+                    if app.by_time && app.only_b1 {
+                        // 黄色の★だけから、場の一覧へ
+                        app.by_time = false;
+                        app.only_b1 = false;
+                        app.screen = Screen::Venues;
+                        app.scroll = 0;
+                    } else if app.by_time && !app.upcoming {
+                        // 全レースの時間順から、黄色の★だけの時間順へ(今日は、これからのレースから始める)
+                        let mut sel = 0;
+                        if app.day_ofs == 0 {
+                            if let Some(day) = st.days.get(&ymd) {
+                                sel = race_list(day, true, None, true, None).iter().position(|it| deadline_sec(&it.race).map(|d| d - sod > -60).unwrap_or(false)).unwrap_or(0);
+                            }
+                        }
+                        app.only_b1 = true;
+                        app.race_sel = sel;
+                        app.scroll = 0;
+                    } else if app.by_time {
+                        // 「これから」から、全レースの時間順へ(今のレースの近くを選ぶ)
+                        let mut sel = 0;
+                        if let Some(day) = st.days.get(&ymd) {
+                            let now = race_list(day, true, Some(sod), false, None).first().map(|it| (it.race.venue, it.race.rno));
+                            if let Some(c) = now {
+                                sel = race_list(day, true, None, false, None).iter().position(|it| (it.race.venue, it.race.rno) == c).unwrap_or(0);
+                            }
+                        }
+                        app.upcoming = false;
+                        app.race_sel = sel;
+                        app.scroll = 0;
+                    } else {
+                        // 場ごとの一覧から、全レースの時間順の一覧へ(同じレースを選んだまま)
+                        let mut sel = 0;
+                        if let Some(day) = st.days.get(&ymd) {
+                            let vs = venues_of(day);
+                            if let Some(v) = vs.get(app.venue_sel) {
+                                let cur = race_list(day, false, None, false, Some(*v)).get(app.race_sel).map(|it| (it.race.venue, it.race.rno));
+                                if let Some(c) = cur {
+                                    sel = race_list(day, true, None, false, None).iter().position(|it| (it.race.venue, it.race.rno) == c).unwrap_or(0);
+                                }
+                            }
+                        }
+                        app.by_time = true;
+                        app.upcoming = false;
+                        app.only_b1 = false;
+                        app.race_sel = sel;
+                        app.scroll = 0;
+                    }
+                }
                 (Screen::Venues, KEY_ENTER) => {
+                    app.by_time = false;
+                    app.only_b1 = false;
                     app.screen = Screen::Races;
                     app.scroll = 0;
                     // start at the next race of the day
@@ -854,6 +1245,15 @@ fn main() {
                         _ => 0,
                     };
                     app.venue_sel = 0;
+                    app.scroll = 0;
+                }
+                (Screen::Races, KEY_T) if app.by_time => {
+                    app.day_ofs = match app.day_ofs {
+                        0 => 1,
+                        1 => -1,
+                        _ => 0,
+                    };
+                    app.race_sel = 0;
                     app.scroll = 0;
                 }
                 (Screen::Races, KEY_T) => {
@@ -881,6 +1281,8 @@ fn main() {
                     }
                 }
                 (Screen::Races, KEY_ESC | KEY_BACKSPACE) => {
+                    app.by_time = false;
+                    app.only_b1 = false;
                     app.screen = Screen::Venues;
                     app.scroll = 0;
                 }
@@ -897,7 +1299,7 @@ fn main() {
                     if let Some(day) = st.days.get(&ymd) {
                         let vs = venues_of(day);
                         if let Some(v) = vs.get(app.venue_sel) {
-                            let its: Vec<&Item> = day.items.iter().filter(|it| it.race.venue == *v).collect();
+                            let its = race_list(day, app.by_time, from_now(&app, jst_now().1), app.only_b1, Some(*v));
                             if let Some(it) = its.get(app.race_sel) {
                                 let e = app.scratched.entry(race_key(&ymd, &it.race)).or_default();
                                 if let Some(pos) = e.iter().position(|x| *x == j) {
@@ -914,7 +1316,7 @@ fn main() {
                     if let Some(day) = st.days.get(&ymd) {
                         let vs = venues_of(day);
                         if let Some(v) = vs.get(app.venue_sel) {
-                            let its: Vec<&Item> = day.items.iter().filter(|it| it.race.venue == *v).collect();
+                            let its = race_list(day, app.by_time, from_now(&app, jst_now().1), app.only_b1, Some(*v));
                             if let Some(it) = its.get(app.race_sel) {
                                 let key = race_key(&ymd, &it.race);
                                 if !app.marks.remove(&key) {
