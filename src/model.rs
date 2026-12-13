@@ -29,6 +29,16 @@ pub struct Params {
     pub sd: Vec<f64>,
     pub cuts: Vec<f64>,
     pub stars: HashMap<String, HashMap<String, StarStat>>,
+    /// レースの種類の読み方。"fixed": 準優勝戦を準優と読む(2026-12-14 から)。空: 前の読み方(優勝と読む)。
+    /// 重みは学習したときの読み方で計算する。
+    #[serde(default)]
+    pub rclass: String,
+}
+
+impl Params {
+    pub fn rclass_fixed(&self) -> bool {
+        self.rclass == "fixed"
+    }
 }
 
 pub fn params() -> Params {
@@ -37,7 +47,7 @@ pub fn params() -> Params {
 
 /// The earlier weights (71 features), kept for the yellow star: a race is yellow only when both sets of weights
 /// see the same four boats with a large rank distance.
-fn params_b1() -> &'static Params {
+pub fn params_b1() -> &'static Params {
     static P: std::sync::OnceLock<Params> = std::sync::OnceLock::new();
     P.get_or_init(|| serde_json::from_str(include_str!("../model/params-b1.json")).expect("params-b1.json"))
 }
@@ -57,13 +67,38 @@ pub fn perms() -> Vec<[usize; 3]> {
     v
 }
 
-fn rclass(name: &str) -> i32 {
-    for (k, v) in [("優勝", 0), ("準優", 1), ("ドリーム", 2), ("選抜", 2), ("特選", 2), ("特賞", 2), ("予選", 3)] {
+/// `fixed`: 準優勝戦 holds 優勝 too, so look for 準優 first (data/tri/build.py RCLASS_FIX in the research code).
+/// Without it, the order the weights before 2026-12-14 were trained with (準優勝戦 is read as 優勝).
+fn rclass(name: &str, fixed: bool) -> i32 {
+    let first: [(&str, i32); 2] = if fixed { [("準優", 1), ("優勝", 0)] } else { [("優勝", 0), ("準優", 1)] };
+    for (k, v) in first.into_iter().chain([("ドリーム", 2), ("選抜", 2), ("特選", 2), ("特賞", 2), ("予選", 3)]) {
         if name.contains(k) {
             return v;
         }
     }
     4
+}
+
+/// The two readings give different features only for these races.
+pub fn rclass_differs(name: &str) -> bool {
+    rclass(name, true) != rclass(name, false)
+}
+
+#[cfg(test)]
+mod rclass_tests {
+    use super::*;
+
+    #[test]
+    fn semifinals_differ_only_between_the_two_readings() {
+        assert_eq!(rclass("準優勝戦", true), 1);
+        assert_eq!(rclass("準優勝戦", false), 0);
+        assert_eq!(rclass("優勝戦", true), 0);
+        assert_eq!(rclass("優勝戦", false), 0);
+        assert!(rclass_differs("準優勝戦") && !rclass_differs("予選") && !rclass_differs("優勝戦"));
+        // the yellow-star weights are trained with the fixed reading, the prediction weights with the old one
+        assert!(params_b1().rclass_fixed());
+        assert!(!params().rclass_fixed());
+    }
 }
 
 fn truthy(x: Option<f64>) -> Option<f64> {
@@ -72,13 +107,14 @@ fn truthy(x: Option<f64>) -> Option<f64> {
 
 /// Feature rows for the six boats (the order the weights were trained with).
 /// `table`: grades and counts from days before `ymd` (None: plain meeting, no history).
-pub fn features(race: &Race, fan: &HashMap<u32, Racer>, ymd: &str, table: Option<&Table>) -> Option<[[f64; NF]; 6]> {
+/// `fixed`: the race-class reading of the weights (Params::rclass_fixed).
+pub fn features(race: &Race, fan: &HashMap<u32, Racer>, ymd: &str, table: Option<&Table>, fixed: bool) -> Option<[[f64; NF]; 6]> {
     if !race.complete() {
         return None;
     }
     let boats: Vec<_> = race.boats.iter().map(|b| b.clone().unwrap()).collect();
     let mnw = boats.iter().map(|b| b.nw).sum::<f64>() / 6.0;
-    let rc = rclass(&race.name);
+    let rc = rclass(&race.name, fixed);
     let empty = Table::default();
     let tb = table.unwrap_or(&empty);
     let gr = tb.grade(ymd, race.venue);
@@ -178,10 +214,11 @@ pub fn agreement(perms: &[[usize; 3]], p: &[f64], top3: &[f64; 6]) -> (bool, u32
     (agree, dist)
 }
 
-pub fn predict(pr: &Params, perms: &[[usize; 3]], x: &[[f64; NF]; 6]) -> Prediction {
+/// `x_b1`: the features for the yellow-star weights when they read the race class differently (None: the same as `x`).
+pub fn predict(pr: &Params, perms: &[[usize; 3]], x: &[[f64; NF]; 6], x_b1: Option<&[[f64; NF]; 6]>) -> Prediction {
     let mut pred = select(pr, perms, trifecta(pr, perms, x), &[]);
     if pred.b1 {
-        let old = trifecta(params_b1(), perms, x);
+        let old = trifecta(params_b1(), perms, x_b1.unwrap_or(x));
         let mut top3 = [0.0; 6];
         for (i, c) in perms.iter().enumerate() {
             for &j in c {

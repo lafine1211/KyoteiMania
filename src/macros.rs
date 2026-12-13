@@ -451,11 +451,6 @@ pub fn file_stem(name: &str) -> Option<String> {
     Some(if ascii.is_empty() { format!("m{h:08x}") } else { format!("{ascii}-{h:08x}") })
 }
 
-pub fn save(m: &Macro) -> Result<std::path::PathBuf, String> {
-    let stem = file_stem(&m.name).ok_or("名前がありません")?;
-    save_as(m, &stem)
-}
-
 /// 決まったファイル名で保存する(読み込んだマクロを直したときは、名前を変えても同じファイルに上書きする)。
 pub fn save_as(m: &Macro, stem: &str) -> Result<std::path::PathBuf, String> {
     std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
@@ -907,7 +902,7 @@ mod tests {
         assert!(load("broken").is_err());
         // 日本語の名前: ファイル名は英数字、一覧には日本語の名前を出す
         let jp = Macro { name: "本命狙い".into(), ..Default::default() };
-        let path = save(&jp).unwrap();
+        let path = save_as(&jp, &file_stem("本命狙い").unwrap()).unwrap();
         assert!(path.file_name().unwrap().to_str().unwrap().is_ascii());
         let named = list_named();
         assert!(named.iter().any(|(st, n)| n == "本命狙い" && Some(st.clone()) == file_stem("本命狙い")), "{named:?}");

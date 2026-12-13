@@ -164,7 +164,11 @@ fn build_day(ymd: &str, prog_lzh: &[u8], fan: &HashMap<u32, Racer>, table: Optio
     let items = races
         .into_iter()
         .map(|race| {
-            let pred = model::features(&race, fan, ymd, table).map(|x| model::predict(pr, perms, &x));
+            let fixed = pr.rclass_fixed();
+            let b1_fixed = model::params_b1().rclass_fixed();
+            // 黄色の★の重みがレースの種類を別の読み方で学習したときは、その読み方の特徴も作る(準優勝戦だけ違う)
+            let x_b1 = (b1_fixed != fixed && model::rclass_differs(&race.name)).then(|| model::features(&race, fan, ymd, table, b1_fixed)).flatten();
+            let pred = model::features(&race, fan, ymd, table, fixed).map(|x| model::predict(pr, perms, &x, x_b1.as_ref()));
             let grade = table.map(|t| t.grade(ymd, race.venue).to_string()).unwrap_or_else(|| "Ippan".into());
             Item { race, pred, grade }
         })
