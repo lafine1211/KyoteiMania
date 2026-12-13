@@ -2006,8 +2006,12 @@ fn main() {
         }
         std::thread::sleep(Duration::from_millis(40));
     }
+    // ランチャーの画面が戻るまで数秒かかるので、黒い画面のままにせず、終了していることを出しておく
     backlight.on();
     fb.clear(BG);
+    let msg = "終了しています…";
+    let (x, y) = ((fb.w as f32 - text.width(msg, 16.0)) / 2.0, fb.h as f32 / 2.0 - 10.0);
+    text.draw(&mut fb, x, y, msg, 16.0, DIM);
     fb.flush();
 }
 
