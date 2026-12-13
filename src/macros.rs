@@ -358,10 +358,20 @@ pub fn dir() -> std::path::PathBuf {
     crate::sd_cache_dir().join("macros")
 }
 
-/// ファイル名に使える形(英数字・ハイフン・下線)。空なら None。
+/// ファイル名(拡張子なし)。英数字・ハイフン・下線だけの名前はそのまま使う。
+/// 日本語などを含む名前は、英数字の部分に名前から求めた 8 桁を足す(同じ名前なら同じファイル名)。空なら None。
 pub fn file_stem(name: &str) -> Option<String> {
-    let s: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(24).collect();
-    if s.is_empty() { None } else { Some(s) }
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let ok = |c: &char| c.is_ascii_alphanumeric() || *c == '-' || *c == '_';
+    if name.chars().all(|c| ok(&c)) {
+        return Some(name.chars().take(24).collect());
+    }
+    let ascii: String = name.chars().filter(ok).take(15).collect();
+    let h = name.bytes().fold(0x811c9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x01000193));
+    Some(if ascii.is_empty() { format!("m{h:08x}") } else { format!("{ascii}-{h:08x}") })
 }
 
 pub fn save(m: &Macro) -> Result<std::path::PathBuf, String> {
@@ -384,6 +394,17 @@ pub fn list() -> Vec<String> {
         .unwrap_or_default();
     v.sort();
     v
+}
+
+/// SD に保存したマクロの (ファイル名, 表示する名前) の一覧。名前は日本語のこともある。
+pub fn list_named() -> Vec<(String, String)> {
+    list()
+        .into_iter()
+        .map(|stem| {
+            let name = load(&stem).ok().map(|m| m.name).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| stem.clone());
+            (stem, name)
+        })
+        .collect()
 }
 
 pub fn load(stem: &str) -> Result<Macro, String> {
@@ -510,7 +531,16 @@ pub fn share_code(m: &Macro) -> String {
     let mut b: Vec<u8> = vec![1];
     let a = &m.actions;
     b.push((a.list as u8) | (a.notify as u8) << 1 | (a.mark as u8) << 2 | (a.tally as u8) << 3);
-    let name: Vec<u8> = file_stem(&m.name).unwrap_or_default().into_bytes();
+    // 名前は UTF-8 のまま入れる(日本語も読める)。長いときは 60 バイトまでで、文字の途中では切らない。
+    let mut name: Vec<u8> = vec![];
+    for ch in m.name.trim().chars() {
+        let mut buf = [0u8; 4];
+        let e = ch.encode_utf8(&mut buf).as_bytes();
+        if name.len() + e.len() > 60 {
+            break;
+        }
+        name.extend_from_slice(e);
+    }
     b.push(name.len() as u8);
     b.extend(&name);
     b.push(m.conds.len().min(255) as u8);
@@ -697,6 +727,12 @@ mod tests {
         bad[k] = if bad[k] == 'A' { 'B' } else { 'A' };
         assert!(from_share_code(&bad.into_iter().collect::<String>()).is_err());
         assert!(from_share_code("XYZ").is_err());
+        // 日本語の名前もそのまま渡る
+        let jp = Macro { name: "1号艇の本命".into(), ..m.clone() };
+        assert_eq!(from_share_code(&share_code(&jp)).unwrap(), jp);
+        // 長すぎる名前は文字の途中で切らない
+        let long = Macro { name: "あ".repeat(40), ..m };
+        assert_eq!(from_share_code(&share_code(&long)).unwrap().name, "あ".repeat(20));
     }
 
     #[test]
@@ -714,6 +750,13 @@ mod tests {
         assert_eq!(list(), vec!["broken".to_string(), "fromfriend".to_string()]);
         assert_eq!(load("fromfriend").unwrap(), m);
         assert!(load("broken").is_err());
+        // 日本語の名前: ファイル名は英数字、一覧には日本語の名前を出す
+        let jp = Macro { name: "本命狙い".into(), ..Default::default() };
+        let path = save(&jp).unwrap();
+        assert!(path.file_name().unwrap().to_str().unwrap().is_ascii());
+        let named = list_named();
+        assert!(named.iter().any(|(st, n)| n == "本命狙い" && Some(st.clone()) == file_stem("本命狙い")), "{named:?}");
+        assert!(named.iter().any(|(st, n)| st == "broken" && n == "broken"));
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -739,8 +782,16 @@ mod tests {
 
     #[test]
     fn names_become_safe_file_names_and_results_add_up() {
-        assert_eq!(file_stem("my rule/1"), Some("myrule1".into()));
-        assert_eq!(file_stem("日本語"), None);
+        assert_eq!(file_stem("In1A1"), Some("In1A1".into()));
+        assert_eq!(file_stem("  "), None);
+        // 日本語や記号を含む名前: 英数字の部分 + 名前から求めた 8 桁。同じ名前なら同じ、違う名前なら違う
+        let a1 = file_stem("1号艇A1").unwrap();
+        assert!(a1.starts_with("1A1-") && a1.len() == 12, "{a1}");
+        assert_eq!(file_stem("1号艇A1"), Some(a1.clone()));
+        assert_ne!(file_stem("1号艇A2"), Some(a1));
+        let jp = file_stem("本命狙い").unwrap();
+        assert!(jp.starts_with('m') && jp.len() == 9 && jp.is_ascii(), "{jp}");
+        assert!(file_stem("my rule/1").unwrap().starts_with("myrule1-"));
         let mut a = DayResult { races: 2, line_hits: 1, line_ret: 9.0, box_hits: 1, box_ret: 30.0 };
         a.add(&DayResult { races: 2, line_hits: 0, line_ret: 0.0, box_hits: 0, box_ret: 0.0 });
         assert_eq!(a.races, 4);

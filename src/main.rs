@@ -3,9 +3,12 @@
 //! Every device downloads the official program (B) and period-stat (fan) files itself and computes the
 //! prediction locally; nothing official is redistributed. No betting function.
 
+mod anthy;
 mod data;
 mod macros;
 mod model;
+mod name_input;
+mod romaji;
 mod ui;
 
 use data::{Race, Racer};
@@ -481,7 +484,6 @@ enum Screen {
 /// 文字を打ち込んでいる欄。
 #[derive(PartialEq, Clone, Copy)]
 enum Input {
-    Name,
     Code,
 }
 
@@ -513,7 +515,9 @@ struct App {
     mac_scroll: usize,
     only_mac: bool, // by_time のとき true: マクロに当てはまるレースだけ(全日)
     input: Option<(Input, String)>,
-    load_names: Vec<String>,
+    name_in: Option<name_input::NameInput>, // マクロの名前の入力(日本語も)
+    anthy: Option<anthy::AnthyEngine>,      // かな漢字変換(初めて変換するときに作る)
+    load_names: Vec<(String, String)>,      // (ファイル名, 表示する名前)
     load_sel: usize,
 }
 
@@ -524,8 +528,9 @@ const KEY_G: u16 = 34;
 const KEY_K: u16 = 37;
 const KEY_L: u16 = 38;
 const KEY_N: u16 = 49;
+const KEY_SPACE: u16 = 57;
 
-/// 打ち込みの欄で、キーの番号を文字にする(英数字とハイフン)。
+/// 打ち込みの欄で、キーの番号を文字にする(英数字と記号)。
 fn key_char(k: u16) -> Option<char> {
     const ROW1: &str = "1234567890-";
     const QW: &str = "qwertyuiop";
@@ -536,6 +541,9 @@ fn key_char(k: u16) -> Option<char> {
         16..=25 => QW.chars().nth((k - 16) as usize),
         30..=38 => AS.chars().nth((k - 30) as usize),
         44..=50 => ZX.chars().nth((k - 44) as usize),
+        51 => Some(','), // かなでは「、」
+        52 => Some('.'), // 「。」
+        53 => Some('/'), // 「・」
         _ => None,
     }
 }
@@ -1100,7 +1108,7 @@ fn draw_macro(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, perms: &[[usi
             if app.load_names.is_empty() {
                 t.draw(fb, 8.0, 40.0, "SDに保存したマクロはありません", 13.0, FG);
             }
-            for (i, n) in app.load_names.iter().enumerate().take(8) {
+            for (i, (_, n)) in app.load_names.iter().enumerate().take(8) {
                 let y = 18 + i as i32 * 17;
                 if i == app.load_sel {
                     fb.rect(0, y, fb.w as i32, 17, SEL);
@@ -1201,11 +1209,51 @@ fn draw_macro(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, perms: &[[usi
     for (i, l) in lines.iter().enumerate() {
         t.draw(fb, 4.0, 106.0 + i as f32 * 14.0, l, 11.0, if i + 1 == lines.len() { DIM } else { FG });
     }
+    if let Some(ni) = &app.name_in {
+        draw_name_input(fb, t, ni);
+        return;
+    }
     match &app.input {
-        Some((Input::Name, s)) => footer(fb, t, &format!("名前(英数字): {s}_  Enter 決定  Esc やめる")),
         Some((Input::Code, s)) => footer(fb, t, &format!("共有コード: {s}_  Enter 読む  Esc やめる")),
         None => footer(fb, t, "Enter 切替 ZC 変更 A足す D消す W保存 L読込 G使う H 他のキー"),
     }
+}
+
+/// 名前の入力の欄(画面の下)。確定した文字・打っているかな(下線)・変換中の文節(今の文節は色を変える)。
+fn draw_name_input(fb: &mut Fb, t: &Text, ni: &name_input::NameInput) {
+    let (y, size) = (fb.h as i32 - 40, 13.0_f32);
+    fb.rect(0, y - 2, fb.w as i32, 40, BG);
+    fb.rect(0, y - 2, fb.w as i32, 1, DIM);
+    let badge = if ni.kana_on { "あ" } else { "A" };
+    let mut x = 4.0;
+    t.draw(fb, x, y as f32, &format!("名前[{badge}]"), size, HI);
+    x += t.width(&format!("名前[{badge}]"), size) + 6.0;
+    t.draw(fb, x, y as f32, &ni.text, size, FG);
+    x += t.width(&ni.text, size);
+    let (kana, segs, cur) = ni.preedit();
+    if !kana.is_empty() {
+        let w = t.width(&kana, size);
+        t.draw(fb, x, y as f32, &kana, size, FG);
+        fb.rect(x as i32, y + size as i32 + 2, w as i32, 1, FG);
+        x += w;
+    }
+    for (i, s) in segs.iter().enumerate() {
+        let w = t.width(s, size);
+        if i == cur {
+            fb.rect(x as i32, y - 1, w as i32 + 1, size as i32 + 4, SEL);
+        }
+        t.draw(fb, x, y as f32, s, size, FG);
+        fb.rect(x as i32, y + size as i32 + 2, (w as i32 - 1).max(1), 1, FG);
+        x += w + 1.0;
+    }
+    if segs.is_empty() {
+        t.draw(fb, x, y as f32, "_", size, FG);
+    }
+    let hint = match ni.candidate() {
+        Some((i, n)) => format!("候補 {i}/{n}  Space次 ↑前 ←→文節 ZC文節の長さ Enter確定 Esc戻す"),
+        None => "Tab あ/A  Space 変換  Enter 決定  BS 消す  Esc やめる".into(),
+    };
+    footer(fb, t, &hint);
 }
 
 /// 説明の画面のページ数(draw_help の pages と同じ数にする)。
@@ -1266,8 +1314,8 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "条件を組み、当てはまるレースを絞り込みます。".into(),
             "Enter: 項目→値→比べ方  Z C: 変える".into(),
             "A: 条件を足す  D: 消す  G: 使う・外す".into(),
-            "N: 名前  W: SDに保存  L: SDから読込".into(),
-            "K: 共有(ファイルとコード)  I: コードを打込".into(),
+            "N: 名前(Tab かな/英数  Space 漢字に変換)".into(),
+            "W: SDに保存 L: SDから読込 K: 共有 I: コード".into(),
             "動き: 一覧・締切の通知・印・成績の集計".into(),
             "Lの一覧に、使い方の例のマクロが3つあります。".into(),
         ],
@@ -1368,6 +1416,8 @@ fn main() {
         mac_scroll: 0,
         only_mac: false,
         input: None,
+        name_in: None,
+        anthy: None,
         load_names: vec![],
         load_sel: 0,
     };
@@ -1402,6 +1452,38 @@ fn main() {
         for k in pressed {
             dirty = true;
             let ymd = add_days(&today, app.day_ofs);
+            // 名前の入力(英数字とかな漢字): ほかのキー操作より先に受ける
+            if let Some(ni) = app.name_in.as_mut() {
+                use name_input::Key as NK;
+                let conv = ni.converting();
+                let nk = match k {
+                    KEY_ESC => Some(NK::Esc),
+                    KEY_BACKSPACE => Some(NK::Back),
+                    KEY_ENTER => Some(NK::Enter),
+                    KEY_TAB => Some(NK::Tab),
+                    KEY_SPACE => Some(NK::Space),
+                    KEY_LEFT => Some(NK::Left),
+                    KEY_RIGHT => Some(NK::Right),
+                    KEY_UP => Some(NK::Up),
+                    KEY_DOWN => Some(NK::Down),
+                    KEY_Z if conv => Some(NK::Shrink),
+                    KEY_C if conv => Some(NK::Grow),
+                    _ => key_char(k).map(NK::Char),
+                };
+                if let Some(nk) = nk {
+                    match ni.key(nk, &mut app.anthy) {
+                        name_input::Done::Continue => {}
+                        name_input::Done::Cancel => app.name_in = None,
+                        name_input::Done::Accept(name) => {
+                            app.name_in = None;
+                            if !name.is_empty() {
+                                app.mac.name = name;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             // 打ち込みの欄: ほかのキー操作より先に受ける
             if let Some((kind, text)) = app.input.as_mut() {
                 match k {
@@ -1413,11 +1495,6 @@ fn main() {
                         let (kind, text) = (*kind, text.clone());
                         app.input = None;
                         match kind {
-                            Input::Name => {
-                                if let Some(stem) = macros::file_stem(&text) {
-                                    app.mac.name = stem;
-                                }
-                            }
                             Input::Code => match macros::from_share_code(&text) {
                                 Ok(m) => {
                                     app.mac = m;
@@ -1431,7 +1508,7 @@ fn main() {
                     }
                     _ => {
                         if let Some(c) = key_char(k) {
-                            if text.chars().count() < if *kind == Input::Code { 90 } else { 24 } {
+                            if text.chars().count() < 90 {
                                 text.push(c);
                             }
                         }
@@ -1478,7 +1555,7 @@ fn main() {
                 (Screen::MacroLoad, KEY_UP | KEY_F) => app.load_sel = app.load_sel.saturating_sub(1),
                 (Screen::MacroLoad, KEY_DOWN | KEY_X) => app.load_sel = (app.load_sel + 1).min(app.load_names.len().saturating_sub(1)),
                 (Screen::MacroLoad, KEY_ENTER) => {
-                    if let Some(stem) = app.load_names.get(app.load_sel).cloned() {
+                    if let Some((stem, _)) = app.load_names.get(app.load_sel).cloned() {
                         match macros::load(&stem) {
                             Ok(m) => {
                                 app.mac = m;
@@ -1493,13 +1570,13 @@ fn main() {
                     }
                 }
                 (Screen::MacroLoad, KEY_D) => {
-                    if let Some(stem) = app.load_names.get(app.load_sel).cloned() {
+                    if let Some((stem, _)) = app.load_names.get(app.load_sel).cloned() {
                         macros::remove(&stem);
                         if app.mac_stem.as_deref() == Some(stem.as_str()) {
                             app.mac_stem = None;
                             save_active_macro(None);
                         }
-                        app.load_names = macros::list();
+                        app.load_names = macros::list_named();
                         app.load_sel = app.load_sel.min(app.load_names.len().saturating_sub(1));
                     }
                 }
@@ -1545,13 +1622,13 @@ fn main() {
                         app.mac.conds.remove(app.mac_sel);
                     }
                 }
-                (Screen::Macro, KEY_N) => app.input = Some((Input::Name, app.mac.name.clone())),
+                (Screen::Macro, KEY_N) => app.name_in = Some(name_input::NameInput::new(&app.mac.name)),
                 (Screen::Macro, KEY_I) => app.input = Some((Input::Code, String::new())),
                 (Screen::Macro, KEY_K) => app.screen = Screen::MacroShare,
                 (Screen::Macro, KEY_W) => {
                     if app.mac.name.is_empty() {
-                        app.input = Some((Input::Name, String::new()));
-                        app.banner = Some(("名前を付けてから保存します(英数字)".into(), Instant::now()));
+                        app.name_in = Some(name_input::NameInput::new(""));
+                        app.banner = Some(("名前を付けてから保存します".into(), Instant::now()));
                     } else {
                         match macros::save(&app.mac) {
                             Ok(_) => {
@@ -1567,7 +1644,7 @@ fn main() {
                     }
                 }
                 (Screen::Macro, KEY_L) => {
-                    app.load_names = macros::list();
+                    app.load_names = macros::list_named();
                     app.load_sel = 0;
                     app.screen = Screen::MacroLoad;
                 }
@@ -1897,7 +1974,8 @@ mod preview {
                 macros::Cond { field: macros::Field::NatWin(2), op: macros::Op::Le, value: 6.5 },
             ], actions: macros::Actions::default() },
             mac_stem: Some("A1in1".into()), mac_on: true, mac_sel: 1, mac_part: 2, mac_scroll: 0, only_mac: false, input: None,
-            load_names: vec!["A1in1".into(), "fromfriend".into()], load_sel: 1,
+            name_in: None, anthy: None,
+            load_names: vec![("A1in1".into(), "A1in1".into()), ("m1a2b3c4d".into(), "本命狙い".into())], load_sel: 1,
         };
         let pr = model::params();
         std::fs::create_dir_all(&out).unwrap();
@@ -1911,6 +1989,20 @@ mod preview {
         draw(&mut fb, &t, &mut app, &store, &pr, &perms);
         png(&fb, &out.join("macro_input.png"));
         app.input = None;
+        // 名前の入力: かなを打っている所と、変換している所
+        let mut ni = name_input::NameInput::new("1号艇");
+        for c in "honmei".chars() {
+            ni.key(name_input::Key::Char(c), &mut app.anthy);
+        }
+        app.name_in = Some(ni);
+        draw(&mut fb, &t, &mut app, &store, &pr, &perms);
+        png(&fb, &out.join("macro_name_kana.png"));
+        if let Some(ni) = app.name_in.as_mut() {
+            ni.key(name_input::Key::Space, &mut app.anthy);
+        }
+        draw(&mut fb, &t, &mut app, &store, &pr, &perms);
+        png(&fb, &out.join("macro_name_conv.png"));
+        app.name_in = None;
         app.screen = Screen::Races;
         app.by_time = false;
         draw(&mut fb, &t, &mut app, &store, &pr, &perms);

@@ -48,6 +48,7 @@ Architecture: ${ARCH}
 Maintainer: lafine1211 <lafine1211@users.noreply.github.com>
 Installed-Size: \${INSTALLED_KB}
 Depends: libc6 (>= 2.34), curl, fonts-noto-cjk
+Recommends: anthy, libanthy1t64 | libanthy1
 Homepage: https://github.com/lafine1211/KyoteiMania
 Description: Previous-day trifecta prediction for Japanese boat racing
  Predicts every race from the official program and period statistics
