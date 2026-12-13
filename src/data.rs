@@ -95,6 +95,8 @@ pub struct Race {
     pub rno: u32,
     pub name: String,
     pub deadline: String,
+    /// Day of the meeting (1 = first day), from the venue's header; 1 when missing.
+    pub day: u32,
     pub boats: Vec<Option<Boat>>, // index 0..6 = frame 1..6
 }
 
@@ -108,17 +110,26 @@ impl Race {
 pub fn parse_program(text: &str) -> Vec<Race> {
     let venue_re = Regex::new(r"^(\d\d)BBGN").unwrap();
     let race_re = Regex::new(r"^\s*(\d{1,2})R\s").unwrap();
+    let day_re = Regex::new(r"^\s+第\s*(\d+)日\s").unwrap();
     let head_re = Regex::new(r"^\s*(\d{1,2})R\s+(.+?)\s+H\d+m\s+電話投票締切予定(\d{1,2}:\d{2})").unwrap();
     let boat_re = Regex::new(r"^([1-6]) (\d{4})(.+?)(\d{2})(\D{2})(\d{2})([AB][12])\s*(\d{1,2}\.\d{2})\s*(\d{1,3}\.\d{2})\s*(\d{1,2}\.\d{2})\s*(\d{1,3}\.\d{2})\s*(\d{1,3})\s+(\d{1,3}\.\d{2})\s*(\d{1,3})\s+(\d{1,3}\.\d{2})").unwrap();
     let mut out: Vec<Race> = vec![];
     let mut venue: Option<u32> = None;
+    let mut day: Option<u32> = None;
     let mut cur: Option<usize> = None;
     for raw in text.split('\n') {
         let line: String = raw.trim_end_matches('\r').nfkc().collect();
         if let Some(m) = venue_re.captures(&line) {
             venue = m[1].parse().ok();
+            day = None;
             cur = None;
             continue;
+        }
+        if venue.is_some() && day.is_none() {
+            if let Some(m) = day_re.captures(&line) {
+                day = m[1].parse().ok();
+                continue;
+            }
         }
         if let (Some(v), Some(m)) = (venue, race_re.captures(&line)) {
             let rno: u32 = m[1].parse().unwrap_or(0);
@@ -126,7 +137,7 @@ pub fn parse_program(text: &str) -> Vec<Race> {
                 .captures(&line)
                 .map(|h| (h[2].trim().to_string(), h[3].to_string()))
                 .unwrap_or_default();
-            out.push(Race { venue: v, rno, name, deadline, boats: vec![None; 6] });
+            out.push(Race { venue: v, rno, name, deadline, day: day.unwrap_or(1), boats: vec![None; 6] });
             cur = Some(out.len() - 1);
             continue;
         }
@@ -167,6 +178,9 @@ pub struct Course {
 pub struct Racer {
     pub avg_st: Option<f64>,          // lines of 92 bytes or more
     pub sex: Option<f64>,             // lines of 386 bytes or more (with per-course stats)
+    pub ability: Option<f64>,         // this period's ability index (x100), same lines
+    pub ability_prev: Option<f64>,    // the previous period's
+    pub flying: f64,                  // flying starts in the period, all courses
     pub courses: Option<Vec<Course>>, // index 0..6 = course 1..6
 }
 
@@ -191,6 +205,9 @@ pub fn parse_fan(raw: &[u8]) -> HashMap<u32, Racer> {
         let mut r = Racer { avg_st: num(&line[79..82], 100.0), ..Default::default() };
         if line.len() >= 386 {
             r.sex = num(&line[48..49], 1.0);
+            r.ability = num(&line[170..174], 1.0);
+            r.ability_prev = num(&line[166..170], 1.0);
+            r.flying = (0..6).filter_map(|k| line.get(216 + 34 * k..(218 + 34 * k).min(line.len())).and_then(|b| num(b, 1.0))).sum();
             let mut cs = vec![];
             for k in 0..6 {
                 let o = 82 + 13 * k; // n(3) p2(4) st(3) srank(3)
@@ -280,6 +297,32 @@ pub struct Table {
     pub a: HashMap<String, [u32; 3]>,
     /// "racer-venue" -> [finishes, top 3, wins].
     pub v: HashMap<String, [u32; 3]>,
+    /// racer -> [[day, points], ...]: finishes of the last 90 days (1st 10, 2nd 8, 3rd 6, 4th 4, 5th 2, 6th 1).
+    #[serde(default)]
+    pub r: HashMap<String, Vec<(String, f64)>>,
+    /// racer -> [[day, venue, first day of the meeting, points, exhibition time], ...]: entries of the last 14 days.
+    #[serde(default)]
+    pub s: HashMap<String, Vec<(String, u32, String, Option<f64>, Option<f64>)>>,
+}
+
+/// YYYYMMDD plus `n` days.
+pub fn ymd_add(ymd: &str, n: i64) -> String {
+    let (y, m, d) = (ymd[..4].parse::<i64>().unwrap_or(2000), ymd[4..6].parse::<i64>().unwrap_or(1), ymd[6..8].parse::<i64>().unwrap_or(1));
+    // days from civil (Howard Hinnant), then back
+    let yy = if m <= 2 { y - 1 } else { y };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let z = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy + n;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}{m:02}{d:02}")
 }
 
 pub fn parse_table(gz: &[u8]) -> Result<Table, String> {
@@ -308,6 +351,42 @@ impl Table {
         let vw1 = (vw + 5.0 * aw1) / (vn + 5.0);
         [(vt3 - at3) * 10.0, (vw1 - aw1) * 10.0, vn.min(60.0) / 10.0]
     }
+    /// Recent and meeting form for the six boats (same as data/x37.py feats in the research code):
+    /// [recent rate, recent starts, meeting rate, meeting starts, exhibition vs race, no exhibition].
+    pub fn form(&self, ymd: &str, venue: u32, day: u32, tobans: &[u32; 6]) -> [[f64; 6]; 6] {
+        const MEAN: f64 = 31.0 / 6.0;
+        let lo = ymd_add(ymd, -90);
+        let start = ymd_add(ymd, 1 - day as i64);
+        let mut rows = [[0.0; 6]; 6];
+        let mut ets: [Option<f64>; 6] = [None; 6];
+        for (j, t) in tobans.iter().enumerate() {
+            let key = t.to_string();
+            let rr: Vec<f64> = self.r.get(&key).map(|l| l.iter().filter(|(d, _)| d.as_str() >= lo.as_str() && d.as_str() < ymd).map(|(_, p)| *p).collect()).unwrap_or_default();
+            let ss: Vec<_> = self.s.get(&key).map(|l| l.iter().filter(|e| e.0.as_str() < ymd && e.1 == venue && e.2 == start).collect()).unwrap_or_default();
+            let pp: Vec<f64> = ss.iter().filter_map(|e| e.3).collect();
+            let ee: Vec<f64> = ss.iter().filter_map(|e| e.4).collect();
+            let n = |v: &Vec<f64>| v.len() as f64;
+            rows[j] = [
+                (rr.iter().sum::<f64>() + 3.0 * MEAN) / (n(&rr) + 3.0) / 10.0,
+                n(&rr).min(30.0) / 10.0,
+                (pp.iter().sum::<f64>() + 2.0 * MEAN) / (n(&pp) + 2.0) / 10.0,
+                n(&pp).min(10.0) / 10.0,
+                0.0,
+                0.0,
+            ];
+            if !ee.is_empty() {
+                ets[j] = Some(ee.iter().sum::<f64>() / n(&ee));
+            }
+        }
+        let have: Vec<f64> = ets.iter().flatten().copied().collect();
+        for j in 0..6 {
+            match ets[j] {
+                Some(e) if have.len() >= 2 => rows[j][4] = (have.iter().sum::<f64>() / have.len() as f64 - e) * 10.0,
+                _ => rows[j][5] = 1.0,
+            }
+        }
+        rows
+    }
 }
 
 #[cfg(test)]
@@ -324,5 +403,42 @@ mod fetch_error_tests {
         assert_eq!(fetch_error(Some(22), "curl: (22) The requested URL returned error: 404"), "まだ公開されていません");
         assert!(fetch_error(Some(60), "").contains("時刻"));
         assert_eq!(fetch_error(Some(3), "curl: (3) URL rejected: Bad hostname here"), "curl: (3) URL rejected: Bad ho");
+    }
+}
+
+#[cfg(test)]
+mod form_tests {
+    use super::{ymd_add, Table};
+
+    #[test]
+    fn ymd_add_crosses_months_years_and_leap_days() {
+        assert_eq!(ymd_add("20240301", -1), "20240229");
+        assert_eq!(ymd_add("20251231", 1), "20260101");
+        assert_eq!(ymd_add("20261201", -90), "20260902");
+        assert_eq!(ymd_add("20240115", 0), "20240115");
+    }
+
+    #[test]
+    fn form_counts_only_earlier_days_of_the_same_meeting() {
+        let mut t = Table::default();
+        t.r.insert("1111".into(), vec![("20261128".into(), 10.0), ("20261201".into(), 8.0)]);
+        // day 3 of a meeting that started 20261129 at venue 24; one entry at another meeting is ignored
+        t.s.insert(
+            "1111".into(),
+            vec![
+                ("20261129".into(), 24, "20261129".into(), Some(10.0), Some(6.70)),
+                ("20261130".into(), 24, "20261129".into(), None, Some(6.80)),
+                ("20261126".into(), 12, "20261124".into(), Some(1.0), Some(6.90)),
+            ],
+        );
+        t.s.insert("2222".into(), vec![("20261130".into(), 24, "20261129".into(), Some(6.0), Some(6.85))]);
+        let f = t.form("20261201", 24, 3, &[1111, 2222, 3, 4, 5, 6]);
+        let mean = 31.0 / 6.0;
+        assert!((f[0][0] - (10.0 + 3.0 * mean) / 4.0 / 10.0).abs() < 1e-12);
+        assert!((f[0][2] - (10.0 + 2.0 * mean) / 3.0 / 10.0).abs() < 1e-12);
+        assert!((f[0][3] - 0.1).abs() < 1e-12);
+        // exhibition: racer 1111 averages 6.75, 2222 6.85, race average 6.80
+        assert!((f[0][4] - 0.5).abs() < 1e-9 && (f[1][4] + 0.5).abs() < 1e-9);
+        assert_eq!((f[2][4], f[2][5]), (0.0, 1.0));
     }
 }

@@ -3,7 +3,7 @@ use crate::data::{Race, Racer, Table};
 use serde::Deserialize;
 use std::collections::HashMap;
 
-pub const NF: usize = 71;
+pub const NF: usize = 80;
 const LANE_W: [f64; 6] = [0.55, 0.14, 0.12, 0.11, 0.05, 0.02];
 const LANE_P2: [f64; 6] = [0.72, 0.38, 0.33, 0.30, 0.17, 0.10];
 
@@ -33,6 +33,13 @@ pub struct Params {
 
 pub fn params() -> Params {
     serde_json::from_str(include_str!("../model/params.json")).expect("params.json")
+}
+
+/// The earlier weights (71 features), kept for the yellow star: a race is yellow only when both sets of weights
+/// see the same four boats with a large rank distance.
+fn params_b1() -> &'static Params {
+    static P: std::sync::OnceLock<Params> = std::sync::OnceLock::new();
+    P.get_or_init(|| serde_json::from_str(include_str!("../model/params-b1.json")).expect("params-b1.json"))
 }
 
 /// The 120 ordered trifectas, in itertools.permutations order.
@@ -79,6 +86,8 @@ pub fn features(race: &Race, fan: &HashMap<u32, Racer>, ymd: &str, table: Option
     let women = gr == "Lady" || gr == "Venus";
     let rookie = gr == "Rookie";
     let mut rows = [[0.0; NF]; 6];
+    let tobans: [u32; 6] = std::array::from_fn(|j| boats[j].toban);
+    let form = tb.form(ymd, race.venue, race.day, &tobans);
     for (j, v) in boats.iter().enumerate() {
         let q = fan.get(&v.toban);
         let cs = q.and_then(|q| q.courses.as_ref()).map(|c| c[j].clone()).unwrap_or_default();
@@ -113,6 +122,14 @@ pub fn features(race: &Race, fan: &HashMap<u32, Racer>, ymd: &str, table: Option
         r.extend([b(j == 0 && top), b(j == 0 && gr == "G2"), b(j == 0 && gr == "G3"), b(j == 0 && women), b(j == 0 && rookie), b(j == 0 && gr == "Takumi")]);
         r.extend([b(top) * dn, b(women) * dn, b(rookie) * dn]);
         r.extend(tb.affinity(v.toban, race.venue));
+        let (ab, abp) = (q.and_then(|q| q.ability), q.and_then(|q| q.ability_prev));
+        let fl = q.map(|q| q.flying).unwrap_or(0.0);
+        let dab = match (ab, abp) {
+            (Some(a), Some(p)) if a != 0.0 && p != 0.0 => a - p,
+            _ => 0.0,
+        };
+        r.extend([ab.unwrap_or(0.0) / 1000.0, dab / 1000.0, fl.min(3.0)]);
+        r.extend(form[j]);
         rows[j].copy_from_slice(&r);
     }
     Some(rows)
@@ -158,11 +175,29 @@ pub fn agreement(perms: &[[usize; 3]], p: &[f64], top3: &[f64; 6]) -> (bool, u32
 }
 
 pub fn predict(pr: &Params, perms: &[[usize; 3]], x: &[[f64; NF]; 6]) -> Prediction {
+    let mut pred = select(pr, perms, trifecta(pr, perms, x), &[]);
+    if pred.b1 {
+        let old = trifecta(params_b1(), perms, x);
+        let mut top3 = [0.0; 6];
+        for (i, c) in perms.iter().enumerate() {
+            for &j in c {
+                top3[j] += old[i];
+            }
+        }
+        let (agree, dist) = agreement(perms, &old, &top3);
+        pred.b1 = agree && dist >= B1_MIN_DIST;
+    }
+    pred
+}
+
+/// The 120 trifecta probabilities. The weights use the first `pr.mu.len()` features.
+fn trifecta(pr: &Params, perms: &[[usize; 3]], x: &[[f64; NF]; 6]) -> Vec<f64> {
+    let nf = pr.mu.len().min(NF);
     let mut e = [[0.0f64; 6]; 3];
     for s in 0..3 {
         let mut u = [0.0; 6];
         for j in 0..6 {
-            u[j] = (0..NF).map(|k| (x[j][k] - pr.mu[k]) / pr.sd[k] * pr.w[s][k]).sum();
+            u[j] = (0..nf).map(|k| (x[j][k] - pr.mu[k]) / pr.sd[k] * pr.w[s][k]).sum();
         }
         let m = u.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         for j in 0..6 {
@@ -172,11 +207,10 @@ pub fn predict(pr: &Params, perms: &[[usize; 3]], x: &[[f64; NF]; 6]) -> Predict
     let s0: f64 = e[0].iter().sum();
     let s1: f64 = e[1].iter().sum();
     let s2: f64 = e[2].iter().sum();
-    let p: Vec<f64> = perms
+    perms
         .iter()
         .map(|&[a, b, c]| e[0][a] / s0 * e[1][b] / (s1 - e[1][a]) * e[2][c] / (s2 - e[2][a] - e[2][b]))
-        .collect();
-    select(pr, perms, p, &[])
+        .collect()
 }
 
 /// Four boats, main line and confidence from trifecta probabilities. Boats in `scratched` are treated as
