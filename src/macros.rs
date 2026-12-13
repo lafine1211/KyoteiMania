@@ -470,17 +470,17 @@ pub fn samples() -> Vec<Macro> {
     let c = |field, op, value| Cond { field, op, value };
     vec![
         Macro {
-            name: "In1A1".into(),
+            name: "1号艇A1で本命".into(),
             conds: vec![c(Field::BoatGrade(0), Op::Eq, 0.0), c(Field::TopBoat, Op::Eq, 1.0), c(Field::TopWin, Op::Ge, 60.0)],
             actions: Actions { list: true, notify: false, mark: true, tally: true },
         },
         Macro {
-            name: "YellowBox".into(),
+            name: "黄色の★".into(),
             conds: vec![c(Field::Yellow, Op::Eq, 1.0), c(Field::Star, Op::Ge, 3.0)],
             actions: Actions { list: true, notify: false, mark: true, tally: true },
         },
         Macro {
-            name: "Night4".into(),
+            name: "17時以降★4".into(),
             conds: vec![c(Field::Hour, Op::Ge, 17.0), c(Field::Star, Op::Ge, 4.0)],
             actions: Actions { list: true, notify: true, mark: true, tally: true },
         },
@@ -495,7 +495,8 @@ pub fn install_samples() {
         return;
     }
     for m in samples() {
-        let p = dir().join(format!("{}.json", m.name));
+        let Some(stem) = file_stem(&m.name) else { continue };
+        let p = dir().join(format!("{stem}.json"));
         if !p.exists() {
             let _ = std::fs::write(&p, serde_json::to_string_pretty(&m).unwrap_or_default());
         }
@@ -506,7 +507,7 @@ pub fn install_samples() {
 // ---------- 共有コード ----------
 //
 // マクロを、打ち込める短い文字列にする: "KM1-" に続けて、Crockford の base32(0-9 と、I L O U を除く A-Z)を
-// 4 文字ずつハイフンで区切る。中身は、版(1)、動き(4 ビット)、名前の長さと名前(ASCII)、条件の数と、条件ごとの
+// 4 文字ずつハイフンで区切る。中身は、版(1)、動き(4 ビット)、名前の長さと名前(UTF-8)、条件の数と、条件ごとの
 // 項目の番号・比べ方・値(値は刻みが 1 未満なら 10 倍した整数)、最後に全体の和(1 バイト)。
 
 const B32: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -764,17 +765,17 @@ mod tests {
     fn samples_are_valid_installed_once_and_not_restored_after_removal() {
         let _g = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for m in samples() {
-            assert_eq!(file_stem(&m.name).as_deref(), Some(m.name.as_str()));
+            assert!(file_stem(&m.name).is_some_and(|s| s.is_ascii()));
             assert!(!m.conds.is_empty());
             assert_eq!(from_share_code(&share_code(&m)).unwrap(), m);
         }
         let home = std::env::temp_dir().join(format!("km-samples-{}", std::process::id()));
         std::env::set_var("HOME", &home);
         install_samples();
-        let mut names = list();
+        let mut names: Vec<String> = list_named().into_iter().map(|(_, n)| n).collect();
         names.sort();
-        assert_eq!(names, vec!["In1A1", "Night4", "YellowBox"]);
-        remove("Night4");
+        assert_eq!(names, vec!["17時以降★4", "1号艇A1で本命", "黄色の★"]);
+        remove(&file_stem("17時以降★4").unwrap());
         install_samples();
         assert_eq!(list().len(), 2);
         let _ = std::fs::remove_dir_all(&home);
