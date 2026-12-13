@@ -157,6 +157,69 @@ pub struct Cond {
     pub op: Op,
     /// 数はその値、選ぶ値は一覧の番号、はい・いいえは 1 / 0。
     pub value: f64,
+    /// 前の条件と「または」(OR)でつなぐ。false は「かつ」(AND)。1 つ目の条件では使わない。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub or: bool,
+    /// 条件の前の「(」と、後ろの「)」の数(0〜3)。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub open: u8,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub close: u8,
+}
+
+fn is_zero(n: &u8) -> bool {
+    *n == 0
+}
+
+/// かっこが合っているか(途中で「)」が多くならず、最後に数がそろう)。
+pub fn parens_ok(conds: &[Cond]) -> bool {
+    let mut d: i32 = 0;
+    for c in conds {
+        d += c.open as i32 - c.close as i32;
+        if d < 0 {
+            return false;
+        }
+    }
+    d == 0
+}
+
+enum Tok {
+    Open,
+    Close,
+    And,
+    Or,
+    Val(bool),
+}
+
+/// かっこ → AND → OR の順に計算する。
+fn eval(t: &[Tok], i: &mut usize) -> bool {
+    let mut any = false;
+    let mut group = true;
+    loop {
+        let v = match t.get(*i) {
+            Some(Tok::Open) => {
+                *i += 1;
+                let v = eval(t, i);
+                *i += 1; // 「)」
+                v
+            }
+            Some(Tok::Val(v)) => {
+                *i += 1;
+                *v
+            }
+            _ => false,
+        };
+        group &= v;
+        match t.get(*i) {
+            Some(Tok::And) => *i += 1,
+            Some(Tok::Or) => {
+                *i += 1;
+                any |= group;
+                group = true;
+            }
+            _ => return any || group,
+        }
+    }
 }
 
 impl Cond {
@@ -172,7 +235,7 @@ impl Cond {
             Kind::Bool => 1.0,
             Kind::Choice(_) => 0.0,
         };
-        Cond { field, op: ops(field)[0], value }
+        Cond { field, op: ops(field)[0], value, or: false, open: 0, close: 0 }
     }
 
     /// 値を 1 段動かす(dir は +1 / -1)。選ぶ値とはい・いいえは一回りする。
@@ -345,9 +408,23 @@ impl RaceView<'_> {
         }
     }
 
-    /// すべての条件を満たすか。条件が 1 つもないマクロは、何にも当てはまらない。
+    /// 条件を満たすか。かっこの中、AND、OR の順に計算する(「A AND B OR C」は「(A かつ B) または C」)。
+    /// 条件が 1 つもないマクロは、何にも当てはまらない。
+    /// かっこが合っていないマクロも、何にも当てはまらない。
     pub fn matches(&self, m: &Macro) -> bool {
-        !m.conds.is_empty() && m.conds.iter().all(|c| self.matches_cond(c))
+        if m.conds.is_empty() || !parens_ok(&m.conds) {
+            return false;
+        }
+        let mut t = vec![];
+        for (i, c) in m.conds.iter().enumerate() {
+            if i > 0 {
+                t.push(if c.or { Tok::Or } else { Tok::And });
+            }
+            t.extend((0..c.open).map(|_| Tok::Open));
+            t.push(Tok::Val(self.matches_cond(c)));
+            t.extend((0..c.close).map(|_| Tok::Close));
+        }
+        eval(&t, &mut 0)
     }
 }
 
@@ -472,7 +549,7 @@ pub fn record(stem: &str, ymd: &str, r: &DayResult) {
 
 /// 使い方の例のマクロ(儲かる条件ではない)。
 pub fn samples() -> Vec<Macro> {
-    let c = |field, op, value| Cond { field, op, value };
+    let c = |field, op, value| Cond { field, op, value, or: false, open: 0, close: 0 };
     vec![
         Macro {
             name: "1号艇A1で本命".into(),
@@ -540,7 +617,7 @@ pub fn install_samples() {
 // ---------- 共有コード ----------
 //
 // マクロを、打ち込める短い文字列にする: "KM1-" に続けて、Crockford の base32(0-9 と、I L O U を除く A-Z)を
-// 4 文字ずつハイフンで区切る。中身は、版(1)、動き(4 ビット)、名前の長さと名前(UTF-8)、条件の数と、条件ごとの
+// 4 文字ずつハイフンで区切る(比べ方のバイトには、OR でつなぐ印とかっこの数も入れる)。中身は、版(1)、動き(4 ビット)、名前の長さと名前(UTF-8)、条件の数と、条件ごとの
 // 項目の番号・比べ方・値(値は刻みが 1 未満なら 10 倍した整数)、最後に全体の和(1 バイト)。
 
 const B32: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -580,7 +657,9 @@ pub fn share_code(m: &Macro) -> String {
     b.push(m.conds.len().min(255) as u8);
     for c in m.conds.iter().take(255) {
         b.push(fields.iter().position(|f| *f == c.field).unwrap_or(0) as u8);
-        b.push(match c.op { Op::Eq => 0, Op::Ne => 1, Op::Ge => 2, Op::Le => 3 });
+        // 比べ方(下 2 ビット)、OR でつなぐか(0x04)、「(」の数(0x18)、「)」の数(0x60)
+        let op = match c.op { Op::Eq => 0, Op::Ne => 1, Op::Ge => 2, Op::Le => 3 };
+        b.push(op | (c.or as u8) << 2 | (c.open.min(3)) << 3 | (c.close.min(3)) << 5);
         b.extend((value_int(c.field, c.value).clamp(0, 65535) as u16).to_be_bytes());
     }
     let sum = b.iter().fold(0u8, |a, x| a.wrapping_add(*x));
@@ -649,9 +728,13 @@ pub fn from_share_code(code: &str) -> Result<Macro, &'static str> {
     for _ in 0..nc {
         let c = take(4)?;
         let field = *fields.get(c[0] as usize).ok_or("知らない項目があります")?;
-        let op = match c[1] { 0 => Op::Eq, 1 => Op::Ne, 2 => Op::Ge, 3 => Op::Le, _ => return Err("知らない比べ方があります") };
+        if c[1] & 0x80 != 0 {
+            return Err("知らない比べ方があります");
+        }
+        let (or, open, close) = (c[1] & 4 != 0, (c[1] >> 3) & 3, (c[1] >> 5) & 3);
+        let op = match c[1] & 3 { 0 => Op::Eq, 1 => Op::Ne, 2 => Op::Ge, 3 => Op::Le, _ => return Err("知らない比べ方があります") };
         let value = value_from_int(field, u16::from_be_bytes([c[2], c[3]]) as i32);
-        conds.push(Cond { field, op, value });
+        conds.push(Cond { field, op, value, or, open, close });
     }
     Ok(Macro { name, conds, actions })
 }
@@ -688,7 +771,7 @@ mod tests {
         let perms = crate::model::perms();
         let (r, p) = (race(), pred(&perms));
         let v = RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms };
-        let c = |f, op, value| Cond { field: f, op, value };
+        let c = |f, op, value| Cond { field: f, op, value, or: false, open: 0, close: 0 };
         assert!(v.matches_cond(&c(Field::Star, Op::Ge, 4.0)));
         assert!(!v.matches_cond(&c(Field::Star, Op::Ge, 5.0)));
         assert!(v.matches_cond(&c(Field::Yellow, Op::Eq, 1.0)));
@@ -712,6 +795,38 @@ mod tests {
         let m = Macro { name: "t".into(), conds: vec![c(Field::Star, Op::Ge, 4.0), c(Field::BoatGrade(0), Op::Eq, 0.0)], actions: Actions::default() };
         assert!(v.matches(&m));
         assert!(!v.matches(&Macro { conds: vec![], ..m.clone() }));
+        // OR: AND を先に計算する。T=成り立つ、F=成り立たない
+        let t = c(Field::Star, Op::Ge, 4.0);
+        let f = c(Field::Star, Op::Ge, 5.0);
+        let or = |mut x: Cond| {
+            x.or = true;
+            x
+        };
+        let mm = |conds: Vec<Cond>| Macro { conds, ..m.clone() };
+        assert!(v.matches(&mm(vec![f.clone(), or(t.clone())]))); // F OR T
+        assert!(!v.matches(&mm(vec![f.clone(), or(f.clone())]))); // F OR F
+        assert!(v.matches(&mm(vec![t.clone(), f.clone(), or(t.clone())]))); // (T AND F) OR T
+        assert!(!v.matches(&mm(vec![t.clone(), f.clone(), or(t.clone()), f.clone()]))); // (T AND F) OR (T AND F)
+        assert!(v.matches(&mm(vec![f.clone(), or(t.clone()), t.clone()]))); // F OR (T AND T)
+        assert!(v.matches(&mm(vec![or(t.clone())]))); // 1 つ目の OR は使わない
+        // かっこ
+        let p = |mut x: Cond, open: u8, close: u8| {
+            x.open = open;
+            x.close = close;
+            x
+        };
+        // T AND (F OR T) = T、(T AND F) OR T = T、F AND (T OR T) = F
+        assert!(v.matches(&mm(vec![t.clone(), p(f.clone(), 1, 0), p(or(t.clone()), 0, 1)])));
+        assert!(!v.matches(&mm(vec![f.clone(), p(t.clone(), 1, 0), p(or(t.clone()), 0, 1)])));
+        // かっこが無ければ F AND T OR T = (F AND T) OR T = T。かっこで答えが変わる
+        assert!(v.matches(&mm(vec![f.clone(), t.clone(), or(t.clone())])));
+        // 入れ子: ((F OR T) AND T) = T、(F OR (T AND F)) = F
+        assert!(v.matches(&mm(vec![p(f.clone(), 2, 0), p(or(t.clone()), 0, 1), p(t.clone(), 0, 1)])));
+        assert!(!v.matches(&mm(vec![p(f.clone(), 1, 0), p(or(t.clone()), 1, 0), p(f.clone(), 0, 2)])));
+        // かっこが合わないときは当てはまらない
+        assert!(!v.matches(&mm(vec![p(t.clone(), 1, 0), t.clone()])));
+        assert!(!v.matches(&mm(vec![p(t.clone(), 0, 1), p(t.clone(), 1, 0)])));
+        assert!(parens_ok(&[p(t.clone(), 1, 0), p(t.clone(), 0, 1)]));
         // without a prediction, conditions on the prediction do not hold
         let nv = RaceView { race: &r, pred: None, grade: "G1", perms: &perms };
         assert!(!nv.matches_cond(&c(Field::Star, Op::Ge, 1.0)));
@@ -742,10 +857,10 @@ mod tests {
         let m = Macro {
             name: "A1in1".into(),
             conds: vec![
-                Cond { field: Field::Star, op: Op::Ge, value: 4.0 },
-                Cond { field: Field::BoatGrade(0), op: Op::Eq, value: 0.0 },
-                Cond { field: Field::NatWin(2), op: Op::Le, value: 5.5 },
-                Cond { field: Field::Venue, op: Op::Ne, value: 23.0 },
+                Cond { field: Field::Star, op: Op::Ge, value: 4.0, or: false, open: 0, close: 0 },
+                Cond { field: Field::BoatGrade(0), op: Op::Eq, value: 0.0, or: false, open: 0, close: 0 },
+                Cond { field: Field::NatWin(2), op: Op::Le, value: 5.5, or: false, open: 0, close: 0 },
+                Cond { field: Field::Venue, op: Op::Ne, value: 23.0, or: false, open: 0, close: 0 },
             ],
             actions: Actions { list: true, notify: true, mark: false, tally: true },
         };
@@ -761,6 +876,12 @@ mod tests {
         bad[k] = if bad[k] == 'A' { 'B' } else { 'A' };
         assert!(from_share_code(&bad.into_iter().collect::<String>()).is_err());
         assert!(from_share_code("XYZ").is_err());
+        // OR でつないだ条件も渡る
+        let mut o = m.clone();
+        o.conds[1].or = true;
+        o.conds[0].open = 3;
+        o.conds[1].close = 3;
+        assert_eq!(from_share_code(&share_code(&o)).unwrap(), o);
         // 日本語の名前もそのまま渡る
         let jp = Macro { name: "1号艇の本命".into(), ..m.clone() };
         assert_eq!(from_share_code(&share_code(&jp)).unwrap(), jp);

@@ -530,6 +530,9 @@ const KEY_K: u16 = 37;
 const KEY_L: u16 = 38;
 const KEY_N: u16 = 49;
 const KEY_E: u16 = 18;
+const KEY_O: u16 = 24;
+const KEY_9: u16 = 10;
+const KEY_0: u16 = 11;
 const KEY_SPACE: u16 = 57;
 
 /// 打ち込みの欄で、キーの番号を文字にする(英数字と記号)。
@@ -1178,8 +1181,18 @@ fn draw_macro(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, perms: &[[usi
             let op = if sel && app.mac_part == 1 { c.op.name() } else { c.op.text() };
             let parts = [(macros::field_name(c.field), 0u8), (c.value_text(), 2), (op.to_string(), 1)];
             let mut x = 6.0;
-            t.draw(fb, x, yf, if i == 0 { "もし" } else { "かつ" }, 12.0, DIM);
-            x += 30.0;
+            let (join, col) = match (i, c.or) {
+                (0, _) => ("IF", DIM),
+                (_, false) => ("AND", DIM),
+                (_, true) => ("OR", HI),
+            };
+            t.draw(fb, x, yf, join, 12.0, col);
+            x += 34.0;
+            if c.open > 0 {
+                let o = "(".repeat(c.open as usize);
+                t.draw(fb, x, yf, &o, 13.0, HI);
+                x += t.width(&o, 13.0) + 2.0;
+            }
             for (p, k) in parts.iter() {
                 if p.is_empty() {
                     continue;
@@ -1187,6 +1200,9 @@ fn draw_macro(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, perms: &[[usi
                 let col = if sel && app.mac_part == *k { HI } else { FG };
                 t.draw(fb, x, yf, p, 13.0, col);
                 x += t.width(p, 13.0) + 6.0;
+            }
+            if c.close > 0 {
+                t.draw(fb, x - 4.0, yf, &")".repeat(c.close as usize), 13.0, HI);
             }
         } else {
             let a = i - nc;
@@ -1196,6 +1212,9 @@ fn draw_macro(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, perms: &[[usi
     }
     // 成績: 表示中の日(結果があれば)と、SD の記録の累計
     let mut lines: Vec<String> = vec![];
+    if !macros::parens_ok(&app.mac.conds) {
+        lines.push("かっこが合っていません(何にも当てはまりません)".into());
+    }
     if let Some(day) = store.days.get(ymd) {
         let its: Vec<&Item> = day.items.iter().filter(|it| mac_match(&app.mac, it, perms)).collect();
         let r = macro_day_result(app, day, perms);
@@ -1215,9 +1234,12 @@ fn draw_macro(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, perms: &[[usi
             lines.push(format!("記録 {}日 {}R 本線 的中{} 回収{:.0}% ボックス回収{:.0}%", h.len(), sum.races, sum.line_hits, sum.line_roi(), sum.box_roi()));
         }
     }
-    lines.push("過去に高く見えても偶然のことが多く、今後も同じとは限りません。".into());
+    if lines.len() < 3 {
+        lines.push("過去に高く見えても偶然のことが多く、今後も同じとは限りません。".into());
+    }
     for (i, l) in lines.iter().enumerate() {
-        t.draw(fb, 4.0, 106.0 + i as f32 * 14.0, l, 11.0, if i + 1 == lines.len() { DIM } else { FG });
+        let col = if l.starts_with("かっこ") { HI } else if l.starts_with("過去") { DIM } else { FG };
+        t.draw(fb, 4.0, 106.0 + i as f32 * 14.0, l, 11.0, col);
     }
     if let Some(ni) = &app.name_in {
         draw_name_input(fb, t, ni);
@@ -1325,7 +1347,7 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
         vec![
             "マクロ(G): 条件でレースを絞り込みます".into(),
             "Enter: 項目→値→比べ方  Z C: 変える".into(),
-            "A: 条件を足す  D: 消す  G: 使う・外す".into(),
+            "A: 足す D: 消す O: AND/OR 9: ( 0: ) G: 使う".into(),
             "N: 名前(Tab かな/英数  Space 漢字に変換)".into(),
             "W: 保存(上書き) E: 新規 L: 読込・コピー・消す".into(),
             "K: 共有  I: コードを打込".into(),
@@ -1472,7 +1494,7 @@ fn main() {
                 && app.input.is_none()
                 && app.name_in.is_none()
                 && app.mac_stem.as_deref().is_some_and(macros::is_sample)
-                && matches!(k, KEY_A | KEY_D | KEY_N | KEY_W | KEY_Z | KEY_C | KEY_LEFT | KEY_RIGHT | KEY_ENTER)
+                && matches!(k, KEY_A | KEY_D | KEY_N | KEY_O | KEY_9 | KEY_0 | KEY_W | KEY_Z | KEY_C | KEY_LEFT | KEY_RIGHT | KEY_ENTER)
             {
                 app.banner = Some(("サンプルは編集できません。L の一覧で C でコピーしてから直します".into(), Instant::now()));
                 continue;
@@ -1699,6 +1721,20 @@ fn main() {
                             }
                             Err(e) => app.banner = Some((format!("保存できません: {e}"), Instant::now())),
                         }
+                    }
+                }
+                (Screen::Macro, KEY_O) => {
+                    // 2 つ目からの条件: 前の条件と AND / OR のどちらでつなぐか
+                    if app.mac_sel > 0 && app.mac_sel < app.mac.conds.len() {
+                        let c = &mut app.mac.conds[app.mac_sel];
+                        c.or = !c.or;
+                    }
+                }
+                (Screen::Macro, KEY_9 | KEY_0) => {
+                    // 選んでいる条件の前の「(」・後ろの「)」の数を 0〜3 で回す
+                    if let Some(c) = app.mac.conds.get_mut(app.mac_sel) {
+                        let n = if k == KEY_9 { &mut c.open } else { &mut c.close };
+                        *n = (*n + 1) % 4;
                     }
                 }
                 (Screen::Macro, KEY_E) => {
@@ -2039,9 +2075,9 @@ mod preview {
             marks: HashSet::new(), alerted: HashSet::new(), banner: None, muted: false, vol: 1, status: Status::default(), help_page: 6 - 1,
             scratched: HashMap::new(), by_time: false, upcoming: false, only_b1: false, settings_sel: 0,
             mac: macros::Macro { name: "A1in1".into(), conds: vec![
-                macros::Cond { field: macros::Field::Star, op: macros::Op::Ge, value: 3.0 },
-                macros::Cond { field: macros::Field::BoatGrade(0), op: macros::Op::Eq, value: 0.0 },
-                macros::Cond { field: macros::Field::NatWin(2), op: macros::Op::Le, value: 6.5 },
+                macros::Cond { field: macros::Field::Star, op: macros::Op::Ge, value: 3.0, or: false, open: 0, close: 0 },
+                macros::Cond { field: macros::Field::BoatGrade(0), op: macros::Op::Eq, value: 0.0, or: false, open: 1, close: 0 },
+                macros::Cond { field: macros::Field::NatWin(2), op: macros::Op::Le, value: 6.5, or: true, open: 0, close: 1 },
             ], actions: macros::Actions::default() },
             mac_stem: Some("A1in1".into()), mac_on: true, mac_sel: 1, mac_part: 2, mac_scroll: 0, only_mac: false, input: None,
             name_in: None, anthy: None,
