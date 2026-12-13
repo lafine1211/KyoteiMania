@@ -121,7 +121,10 @@ pub struct Text {
 
 impl Text {
     pub fn load() -> Option<Text> {
-        let data: &'static [u8] = Box::leak(std::fs::read(FONT_PATH).ok()?.into_boxed_slice());
+        Self::load_from(FONT_PATH)
+    }
+    pub fn load_from(path: &str) -> Option<Text> {
+        let data: &'static [u8] = Box::leak(std::fs::read(path).ok()?.into_boxed_slice());
         Some(Text { font: FontRef::try_from_slice_and_index(data, 0).ok()? })
     }
     pub fn width(&self, s: &str, size: f32) -> f32 {

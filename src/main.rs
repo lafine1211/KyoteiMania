@@ -4,6 +4,7 @@
 //! prediction locally; nothing official is redistributed. No betting function.
 
 mod data;
+mod macros;
 mod model;
 mod ui;
 
@@ -26,6 +27,8 @@ extern "C" fn on_signal(_: libc::c_int) {
 struct Item {
     race: Race,
     pred: Option<Prediction>,
+    /// 節のグレード(表の値。表がなければ Ippan)。マクロの条件に使う。
+    grade: String,
 }
 
 #[derive(Default)]
@@ -159,7 +162,8 @@ fn build_day(ymd: &str, prog_lzh: &[u8], fan: &HashMap<u32, Racer>, table: Optio
         .into_iter()
         .map(|race| {
             let pred = model::features(&race, fan, ymd, table).map(|x| model::predict(pr, perms, &x));
-            Item { race, pred }
+            let grade = table.map(|t| t.grade(ymd, race.venue).to_string()).unwrap_or_else(|| "Ippan".into());
+            Item { race, pred, grade }
         })
         .collect();
     let table_asof = table.map(|t| t.asof.clone()).unwrap_or_default();
@@ -469,6 +473,16 @@ enum Screen {
     Detail,
     Help,
     Settings,
+    Macro,
+    MacroLoad,
+    MacroShare,
+}
+
+/// 文字を打ち込んでいる欄。
+#[derive(PartialEq, Clone, Copy)]
+enum Input {
+    Name,
+    Code,
 }
 
 struct App {
@@ -491,6 +505,76 @@ struct App {
     upcoming: bool, // by_time のとき true: 今の時刻以降のレースだけ
     only_b1: bool,  // by_time のとき true: 黄色の★のレースだけ(全日)
     settings_sel: usize, // 設定の画面で選んでいる項目
+    mac: macros::Macro,      // 画面で組んでいるマクロ
+    mac_stem: Option<String>, // SD に保存した・読み込んだときのファイル名
+    mac_on: bool,            // マクロを使っている(絞り込み・印・通知・集計が働く)
+    mac_sel: usize,          // マクロの画面で選んでいる行
+    mac_part: u8,            // 条件の行で変える所: 0 項目、1 比べ方、2 値
+    mac_scroll: usize,
+    only_mac: bool, // by_time のとき true: マクロに当てはまるレースだけ(全日)
+    input: Option<(Input, String)>,
+    load_names: Vec<String>,
+    load_sel: usize,
+}
+
+const KEY_W: u16 = 17;
+const KEY_I: u16 = 23;
+const KEY_D: u16 = 32;
+const KEY_G: u16 = 34;
+const KEY_K: u16 = 37;
+const KEY_L: u16 = 38;
+const KEY_N: u16 = 49;
+
+/// 打ち込みの欄で、キーの番号を文字にする(英数字とハイフン)。
+fn key_char(k: u16) -> Option<char> {
+    const ROW1: &str = "1234567890-";
+    const QW: &str = "qwertyuiop";
+    const AS: &str = "asdfghjkl";
+    const ZX: &str = "zxcvbnm";
+    match k {
+        2..=12 => ROW1.chars().nth((k - 2) as usize),
+        16..=25 => QW.chars().nth((k - 16) as usize),
+        30..=38 => AS.chars().nth((k - 30) as usize),
+        44..=50 => ZX.chars().nth((k - 44) as usize),
+        _ => None,
+    }
+}
+
+/// 使っているマクロのファイル名を残す場所(起動したときに読み込む)。
+fn active_macro_path() -> std::path::PathBuf {
+    home_dir().join(".config/kyoteimania/macro.txt")
+}
+
+fn save_active_macro(stem: Option<&str>) {
+    let p = active_macro_path();
+    match stem {
+        Some(s) => {
+            if let Some(d) = p.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let _ = std::fs::write(p, s);
+        }
+        None => {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// マクロの行の数: 条件の数と、動きの 4 行。
+fn macro_rows(app: &App) -> usize {
+    app.mac.conds.len() + 4
+}
+
+/// 一覧の絞り込みに使うマクロ(マクロの一覧のときだけ)。
+fn mac_filter<'a>(app: &'a App, perms: &'a [[usize; 3]]) -> Option<(&'a macros::Macro, &'a [[usize; 3]])> {
+    if app.only_mac && app.mac_on { Some((&app.mac, perms)) } else { None }
+}
+
+/// その日のマクロの成績(当てはまるレースで、本線とボックスを 100 円ずつ)。
+fn macro_day_result(app: &App, day: &Day, perms: &[[usize; 3]]) -> macros::DayResult {
+    let its: Vec<&Item> = day.items.iter().filter(|it| mac_match(&app.mac, it, perms)).collect();
+    let tl = tally_items(day, perms, &its);
+    macros::DayResult { races: tl.races, line_hits: tl.line_hits, line_ret: tl.line_ret, box_hits: tl.box_hits, box_ret: tl.box_ret }
 }
 
 const VOLUMES: [f32; 3] = [0.3, 0.6, 1.0];
@@ -527,12 +611,18 @@ fn fmt_left(sec: i64) -> String {
 /// 一覧に出すレース。by_time のときは、全場のレースを締切の時刻順(同じ時刻は場の番号順)に並べる。
 /// b1_only なら、黄色の★(ボックス向きの目安)のレースだけにする。
 /// from が Some(今の時刻の秒)なら、締切が 1 分前より後のレースだけにする(今日の「これから」の一覧)。
-fn race_list<'a>(day: &'a Day, by_time: bool, from: Option<i64>, b1_only: bool, venue: Option<u32>) -> Vec<&'a Item> {
+fn race_list(day: &Day, by_time: bool, from: Option<i64>, b1_only: bool, venue: Option<u32>) -> Vec<&Item> {
+    race_list_m(day, by_time, from, b1_only, venue, None)
+}
+
+/// race_list に、マクロに当てはまるレースだけに絞る指定を足したもの(mac が Some のとき)。
+fn race_list_m<'a>(day: &'a Day, by_time: bool, from: Option<i64>, b1_only: bool, venue: Option<u32>, mac: Option<(&macros::Macro, &[[usize; 3]])>) -> Vec<&'a Item> {
     let mut v: Vec<&Item> = day
         .items
         .iter()
         .filter(|it| by_time || Some(it.race.venue) == venue)
         .filter(|it| !b1_only || it.pred.as_ref().map(|p| p.b1).unwrap_or(false))
+        .filter(|it| mac.map(|(m, perms)| mac_match(m, it, perms)).unwrap_or(true))
         .filter(|it| from.map(|sod| deadline_sec(&it.race).map(|d| d - sod > -60).unwrap_or(true)).unwrap_or(true))
         .collect();
     if by_time {
@@ -541,9 +631,14 @@ fn race_list<'a>(day: &'a Day, by_time: bool, from: Option<i64>, b1_only: bool, 
     v
 }
 
+/// レースがマクロの条件をすべて満たすか。
+fn mac_match(m: &macros::Macro, it: &Item, perms: &[[usize; 3]]) -> bool {
+    macros::RaceView { race: &it.race, pred: it.pred.as_ref(), grade: &it.grade, perms }.matches(m)
+}
+
 /// 時間順の一覧が「これから」だけのとき、今の時刻を返す(今日だけ)。
 fn from_now(app: &App, sod: i64) -> Option<i64> {
-    if app.by_time && app.upcoming && !app.only_b1 && app.day_ofs == 0 {
+    if app.by_time && app.upcoming && !app.only_b1 && !app.only_mac && app.day_ofs == 0 {
         Some(sod)
     } else {
         None
@@ -586,7 +681,7 @@ fn footer(fb: &mut Fb, t: &Text, s: &str) {
     t.draw(fb, 2.0, fb.h as f32 - (size + 3.0), s, size, FOOT);
 }
 
-fn star_stat<'a>(pr: &'a Params, star: u8) -> Option<&'a model::StarStat> {
+fn star_stat(pr: &Params, star: u8) -> Option<&model::StarStat> {
     pr.stars.get("train").and_then(|m| m.get(&star.to_string()))
 }
 
@@ -606,6 +701,10 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
     }
     if app.screen == Screen::Settings {
         draw_settings(fb, t, app);
+        return;
+    }
+    if matches!(app.screen, Screen::Macro | Screen::MacroLoad | Screen::MacroShare) {
+        draw_macro(fb, t, app, store, perms, &ymd);
         return;
     }
     let Some(day) = store.days.get(&ymd) else {
@@ -684,11 +783,13 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
         }
         Screen::Races | Screen::Detail => {
             let v = vs[app.venue_sel];
-            let its = race_list(day, app.by_time, from_now(app, sod), app.only_b1, Some(v));
+            let its = race_list_m(day, app.by_time, from_now(app, sod), app.only_b1, Some(v), mac_filter(app, perms));
             app.race_sel = app.race_sel.min(its.len().saturating_sub(1));
             let vname = venue_name(v);
             if app.screen == Screen::Races {
-                let title = if app.by_time && app.only_b1 {
+                let title = if app.by_time && app.only_mac {
+                    format!("マクロ {dlabel}")
+                } else if app.by_time && app.only_b1 {
                     format!("黄色の★ {dlabel}")
                 } else if app.by_time && app.upcoming && app.day_ofs == 0 {
                     format!("これから {dlabel}")
@@ -710,6 +811,9 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                     let y = 18 + (i - app.scroll) as i32 * ROW;
                     if i == app.race_sel {
                         fb.rect(0, y, fb.w as i32, ROW, SEL);
+                    } else if app.mac_on && app.mac.actions.mark && mac_match(&app.mac, it, perms) {
+                        // マクロに当てはまるレースの印: 行の地の色
+                        fb.rect(0, y, fb.w as i32, ROW, MAC_BG);
                     }
                     let yf = y as f32;
                     // 場ごとの一覧は R・時刻・★・4艇、時間順の一覧は 時刻・場・R・★・4艇 の並び
@@ -747,20 +851,35 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                     }
                 }
                 if its.is_empty() {
-                    let msg = if app.only_b1 { "黄色の★のレースはありません" } else { "これから出るレースはありません" };
+                    let msg = if app.only_mac {
+                        "マクロに当てはまるレースはありません"
+                    } else if app.only_b1 {
+                        "黄色の★のレースはありません"
+                    } else {
+                        "これから出るレースはありません"
+                    };
                     t.draw(fb, 8.0, 60.0, msg, 14.0, FG);
                 }
-                if app.by_time {
-                    footer(fb, t, "F↑X↓ Enter詳細 Tab切替 S締切通知 T日の切替 Esc戻る");
+                // 結果のある日は、この一覧のレースの成績(会場一覧と同じ形)
+                let tl = tally_items(day, perms, &its);
+                if tl.races > 0 {
+                    let line = format!(
+                        "本線 的中{}/{} 回収{:.0}%  ボックス 的中{}/{} 回収{:.0}%",
+                        tl.line_hits, tl.races, tl.line_ret / (6.0 * tl.races as f64) * 100.0,
+                        tl.box_hits, tl.races, tl.box_ret / (24.0 * tl.races as f64) * 100.0
+                    );
+                    footer(fb, t, &line);
+                } else if app.by_time {
+                    footer(fb, t, "F↑X↓ Enter詳細 Tab切替 S締切通知 G マクロ T日の切替 Esc戻る");
                 } else {
-                    footer(fb, t, "F↑X↓ Enter詳細 Tab時間順 S締切通知 T日の切替 Esc戻る");
+                    footer(fb, t, "F↑X↓ Enter詳細 Tab時間順 S締切通知 G マクロ T日の切替 Esc戻る");
                 }
             } else if let Some(it) = its.get(app.race_sel) {
                 let res = day.results.as_ref().and_then(|m| m.get(&(it.race.venue, it.race.rno)));
                 draw_detail(fb, t, app, &ymd, it, res, sod, pr, perms, venue_name(it.race.venue));
             }
         }
-        Screen::Help | Screen::Settings => {}
+        Screen::Help | Screen::Settings | Screen::Macro | Screen::MacroLoad | Screen::MacroShare => {}
     }
     if let Some((msg, at)) = &app.banner {
         if at.elapsed() < Duration::from_secs(10) {
@@ -782,9 +901,15 @@ struct Tally {
 
 /// Day (or one venue) results of the main line and the box, 100 yen per combo.
 fn tally(day: &Day, perms: &[[usize; 3]], venue: Option<u32>) -> Tally {
+    let its: Vec<&Item> = day.items.iter().filter(|it| venue.map(|v| it.race.venue == v).unwrap_or(true)).collect();
+    tally_items(day, perms, &its)
+}
+
+/// The same for the races of a list (a venue, the races by time, the yellow stars, a macro).
+fn tally_items(day: &Day, perms: &[[usize; 3]], its: &[&Item]) -> Tally {
     let mut tl = Tally::default();
     let Some(res) = &day.results else { return tl };
-    for it in day.items.iter().filter(|it| venue.map(|v| it.race.venue == v).unwrap_or(true)) {
+    for it in its.iter().copied() {
         let (Some(p), Some(r)) = (&it.pred, res.get(&(it.race.venue, it.race.rno))) else { continue };
         let bx = model::box_combos(perms, &p.four);
         tl.races += 1;
@@ -950,8 +1075,141 @@ fn draw_settings(fb: &mut Fb, t: &Text, app: &App) {
     footer(fb, t, "F↑X↓ 選ぶ  Enter 切替  Esc戻る");
 }
 
+/// マクロに当てはまるレースの行の地の色。
+const MAC_BG: u16 = rgb(16, 56, 34);
+
+const ACTION_NAMES: [&str; 4] = ["当てはまるレースの一覧(Tab)", "締切の通知を自動で付ける", "一覧で印を付ける", "成績を集計してSDに残す"];
+
+fn action_value(a: &macros::Actions, i: usize) -> bool {
+    [a.list, a.notify, a.mark, a.tally][i]
+}
+
+fn toggle_action(a: &mut macros::Actions, i: usize) {
+    match i {
+        0 => a.list = !a.list,
+        1 => a.notify = !a.notify,
+        2 => a.mark = !a.mark,
+        _ => a.tally = !a.tally,
+    }
+}
+
+fn draw_macro(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, perms: &[[usize; 3]], ymd: &str) {
+    match app.screen {
+        Screen::MacroLoad => {
+            header(fb, t, app, "マクロを読み込む(SD)");
+            if app.load_names.is_empty() {
+                t.draw(fb, 8.0, 40.0, "SDに保存したマクロはありません", 13.0, FG);
+            }
+            for (i, n) in app.load_names.iter().enumerate().take(8) {
+                let y = 18 + i as i32 * 17;
+                if i == app.load_sel {
+                    fb.rect(0, y, fb.w as i32, 17, SEL);
+                }
+                t.draw(fb, 6.0, y as f32, n, 13.0, FG);
+            }
+            footer(fb, t, "F↑X↓ 選ぶ  Enter 読み込む  D 消す  Esc 戻る");
+            return;
+        }
+        Screen::MacroShare => {
+            let code = macros::share_code(&app.mac);
+            header(fb, t, app, "マクロを共有");
+            // ファイルで渡す方法(端末どうし)と、共有コード(文字列で渡すとき)
+            let fname = macros::file_stem(&app.mac.name).map(|s| format!("{s}.json")).unwrap_or_else(|| "(先に W で保存してください)".into());
+            let mut lines: Vec<(String, u16)> = vec![
+                ("ファイルで渡す".into(), HI),
+                (format!("ファイル: {fname}"), FG),
+                ("置き場所(SD): ~/.local/share/kyoteimania/macros/".into(), FG),
+                ("受け取った人は同じ場所に置くと、L の一覧に出ます".into(), DIM),
+                ("共有コードで渡す(受け取った人は I で打ち込む)".into(), HI),
+            ];
+            let groups: Vec<&str> = code.split('-').collect();
+            for line in groups.chunks(6) {
+                lines.push((line.join("-"), FG));
+            }
+            for (i, (l, c)) in lines.iter().enumerate() {
+                t.draw(fb, 6.0, 20.0 + i as f32 * 15.0, l, 12.0, *c);
+            }
+            footer(fb, t, "Esc 戻る");
+            return;
+        }
+        _ => {}
+    }
+    let name = if app.mac.name.is_empty() { "(名前なし)".to_string() } else { app.mac.name.clone() };
+    let title = format!("マクロ {name}{}", if app.mac_on { " 使用中" } else { "" });
+    header(fb, t, app, &title);
+    let n = macro_rows(app);
+    app.mac_sel = app.mac_sel.min(n.saturating_sub(1));
+    let rows = 5usize;
+    if app.mac_sel < app.mac_scroll {
+        app.mac_scroll = app.mac_sel;
+    }
+    if app.mac_sel >= app.mac_scroll + rows {
+        app.mac_scroll = app.mac_sel + 1 - rows;
+    }
+    let nc = app.mac.conds.len();
+    for i in app.mac_scroll..(app.mac_scroll + rows).min(n) {
+        let y = 18 + (i - app.mac_scroll) as i32 * 17;
+        let sel = i == app.mac_sel;
+        if sel {
+            fb.rect(0, y, fb.w as i32, 17, SEL);
+        }
+        let yf = y as f32;
+        if i < nc {
+            let c = &app.mac.conds[i];
+            // 並びは 項目・値・比べ方(「★の数 3 以上」)。選んでいる所(0 項目、1 比べ方、2 値)を黄色に
+            let op = if sel && app.mac_part == 1 { c.op.name() } else { c.op.text() };
+            let parts = [(macros::field_name(c.field), 0u8), (c.value_text(), 2), (op.to_string(), 1)];
+            let mut x = 6.0;
+            t.draw(fb, x, yf, if i == 0 { "もし" } else { "かつ" }, 12.0, DIM);
+            x += 30.0;
+            for (p, k) in parts.iter() {
+                if p.is_empty() {
+                    continue;
+                }
+                let col = if sel && app.mac_part == *k { HI } else { FG };
+                t.draw(fb, x, yf, p, 13.0, col);
+                x += t.width(p, 13.0) + 6.0;
+            }
+        } else {
+            let a = i - nc;
+            t.draw(fb, 6.0, yf, ACTION_NAMES[a], 12.0, FG);
+            t.draw_right(fb, fb.w as f32 - 4.0, yf, if action_value(&app.mac.actions, a) { "する" } else { "しない" }, 13.0, HI);
+        }
+    }
+    // 成績: 表示中の日(結果があれば)と、SD の記録の累計
+    let mut lines: Vec<String> = vec![];
+    if let Some(day) = store.days.get(ymd) {
+        let its: Vec<&Item> = day.items.iter().filter(|it| mac_match(&app.mac, it, perms)).collect();
+        let r = macro_day_result(app, day, perms);
+        if r.races > 0 {
+            lines.push(format!("この日 {}R中{}R 本線 的中{}/{} 回収{:.0}% ボックス回収{:.0}%", day.items.len(), its.len(), r.line_hits, r.races, r.line_roi(), r.box_roi()));
+        } else {
+            lines.push(format!("この日 当てはまるレース {}R / {}R", its.len(), day.items.len()));
+        }
+    }
+    if let Some(stem) = &app.mac_stem {
+        let mut sum = macros::DayResult::default();
+        let h = macros::history(stem);
+        for r in h.values() {
+            sum.add(r);
+        }
+        if sum.races > 0 {
+            lines.push(format!("記録 {}日 {}R 本線 的中{} 回収{:.0}% ボックス回収{:.0}%", h.len(), sum.races, sum.line_hits, sum.line_roi(), sum.box_roi()));
+        }
+    }
+    lines.push("過去に高く見えても偶然のことが多く、今後も同じとは限りません。".into());
+    for (i, l) in lines.iter().enumerate() {
+        t.draw(fb, 4.0, 106.0 + i as f32 * 14.0, l, 11.0, if i + 1 == lines.len() { DIM } else { FG });
+    }
+    match &app.input {
+        Some((Input::Name, s)) => footer(fb, t, &format!("名前(英数字): {s}_  Enter 決定  Esc やめる")),
+        Some((Input::Code, s)) => footer(fb, t, &format!("共有コード: {s}_  Enter 読む  Esc やめる")),
+        None => footer(fb, t, "Enter 切替 ZC 変更 A足す D消す W保存 L読込 G使う H 他のキー"),
+    }
+}
+
 /// 説明の画面のページ数(draw_help の pages と同じ数にする)。
-const HELP_PAGES: usize = 5;
+const HELP_PAGES: usize = 6;
 
 fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
     header(fb, t, app, "説明");
@@ -1003,6 +1261,16 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "1〜6: 欠場の艇を入れて、予想し直す".into(),
             "M: 音  V: 音量  R: 取り直し  P: 設定".into(),
         ],
+        vec![
+            "マクロ(G)".into(),
+            "条件を組み、当てはまるレースを絞り込みます。".into(),
+            "Enter: 項目→値→比べ方  Z C: 変える".into(),
+            "A: 条件を足す  D: 消す  G: 使う・外す".into(),
+            "N: 名前  W: SDに保存  L: SDから読込".into(),
+            "K: 共有(ファイルとコード)  I: コードを打込".into(),
+            "動き: 一覧・締切の通知・印・成績の集計".into(),
+            "Lの一覧に、使い方の例のマクロが3つあります。".into(),
+        ],
     ];
     debug_assert_eq!(pages.len(), HELP_PAGES);
     let page = &pages[app.help_page.min(pages.len() - 1)];
@@ -1012,12 +1280,14 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
     footer(fb, t, &format!("Z←C→ ページ {}/{}  Esc戻る", app.help_page + 1, pages.len()));
 }
 
-fn check_alerts(app: &mut App, store: &Store) {
+fn check_alerts(app: &mut App, store: &Store, perms: &[[usize; 3]]) {
     let (today, sod) = jst_now();
     let Some(day) = store.days.get(&today) else { return };
     for it in &day.items {
         let key = race_key(&today, &it.race);
-        if !app.marks.contains(&key) {
+        // 手で付けた通知と、マクロの「締切の通知を自動で付ける」に当てはまるレース
+        let by_macro = app.mac_on && app.mac.actions.notify && mac_match(&app.mac, it, perms);
+        if !app.marks.contains(&key) && !by_macro {
             continue;
         }
         let Some(d) = deadline_sec(&it.race) else { continue };
@@ -1090,7 +1360,27 @@ fn main() {
         upcoming: false,
         only_b1: false,
         settings_sel: 0,
+        mac: macros::Macro::default(),
+        mac_stem: None,
+        mac_on: false,
+        mac_sel: 0,
+        mac_part: 0,
+        mac_scroll: 0,
+        only_mac: false,
+        input: None,
+        load_names: vec![],
+        load_sel: 0,
     };
+    macros::install_samples();
+    // 前に使っていたマクロ(SD に保存したもの)を読み込んで使う
+    if let Ok(stem) = std::fs::read_to_string(active_macro_path()) {
+        if let Ok(m) = macros::load(stem.trim()) {
+            app.mac = m;
+            app.mac_stem = Some(stem.trim().to_string());
+            app.mac_on = true;
+        }
+    }
+    let mut history_at = Instant::now() - Duration::from_secs(3600);
     let mut backlight = Backlight::new();
     let mut last_input = Instant::now();
     let mut asleep = false;
@@ -1112,6 +1402,43 @@ fn main() {
         for k in pressed {
             dirty = true;
             let ymd = add_days(&today, app.day_ofs);
+            // 打ち込みの欄: ほかのキー操作より先に受ける
+            if let Some((kind, text)) = app.input.as_mut() {
+                match k {
+                    KEY_ESC => app.input = None,
+                    KEY_BACKSPACE => {
+                        text.pop();
+                    }
+                    KEY_ENTER => {
+                        let (kind, text) = (*kind, text.clone());
+                        app.input = None;
+                        match kind {
+                            Input::Name => {
+                                if let Some(stem) = macros::file_stem(&text) {
+                                    app.mac.name = stem;
+                                }
+                            }
+                            Input::Code => match macros::from_share_code(&text) {
+                                Ok(m) => {
+                                    app.mac = m;
+                                    app.mac_stem = None;
+                                    app.mac_sel = 0;
+                                    app.banner = Some(("共有コードを読み込みました(W で SD に保存)".into(), Instant::now()));
+                                }
+                                Err(e) => app.banner = Some((e.into(), Instant::now())),
+                            },
+                        }
+                    }
+                    _ => {
+                        if let Some(c) = key_char(k) {
+                            if text.chars().count() < if *kind == Input::Code { 90 } else { 24 } {
+                                text.push(c);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             match (app.screen, k) {
                 (_, KEY_Q) => STOP.store(true, Ordering::SeqCst),
                 (_, KEY_M) => app.muted = !app.muted,
@@ -1146,6 +1473,115 @@ fn main() {
                         RESAVE.store(true, Ordering::SeqCst);
                     }
                 }
+                (Screen::MacroShare, KEY_ESC | KEY_BACKSPACE) => app.screen = Screen::Macro,
+                (Screen::MacroLoad, KEY_ESC | KEY_BACKSPACE) => app.screen = Screen::Macro,
+                (Screen::MacroLoad, KEY_UP | KEY_F) => app.load_sel = app.load_sel.saturating_sub(1),
+                (Screen::MacroLoad, KEY_DOWN | KEY_X) => app.load_sel = (app.load_sel + 1).min(app.load_names.len().saturating_sub(1)),
+                (Screen::MacroLoad, KEY_ENTER) => {
+                    if let Some(stem) = app.load_names.get(app.load_sel).cloned() {
+                        match macros::load(&stem) {
+                            Ok(m) => {
+                                app.mac = m;
+                                app.mac_stem = Some(stem.clone());
+                                app.mac_on = true;
+                                app.mac_sel = 0;
+                                save_active_macro(Some(&stem));
+                                app.screen = Screen::Macro;
+                            }
+                            Err(e) => app.banner = Some((format!("読み込めません: {e}"), Instant::now())),
+                        }
+                    }
+                }
+                (Screen::MacroLoad, KEY_D) => {
+                    if let Some(stem) = app.load_names.get(app.load_sel).cloned() {
+                        macros::remove(&stem);
+                        if app.mac_stem.as_deref() == Some(stem.as_str()) {
+                            app.mac_stem = None;
+                            save_active_macro(None);
+                        }
+                        app.load_names = macros::list();
+                        app.load_sel = app.load_sel.min(app.load_names.len().saturating_sub(1));
+                    }
+                }
+                (Screen::Macro, KEY_ESC | KEY_BACKSPACE) => app.screen = app.back,
+                (Screen::Macro, KEY_UP | KEY_F) => {
+                    app.mac_sel = app.mac_sel.saturating_sub(1);
+                    app.mac_part = 0;
+                }
+                (Screen::Macro, KEY_DOWN | KEY_X) => {
+                    app.mac_sel = (app.mac_sel + 1).min(macro_rows(&app).saturating_sub(1));
+                    app.mac_part = 0;
+                }
+                (Screen::Macro, KEY_ENTER) => {
+                    let nc = app.mac.conds.len();
+                    if app.mac_sel < nc {
+                        app.mac_part = match app.mac_part { 0 => 2, 2 => 1, _ => 0 }; // 項目 → 値 → 比べ方(画面の並び)
+                    } else {
+                        toggle_action(&mut app.mac.actions, app.mac_sel - nc);
+                    }
+                }
+                (Screen::Macro, KEY_LEFT | KEY_Z | KEY_RIGHT | KEY_C) => {
+                    let dir = if matches!(k, KEY_RIGHT | KEY_C) { 1 } else { -1 };
+                    let nc = app.mac.conds.len();
+                    let part = app.mac_part;
+                    if let Some(c) = app.mac.conds.get_mut(app.mac_sel) {
+                        match part {
+                            0 => c.next_field(dir),
+                            1 => c.next_op(dir),
+                            _ => c.step(dir),
+                        }
+                    } else if app.mac_sel >= nc {
+                        toggle_action(&mut app.mac.actions, app.mac_sel - nc);
+                    }
+                }
+                (Screen::Macro, KEY_A) => {
+                    let at = (app.mac_sel + 1).min(app.mac.conds.len());
+                    app.mac.conds.insert(at, macros::Cond::new(macros::Field::Star));
+                    app.mac_sel = at;
+                    app.mac_part = 0;
+                }
+                (Screen::Macro, KEY_D) => {
+                    if app.mac_sel < app.mac.conds.len() {
+                        app.mac.conds.remove(app.mac_sel);
+                    }
+                }
+                (Screen::Macro, KEY_N) => app.input = Some((Input::Name, app.mac.name.clone())),
+                (Screen::Macro, KEY_I) => app.input = Some((Input::Code, String::new())),
+                (Screen::Macro, KEY_K) => app.screen = Screen::MacroShare,
+                (Screen::Macro, KEY_W) => {
+                    if app.mac.name.is_empty() {
+                        app.input = Some((Input::Name, String::new()));
+                        app.banner = Some(("名前を付けてから保存します(英数字)".into(), Instant::now()));
+                    } else {
+                        match macros::save(&app.mac) {
+                            Ok(_) => {
+                                let stem = macros::file_stem(&app.mac.name);
+                                app.mac_stem = stem.clone();
+                                if app.mac_on {
+                                    save_active_macro(stem.as_deref());
+                                }
+                                app.banner = Some((format!("SDに保存しました: {}", app.mac.name), Instant::now()));
+                            }
+                            Err(e) => app.banner = Some((format!("保存できません: {e}"), Instant::now())),
+                        }
+                    }
+                }
+                (Screen::Macro, KEY_L) => {
+                    app.load_names = macros::list();
+                    app.load_sel = 0;
+                    app.screen = Screen::MacroLoad;
+                }
+                (Screen::Macro, KEY_G) => {
+                    app.mac_on = !app.mac_on;
+                    if !app.mac_on {
+                        app.only_mac = false;
+                    }
+                    save_active_macro(if app.mac_on { app.mac_stem.as_deref() } else { None });
+                }
+                (s @ (Screen::Venues | Screen::Races | Screen::Detail), KEY_G) => {
+                    app.back = s;
+                    app.screen = Screen::Macro;
+                }
                 (s, KEY_P) => {
                     app.back = s;
                     app.screen = Screen::Settings;
@@ -1170,7 +1606,19 @@ fn main() {
                 (Screen::Races, KEY_TAB) => {
                     let (_, sod) = jst_now();
                     let st = store.lock().unwrap();
-                    if app.by_time && app.only_b1 {
+                    if app.by_time && app.only_mac {
+                        // マクロの一覧から、場の一覧へ
+                        app.by_time = false;
+                        app.only_mac = false;
+                        app.screen = Screen::Venues;
+                        app.scroll = 0;
+                    } else if app.by_time && app.only_b1 && app.mac_on && app.mac.actions.list {
+                        // 黄色の★だけから、マクロに当てはまるレースの一覧へ
+                        app.only_b1 = false;
+                        app.only_mac = true;
+                        app.race_sel = 0;
+                        app.scroll = 0;
+                    } else if app.by_time && app.only_b1 {
                         // 黄色の★だけから、場の一覧へ
                         app.by_time = false;
                         app.only_b1 = false;
@@ -1283,6 +1731,7 @@ fn main() {
                 (Screen::Races, KEY_ESC | KEY_BACKSPACE) => {
                     app.by_time = false;
                     app.only_b1 = false;
+                    app.only_mac = false;
                     app.screen = Screen::Venues;
                     app.scroll = 0;
                 }
@@ -1299,7 +1748,7 @@ fn main() {
                     if let Some(day) = st.days.get(&ymd) {
                         let vs = venues_of(day);
                         if let Some(v) = vs.get(app.venue_sel) {
-                            let its = race_list(day, app.by_time, from_now(&app, jst_now().1), app.only_b1, Some(*v));
+                            let its = race_list_m(day, app.by_time, from_now(&app, jst_now().1), app.only_b1, Some(*v), mac_filter(&app, &perms));
                             if let Some(it) = its.get(app.race_sel) {
                                 let e = app.scratched.entry(race_key(&ymd, &it.race)).or_default();
                                 if let Some(pos) = e.iter().position(|x| *x == j) {
@@ -1316,7 +1765,7 @@ fn main() {
                     if let Some(day) = st.days.get(&ymd) {
                         let vs = venues_of(day);
                         if let Some(v) = vs.get(app.venue_sel) {
-                            let its = race_list(day, app.by_time, from_now(&app, jst_now().1), app.only_b1, Some(*v));
+                            let its = race_list_m(day, app.by_time, from_now(&app, jst_now().1), app.only_b1, Some(*v), mac_filter(&app, &perms));
                             if let Some(it) = its.get(app.race_sel) {
                                 let key = race_key(&ymd, &it.race);
                                 if !app.marks.remove(&key) {
@@ -1331,7 +1780,19 @@ fn main() {
         }
         let st = store.lock().unwrap();
         let before = app.banner.as_ref().map(|b| b.1);
-        check_alerts(&mut app, &st);
+        check_alerts(&mut app, &st, &perms);
+        // マクロの成績を、結果がそろった日(今日より前)ごとに SD に残す(変わったときだけ書く)
+        if app.mac_on && app.mac.actions.tally && history_at.elapsed() >= Duration::from_secs(60) {
+            history_at = Instant::now();
+            if let Some(stem) = app.mac_stem.clone() {
+                for (d, day) in st.days.iter().filter(|(d, day)| d.as_str() < today.as_str() && day.results.is_some()) {
+                    let r = macro_day_result(&app, day, &perms);
+                    if r.races > 0 {
+                        macros::record(&stem, d, &r);
+                    }
+                }
+            }
+        }
         if app.banner.as_ref().map(|b| b.1) != before {
             // an alert wakes the screen and restarts the 30 s timer
             last_input = Instant::now();
@@ -1361,4 +1822,102 @@ fn main() {
     backlight.on();
     fb.clear(BG);
     fb.flush();
+}
+
+/// Screen previews (not run by default): renders the macro screens and a macro list into PNG files without a device.
+/// KYOTEI_FONT=<a Japanese font> KYOTEI_PREVIEW_DIR=<folder> cargo test -- --ignored preview
+#[cfg(test)]
+mod preview {
+    use super::*;
+
+    fn png(fb: &Fb, path: &std::path::Path) {
+        use std::io::Write;
+        let mut raw = vec![];
+        for y in 0..fb.h {
+            raw.push(0u8);
+            for x in 0..fb.w {
+                let p = fb.buf[y * fb.stride + x];
+                raw.extend([((p >> 11) & 31) as u8 * 8, ((p >> 5) & 63) as u8 * 4, (p & 31) as u8 * 8]);
+            }
+        }
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&raw).unwrap();
+        let idat = z.finish().unwrap();
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut chunk = |k: &[u8; 4], d: &[u8]| {
+            out.extend((d.len() as u32).to_be_bytes());
+            let mut c = flate2::Crc::new();
+            c.update(k);
+            c.update(d);
+            out.extend(k);
+            out.extend(d);
+            out.extend(c.sum().to_be_bytes());
+        };
+        let mut ihdr = vec![];
+        ihdr.extend((fb.w as u32).to_be_bytes());
+        ihdr.extend((fb.h as u32).to_be_bytes());
+        ihdr.extend([8u8, 2, 0, 0, 0]);
+        chunk(b"IHDR", &ihdr);
+        chunk(b"IDAT", &idat);
+        chunk(b"IEND", &[]);
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    #[ignore = "writes PNG previews: set KYOTEI_FONT and KYOTEI_PREVIEW_DIR"]
+    fn preview() {
+        let font = std::env::var("KYOTEI_FONT").expect("KYOTEI_FONT");
+        let out = std::path::PathBuf::from(std::env::var("KYOTEI_PREVIEW_DIR").expect("KYOTEI_PREVIEW_DIR"));
+        let t = Text::load_from(&font).expect("font");
+        let mut fb = Fb { file: std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap(), w: 320, h: 170, stride: 320, buf: vec![0; 320 * 170] };
+        let perms = model::perms();
+        // a day of 12 races at one venue, with results
+        let (today, _) = jst_now();
+        let ymd = add_days(&today, -1);
+        let mut items = vec![];
+        let mut results = HashMap::new();
+        for r in 1..=12u32 {
+            let boat = |g: &str| Some(data::Boat { grade: g.into(), nw: 6.0, lw: 5.0, motor2: 40.0, boat2: 30.0, age: 30.0, weight: 52.0, ..Default::default() });
+            let race = Race { venue: 24, rno: r, name: if r == 12 { "優勝戦".into() } else { "予選".into() }, deadline: format!("{}:{:02}", 10 + r / 2, (r % 2) * 30), day: 3, venue_zero: 0.0,
+                boats: vec![boat(if r % 3 == 0 { "B1" } else { "A1" }), boat("B1"), boat("A2"), boat("B1"), boat("B2"), boat("B1")] };
+            let p: Vec<f64> = perms.iter().map(|c| if c[0] == 0 { 0.6 / 20.0 } else { 0.4 / 100.0 }).collect();
+            let pred = Prediction { p, top3: [0.9, 0.5, 0.5, 0.4, 0.4, 0.3], four: vec![0, 1, 2, 3], line: vec![0, 1, 2, 3, 4, 5], p_line: 0.3, p_box: 0.6, star: (r % 5 + 1) as u8, b1: r % 4 == 0 };
+            items.push(Item { race, pred: Some(pred), grade: "G1".into() });
+            results.insert((24, r), data::RaceResult { combo: Some(perms[(r as usize * 7) % 6]), yen: 1230, refund: vec![], void: false });
+        }
+        let mut store = Store::default();
+        store.days.insert(ymd.clone(), Day { ymd: ymd.clone(), prog: vec![], table_asof: String::new(), items, results: Some(results) });
+        let mut app = App {
+            screen: Screen::Macro, back: Screen::Venues, day_ofs: -1, venue_sel: 0, race_sel: 0, scroll: 0, show_box: false,
+            marks: HashSet::new(), alerted: HashSet::new(), banner: None, muted: false, vol: 1, status: Status::default(), help_page: 6 - 1,
+            scratched: HashMap::new(), by_time: false, upcoming: false, only_b1: false, settings_sel: 0,
+            mac: macros::Macro { name: "A1in1".into(), conds: vec![
+                macros::Cond { field: macros::Field::Star, op: macros::Op::Ge, value: 3.0 },
+                macros::Cond { field: macros::Field::BoatGrade(0), op: macros::Op::Eq, value: 0.0 },
+                macros::Cond { field: macros::Field::NatWin(2), op: macros::Op::Le, value: 6.5 },
+            ], actions: macros::Actions::default() },
+            mac_stem: Some("A1in1".into()), mac_on: true, mac_sel: 1, mac_part: 2, mac_scroll: 0, only_mac: false, input: None,
+            load_names: vec!["A1in1".into(), "fromfriend".into()], load_sel: 1,
+        };
+        let pr = model::params();
+        std::fs::create_dir_all(&out).unwrap();
+        for (name, screen) in [("macro", Screen::Macro), ("macro_load", Screen::MacroLoad), ("macro_share", Screen::MacroShare), ("help_macro", Screen::Help)] {
+            app.screen = screen;
+            draw(&mut fb, &t, &mut app, &store, &pr, &perms);
+            png(&fb, &out.join(format!("{name}.png")));
+        }
+        app.input = Some((Input::Code, "KM1-0G1".into()));
+        app.screen = Screen::Macro;
+        draw(&mut fb, &t, &mut app, &store, &pr, &perms);
+        png(&fb, &out.join("macro_input.png"));
+        app.input = None;
+        app.screen = Screen::Races;
+        app.by_time = false;
+        draw(&mut fb, &t, &mut app, &store, &pr, &perms);
+        png(&fb, &out.join("races_marked.png"));
+        app.by_time = true;
+        app.only_mac = true;
+        draw(&mut fb, &t, &mut app, &store, &pr, &perms);
+        png(&fb, &out.join("races_macro_only.png"));
+    }
 }
