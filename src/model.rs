@@ -3,7 +3,7 @@ use crate::data::{Race, Racer, Table};
 use serde::Deserialize;
 use std::collections::HashMap;
 
-pub const NF: usize = 80;
+pub const NF: usize = 83;
 const LANE_W: [f64; 6] = [0.55, 0.14, 0.12, 0.11, 0.05, 0.02];
 const LANE_P2: [f64; 6] = [0.72, 0.38, 0.33, 0.30, 0.17, 0.10];
 
@@ -88,6 +88,8 @@ pub fn features(race: &Race, fan: &HashMap<u32, Racer>, ymd: &str, table: Option
     let mut rows = [[0.0; NF]; 6];
     let tobans: [u32; 6] = std::array::from_fn(|j| boats[j].toban);
     let form = tb.form(ymd, race.venue, race.day, &tobans);
+    let motor2s: [f64; 6] = std::array::from_fn(|j| boats[j].motor2);
+    let renewal = tb.renewal_feats(ymd, race.venue, race.venue_zero, &motor2s);
     for (j, v) in boats.iter().enumerate() {
         let q = fan.get(&v.toban);
         let cs = q.and_then(|q| q.courses.as_ref()).map(|c| c[j].clone()).unwrap_or_default();
@@ -130,6 +132,7 @@ pub fn features(race: &Race, fan: &HashMap<u32, Racer>, ymd: &str, table: Option
         };
         r.extend([ab.unwrap_or(0.0) / 1000.0, dab / 1000.0, fl.min(3.0)]);
         r.extend(form[j]);
+        r.extend(renewal[j]);
         rows[j].copy_from_slice(&r);
     }
     Some(rows)

@@ -97,6 +97,8 @@ pub struct Race {
     pub deadline: String,
     /// Day of the meeting (1 = first day), from the venue's header; 1 when missing.
     pub day: u32,
+    /// Share of the boats in the venue's day program with a motor 2-rate of 0 (a sign of new motors).
+    pub venue_zero: f64,
     pub boats: Vec<Option<Boat>>, // index 0..6 = frame 1..6
 }
 
@@ -137,7 +139,7 @@ pub fn parse_program(text: &str) -> Vec<Race> {
                 .captures(&line)
                 .map(|h| (h[2].trim().to_string(), h[3].to_string()))
                 .unwrap_or_default();
-            out.push(Race { venue: v, rno, name, deadline, day: day.unwrap_or(1), boats: vec![None; 6] });
+            out.push(Race { venue: v, rno, name, deadline, day: day.unwrap_or(1), venue_zero: 0.0, boats: vec![None; 6] });
             cur = Some(out.len() - 1);
             continue;
         }
@@ -157,6 +159,22 @@ pub fn parse_program(text: &str) -> Vec<Race> {
                 motor2: f(13),
                 boat2: f(15),
             });
+        }
+    }
+    // the share of zero motor 2-rates over every boat of the venue's day
+    let mut per: HashMap<u32, (f64, f64)> = HashMap::new();
+    for r in &out {
+        for b in r.boats.iter().flatten() {
+            let e = per.entry(r.venue).or_insert((0.0, 0.0));
+            e.0 += 1.0;
+            if b.motor2 == 0.0 {
+                e.1 += 1.0;
+            }
+        }
+    }
+    for r in out.iter_mut() {
+        if let Some((n, z)) = per.get(&r.venue) {
+            r.venue_zero = z / n;
         }
     }
     out
@@ -303,6 +321,9 @@ pub struct Table {
     /// racer -> [[day, venue, first day of the meeting, points, exhibition time], ...]: entries of the last 14 days.
     #[serde(default)]
     pub s: HashMap<String, Vec<(String, u32, String, Option<f64>, Option<f64>)>>,
+    /// venue -> the last motor renewals (YYYYMMDD, newest last), counted from the programs.
+    #[serde(default)]
+    pub m: HashMap<String, Vec<String>>,
 }
 
 /// YYYYMMDD plus `n` days.
@@ -351,6 +372,36 @@ impl Table {
         let vw1 = (vw + 5.0 * aw1) / (vn + 5.0);
         [(vt3 - at3) * 10.0, (vw1 - aw1) * 10.0, vn.min(60.0) / 10.0]
     }
+    /// Motor renewal (same as data/x38.py feats in the research code): [within 60 days of the renewal,
+    /// motor 2-rate / 10 x that, days since the renewal / 60 (0 when not)] for each motor 2-rate.
+    pub fn renewal_feats(&self, ymd: &str, venue: u32, share: f64, motor2s: &[f64; 6]) -> [[f64; 3]; 6] {
+        const FRESH: i64 = 60;
+        let last = self.m.get(&venue.to_string()).and_then(|l| l.iter().filter(|d| d.as_str() < ymd).next_back().cloned());
+        let days_between = |a: &str, b: &str| -> i64 {
+            // days from a to b (both YYYYMMDD), by stepping with ymd_add from a known gap
+            let mut lo = 0i64;
+            let mut hi = 4000i64;
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if ymd_add(a, mid).as_str() < b {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+        let renewal = match &last {
+            Some(l) if share >= 0.5 && days_between(l, ymd) > FRESH => Some(ymd.to_string()),
+            None if share >= 0.5 => Some(ymd.to_string()),
+            other => other.clone(),
+        };
+        let days = renewal.as_deref().map(|r| days_between(r, ymd));
+        let fresh = days.is_some_and(|d| d <= FRESH);
+        let f = if fresh { 1.0 } else { 0.0 };
+        std::array::from_fn(|j| [f, motor2s[j] / 10.0 * f, if fresh { days.unwrap() as f64 / FRESH as f64 } else { 0.0 }])
+    }
+
     /// Recent and meeting form for the six boats (same as data/x37.py feats in the research code):
     /// [recent rate, recent starts, meeting rate, meeting starts, exhibition vs race, no exhibition].
     pub fn form(&self, ymd: &str, venue: u32, day: u32, tobans: &[u32; 6]) -> [[f64; 6]; 6] {
@@ -440,5 +491,26 @@ mod form_tests {
         // exhibition: racer 1111 averages 6.75, 2222 6.85, race average 6.80
         assert!((f[0][4] - 0.5).abs() < 1e-9 && (f[1][4] + 0.5).abs() < 1e-9);
         assert_eq!((f[2][4], f[2][5]), (0.0, 1.0));
+    }
+
+    #[test]
+    fn renewal_counts_days_from_the_last_renewal_before_the_day_or_the_day_itself() {
+        let mut t = Table::default();
+        t.m.insert("3".into(), vec!["20260101".into()]);
+        let m2 = [0.0, 35.0, 0.0, 0.0, 0.0, 0.0];
+        // 9 days after the renewal
+        let f = t.renewal_feats("20260110", 3, 0.4, &m2);
+        assert_eq!(f[1], [1.0, 3.5, 9.0 / 60.0]);
+        // 60 days after: still fresh; 61 days: not
+        assert_eq!(t.renewal_feats("20260302", 3, 0.1, &m2)[0][0], 1.0);
+        assert_eq!(t.renewal_feats("20260303", 3, 0.1, &m2)[0], [0.0, 0.0, 0.0]);
+        // half or more zero 2-rates within 60 days is the same renewal; later, a new one on the day itself
+        assert_eq!(t.renewal_feats("20260201", 3, 0.6, &m2)[0][2], 31.0 / 60.0);
+        assert_eq!(t.renewal_feats("20260401", 3, 0.6, &m2)[0], [1.0, 0.0, 0.0]);
+        // a venue with no renewal on record
+        assert_eq!(t.renewal_feats("20260401", 5, 0.2, &m2)[0], [0.0, 0.0, 0.0]);
+        // a renewal recorded on or after the day is not used before it
+        t.m.insert("4".into(), vec!["20260410".into()]);
+        assert_eq!(t.renewal_feats("20260409", 4, 0.0, &m2)[0], [0.0, 0.0, 0.0]);
     }
 }
