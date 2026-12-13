@@ -519,6 +519,7 @@ struct App {
     anthy: Option<anthy::AnthyEngine>,      // かな漢字変換(初めて変換するときに作る)
     load_names: Vec<(String, String)>,      // (ファイル名, 表示する名前)
     load_sel: usize,
+    del_armed: Option<String>, // 読み込みの一覧で D を 1 度押したマクロ(もう 1 度で消す)
 }
 
 const KEY_W: u16 = 17;
@@ -528,6 +529,7 @@ const KEY_G: u16 = 34;
 const KEY_K: u16 = 37;
 const KEY_L: u16 = 38;
 const KEY_N: u16 = 49;
+const KEY_E: u16 = 18;
 const KEY_SPACE: u16 = 57;
 
 /// 打ち込みの欄で、キーの番号を文字にする(英数字と記号)。
@@ -1108,21 +1110,29 @@ fn draw_macro(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, perms: &[[usi
             if app.load_names.is_empty() {
                 t.draw(fb, 8.0, 40.0, "SDに保存したマクロはありません", 13.0, FG);
             }
-            for (i, (_, n)) in app.load_names.iter().enumerate().take(8) {
-                let y = 18 + i as i32 * 17;
+            let top = app.load_sel.saturating_sub(7);
+            for (i, (stem, n)) in app.load_names.iter().enumerate().skip(top).take(8) {
+                let y = 18 + (i - top) as i32 * 17;
                 if i == app.load_sel {
                     fb.rect(0, y, fb.w as i32, 17, SEL);
                 }
                 t.draw(fb, 6.0, y as f32, n, 13.0, FG);
+                if macros::is_sample(stem) {
+                    let w = t.width("サンプル", 11.0);
+                    t.draw(fb, fb.w as f32 - w - 6.0, y as f32 + 2.0, "サンプル", 11.0, DIM);
+                }
             }
-            footer(fb, t, "F↑X↓ 選ぶ  Enter 読み込む  D 消す  Esc 戻る");
+            match &app.del_armed {
+                Some(_) => footer(fb, t, "もう一度 D で消します(元に戻せません)  ほかのキーでやめる"),
+                None => footer(fb, t, "F↑X↓ 選ぶ  Enter 読み込んで編集  C コピー  D 消す  Esc 戻る"),
+            }
             return;
         }
         Screen::MacroShare => {
             let code = macros::share_code(&app.mac);
             header(fb, t, app, "マクロを共有");
             // ファイルで渡す方法(端末どうし)と、共有コード(文字列で渡すとき)
-            let fname = macros::file_stem(&app.mac.name).map(|s| format!("{s}.json")).unwrap_or_else(|| "(先に W で保存してください)".into());
+            let fname = app.mac_stem.clone().or_else(|| macros::file_stem(&app.mac.name)).map(|s| format!("{s}.json")).unwrap_or_else(|| "(先に W で保存してください)".into());
             let mut lines: Vec<(String, u16)> = vec![
                 ("ファイルで渡す".into(), HI),
                 (format!("ファイル: {fname}"), FG),
@@ -1215,7 +1225,10 @@ fn draw_macro(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, perms: &[[usi
     }
     match &app.input {
         Some((Input::Code, s)) => footer(fb, t, &format!("共有コード: {s}_  Enter 読む  Esc やめる")),
-        None => footer(fb, t, "Enter 切替 ZC 変更 A足す D消す W保存 L読込 G使う H 他のキー"),
+        None if app.mac_stem.as_deref().is_some_and(macros::is_sample) => {
+            footer(fb, t, "サンプル(編集不可) L→C でコピー  G使う K共有 E新規")
+        }
+        None => footer(fb, t, "Enter 切替 ZC 変更 A足す D消す W保存 L読込 E新規 G使う H 他"),
     }
 }
 
@@ -1310,14 +1323,14 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "M: 音  V: 音量  R: 取り直し  P: 設定".into(),
         ],
         vec![
-            "マクロ(G)".into(),
-            "条件を組み、当てはまるレースを絞り込みます。".into(),
+            "マクロ(G): 条件でレースを絞り込みます".into(),
             "Enter: 項目→値→比べ方  Z C: 変える".into(),
             "A: 条件を足す  D: 消す  G: 使う・外す".into(),
             "N: 名前(Tab かな/英数  Space 漢字に変換)".into(),
-            "W: SDに保存 L: SDから読込 K: 共有 I: コード".into(),
+            "W: 保存(上書き) E: 新規 L: 読込・コピー・消す".into(),
+            "K: 共有  I: コードを打込".into(),
             "動き: 一覧・締切の通知・印・成績の集計".into(),
-            "Lの一覧に、使い方の例のマクロが3つあります。".into(),
+            "Lの一覧に例が3つ(編集・消去はできません)".into(),
         ],
     ];
     debug_assert_eq!(pages.len(), HELP_PAGES);
@@ -1419,6 +1432,7 @@ fn main() {
         name_in: None,
         anthy: None,
         load_names: vec![],
+        del_armed: None,
         load_sel: 0,
     };
     macros::install_samples();
@@ -1450,6 +1464,19 @@ fn main() {
         }
         let (today, _) = jst_now();
         for k in pressed {
+            if !(app.screen == Screen::MacroLoad && k == KEY_D) {
+                app.del_armed = None;
+            }
+            // サンプルは編集できない(見る・使う・共有はできる)。直すときはコピーしてから
+            if app.screen == Screen::Macro
+                && app.input.is_none()
+                && app.name_in.is_none()
+                && app.mac_stem.as_deref().is_some_and(macros::is_sample)
+                && matches!(k, KEY_A | KEY_D | KEY_N | KEY_W | KEY_Z | KEY_C | KEY_LEFT | KEY_RIGHT | KEY_ENTER)
+            {
+                app.banner = Some(("サンプルは編集できません。L の一覧で C でコピーしてから直します".into(), Instant::now()));
+                continue;
+            }
             dirty = true;
             let ymd = add_days(&today, app.day_ofs);
             // 名前の入力(英数字とかな漢字): ほかのキー操作より先に受ける
@@ -1569,8 +1596,29 @@ fn main() {
                         }
                     }
                 }
+                (Screen::MacroLoad, KEY_C) => {
+                    if let Some((stem, _)) = app.load_names.get(app.load_sel).cloned() {
+                        match macros::copy(&stem) {
+                            Ok(new) => {
+                                app.load_names = macros::list_named();
+                                app.load_sel = app.load_names.iter().position(|(s, _)| *s == new).unwrap_or(0);
+                                app.banner = Some(("コピーしました(Enter で読み込んで編集)".into(), Instant::now()));
+                            }
+                            Err(e) => app.banner = Some((format!("コピーできません: {e}"), Instant::now())),
+                        }
+                    }
+                }
                 (Screen::MacroLoad, KEY_D) => {
                     if let Some((stem, _)) = app.load_names.get(app.load_sel).cloned() {
+                        if macros::is_sample(&stem) {
+                            app.banner = Some(("サンプルは消せません".into(), Instant::now()));
+                            continue;
+                        }
+                        if app.del_armed.as_deref() != Some(stem.as_str()) {
+                            app.del_armed = Some(stem);
+                            continue;
+                        }
+                        app.del_armed = None;
                         macros::remove(&stem);
                         if app.mac_stem.as_deref() == Some(stem.as_str()) {
                             app.mac_stem = None;
@@ -1626,13 +1674,23 @@ fn main() {
                 (Screen::Macro, KEY_I) => app.input = Some((Input::Code, String::new())),
                 (Screen::Macro, KEY_K) => app.screen = Screen::MacroShare,
                 (Screen::Macro, KEY_W) => {
-                    if app.mac.name.is_empty() {
+                    // 読み込んだマクロ(サンプル以外)は同じファイルに上書き。新しいマクロとサンプルを直したものは、名前から新しいファイルにする
+                    let own = app.mac_stem.clone().filter(|s| !macros::is_sample(s));
+                    let target = own.clone().or_else(|| macros::file_stem(&app.mac.name));
+                    if app.mac.name.trim().is_empty() || target.is_none() {
                         app.name_in = Some(name_input::NameInput::new(""));
                         app.banner = Some(("名前を付けてから保存します".into(), Instant::now()));
+                    } else if own.is_none() && target.as_deref().is_some_and(macros::is_sample) {
+                        app.name_in = Some(name_input::NameInput::new(&app.mac.name));
+                        app.banner = Some(("サンプルは書き換えません。別の名前を付けて保存します".into(), Instant::now()));
+                    } else if own.is_none() && target.as_deref().is_some_and(macros::exists) {
+                        app.name_in = Some(name_input::NameInput::new(&app.mac.name));
+                        app.banner = Some(("同じ名前のマクロがあります。別の名前を付けてください".into(), Instant::now()));
                     } else {
-                        match macros::save(&app.mac) {
+                        let stem = target.unwrap_or_default();
+                        match macros::save_as(&app.mac, &stem) {
                             Ok(_) => {
-                                let stem = macros::file_stem(&app.mac.name);
+                                let stem = Some(stem);
                                 app.mac_stem = stem.clone();
                                 if app.mac_on {
                                     save_active_macro(stem.as_deref());
@@ -1642,6 +1700,18 @@ fn main() {
                             Err(e) => app.banner = Some((format!("保存できません: {e}"), Instant::now())),
                         }
                     }
+                }
+                (Screen::Macro, KEY_E) => {
+                    // 新しいマクロを作る(今のマクロは使うのをやめる)
+                    app.mac = macros::Macro::default();
+                    app.mac_stem = None;
+                    app.mac_sel = 0;
+                    app.mac_part = 0;
+                    if app.mac_on {
+                        app.mac_on = false;
+                        save_active_macro(None);
+                    }
+                    app.banner = Some(("新しいマクロ: 条件を組み、N で名前、W で保存".into(), Instant::now()));
                 }
                 (Screen::Macro, KEY_L) => {
                     app.load_names = macros::list_named();
@@ -1976,6 +2046,7 @@ mod preview {
             mac_stem: Some("A1in1".into()), mac_on: true, mac_sel: 1, mac_part: 2, mac_scroll: 0, only_mac: false, input: None,
             name_in: None, anthy: None,
             load_names: vec![("A1in1".into(), "A1in1".into()), ("m1a2b3c4d".into(), "本命狙い".into())], load_sel: 1,
+            del_armed: None,
         };
         let pr = model::params();
         std::fs::create_dir_all(&out).unwrap();

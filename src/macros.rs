@@ -376,6 +376,11 @@ pub fn file_stem(name: &str) -> Option<String> {
 
 pub fn save(m: &Macro) -> Result<std::path::PathBuf, String> {
     let stem = file_stem(&m.name).ok_or("名前がありません")?;
+    save_as(m, &stem)
+}
+
+/// 決まったファイル名で保存する(読み込んだマクロを直したときは、名前を変えても同じファイルに上書きする)。
+pub fn save_as(m: &Macro, stem: &str) -> Result<std::path::PathBuf, String> {
     std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
     let p = dir().join(format!("{stem}.json"));
     std::fs::write(&p, serde_json::to_string_pretty(m).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -485,6 +490,34 @@ pub fn samples() -> Vec<Macro> {
             actions: Actions { list: true, notify: true, mark: true, tally: true },
         },
     ]
+}
+
+/// マクロをコピーする。名前は「〇〇のコピー」(同じ名前があれば番号を足す)。成績の記録はコピーしない。
+/// 新しいファイル名を返す。
+pub fn copy(stem: &str) -> Result<String, String> {
+    let mut m = load(stem)?;
+    let base = if m.name.trim().is_empty() { stem.to_string() } else { m.name.trim().to_string() };
+    for n in 1..100 {
+        let name = if n == 1 { format!("{base}のコピー") } else { format!("{base}のコピー{n}") };
+        let name: String = name.chars().rev().take(crate::name_input::MAX).collect::<Vec<_>>().into_iter().rev().collect();
+        let Some(new) = file_stem(&name) else { continue };
+        if !exists(&new) {
+            m.name = name;
+            save_as(&m, &new)?;
+            return Ok(new);
+        }
+    }
+    Err("コピーの名前が見つかりません".into())
+}
+
+/// サンプルのファイルか。サンプルは書き換えず、消さない。
+pub fn is_sample(stem: &str) -> bool {
+    samples().iter().any(|m| file_stem(&m.name).as_deref() == Some(stem))
+}
+
+/// SD にそのファイル名のマクロがあるか。
+pub fn exists(stem: &str) -> bool {
+    dir().join(format!("{stem}.json")).exists()
 }
 
 /// 初めて起動したときだけ、サンプルを SD のマクロのフォルダに入れる(同じ名前のファイルは上書きしない)。
@@ -778,6 +811,24 @@ mod tests {
         remove(&file_stem("17時以降★4").unwrap());
         install_samples();
         assert_eq!(list().len(), 2);
+        assert!(is_sample(&file_stem("黄色の★").unwrap()));
+        assert!(!is_sample("mine"));
+        // 名前を変えても、決まったファイルに上書きする
+        let mut m = load(&file_stem("黄色の★").unwrap()).unwrap();
+        m.name = "自分用".into();
+        save_as(&m, "mine").unwrap();
+        m.name = "自分用2".into();
+        save_as(&m, "mine").unwrap();
+        assert_eq!(load("mine").unwrap().name, "自分用2");
+        assert!(exists("mine") && !exists("nothing"));
+        // コピー: サンプルからもでき、2 回目は番号が付く
+        let y = file_stem("黄色の★").unwrap();
+        let c1 = copy(&y).unwrap();
+        let c2 = copy(&y).unwrap();
+        assert_eq!(load(&c1).unwrap().name, "黄色の★のコピー");
+        assert_eq!(load(&c2).unwrap().name, "黄色の★のコピー2");
+        assert_eq!(load(&c1).unwrap().conds, load(&y).unwrap().conds);
+        assert!(!is_sample(&c1));
         let _ = std::fs::remove_dir_all(&home);
     }
 
