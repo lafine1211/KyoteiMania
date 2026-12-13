@@ -3,7 +3,7 @@ use crate::data::{Race, Racer, Table};
 use serde::Deserialize;
 use std::collections::HashMap;
 
-pub const NF: usize = 83;
+pub const NF: usize = 85;
 const LANE_W: [f64; 6] = [0.55, 0.14, 0.12, 0.11, 0.05, 0.02];
 const LANE_P2: [f64; 6] = [0.72, 0.38, 0.33, 0.30, 0.17, 0.10];
 
@@ -133,6 +133,7 @@ pub fn features(race: &Race, fan: &HashMap<u32, Racer>, ymd: &str, table: Option
         r.extend([ab.unwrap_or(0.0) / 1000.0, dab / 1000.0, fl.min(3.0)]);
         r.extend(form[j]);
         r.extend(renewal[j]);
+        r.extend(tb.flying_feats(ymd, v.toban));
         rows[j].copy_from_slice(&r);
     }
     Some(rows)

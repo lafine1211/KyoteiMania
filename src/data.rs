@@ -324,6 +324,9 @@ pub struct Table {
     /// venue -> the last motor renewals (YYYYMMDD, newest last), counted from the programs.
     #[serde(default)]
     pub m: HashMap<String, Vec<String>>,
+    /// racer -> days with a flying start (F) in the last 300 days.
+    #[serde(default)]
+    pub f: HashMap<String, Vec<String>>,
 }
 
 /// YYYYMMDD plus `n` days.
@@ -400,6 +403,14 @@ impl Table {
         let fresh = days.is_some_and(|d| d <= FRESH);
         let f = if fresh { 1.0 } else { 0.0 };
         std::array::from_fn(|j| [f, motor2s[j] / 10.0 * f, if fresh { days.unwrap() as f64 / FRESH as f64 } else { 0.0 }])
+    }
+
+    /// Flying starts (same as data/x39.py feats_g1 in the research code): [F in the 180 days before the day (max 2) / 2,
+    /// any F in those days].
+    pub fn flying_feats(&self, ymd: &str, toban: u32) -> [f64; 2] {
+        let lo = ymd_add(ymd, -180);
+        let n = self.f.get(&toban.to_string()).map(|l| l.iter().filter(|d| d.as_str() >= lo.as_str() && d.as_str() < ymd).count()).unwrap_or(0);
+        [n.min(2) as f64 / 2.0, if n > 0 { 1.0 } else { 0.0 }]
     }
 
     /// Recent and meeting form for the six boats (same as data/x37.py feats in the research code):
@@ -509,6 +520,13 @@ mod form_tests {
         assert_eq!(t.renewal_feats("20260401", 3, 0.6, &m2)[0], [1.0, 0.0, 0.0]);
         // a venue with no renewal on record
         assert_eq!(t.renewal_feats("20260401", 5, 0.2, &m2)[0], [0.0, 0.0, 0.0]);
+        // flying starts: only the 180 days before the day count
+        t.f.insert("1111".into(), vec!["20250801".into(), "20260105".into(), "20260301".into(), "20260410".into()]);
+        assert_eq!(t.flying_feats("20260410", 1111), [1.0, 1.0]);
+        assert_eq!(t.flying_feats("20260302", 1111), [1.0, 1.0]);
+        assert_eq!(t.flying_feats("20260106", 1111), [1.0, 1.0]); // 20250801 is within the 180 days too
+        assert_eq!(t.flying_feats("20260130", 1111), [0.5, 1.0]); // only 20260105
+        assert_eq!(t.flying_feats("20260105", 9999), [0.0, 0.0]);
         // a renewal recorded on or after the day is not used before it
         t.m.insert("4".into(), vec!["20260410".into()]);
         assert_eq!(t.renewal_feats("20260409", 4, 0.0, &m2)[0], [0.0, 0.0, 0.0]);
