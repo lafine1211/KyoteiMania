@@ -40,6 +40,7 @@ struct Day {
     ymd: String,
     prog: Vec<u8>,      // program file, kept to rebuild when a newer table arrives
     table_asof: String, // table used for the predictions ("" = none)
+    trend: bool,        // the table says: yellow-star main line, last 7 days above last 28 days (mark next to the date)
     items: Vec<Item>,
     results: Option<HashMap<(u32, u32), data::RaceResult>>,
 }
@@ -202,7 +203,8 @@ fn build_day(ymd: &str, prog_lzh: &[u8], fan: &HashMap<u32, Racer>, table: Optio
         })
         .collect();
     let table_asof = table.map(|t| t.asof.clone()).unwrap_or_default();
-    Ok(Day { ymd: ymd.to_string(), prog: prog_lzh.to_vec(), table_asof, items, results: None })
+    let trend = table.map(|t| t.trend_on(ymd)).unwrap_or(false);
+    Ok(Day { ymd: ymd.to_string(), prog: prog_lzh.to_vec(), table_asof, trend, items, results: None })
 }
 
 /// Grades and racer x venue counts: the newest two tables, kept on the SD card (one write per day).
@@ -778,12 +780,35 @@ fn venues_of(day: &Day) -> Vec<u32> {
 }
 
 fn header(fb: &mut Fb, t: &Text, app: &App, title: &str) {
+    header_mark(fb, t, app, title, false);
+}
+
+/// 日付の横の印。黄色の★のレースの本線の回収率が、直近 7 日で直近 28 日を上回る日(検証中)。
+const TREND_MARK: &str = "▲";
+
+fn trend_mark(on: bool) -> &'static str {
+    if on {
+        TREND_MARK
+    } else {
+        ""
+    }
+}
+
+/// header に、日付の横の印(trend)を足したもの。音の表示にかかる幅なら描かない。
+fn header_mark(fb: &mut Fb, t: &Text, app: &App, title: &str, trend: bool) {
     let (_, sod) = jst_now();
     fb.rect(0, 0, fb.w as i32, 16, rgb(20, 20, 30));
     t.draw(fb, 2.0, 0.0, &format!("{:02}:{:02}", sod / 3600, sod / 60 % 60), 13.0, FG);
-    t.draw(fb, 42.0, 0.0, title, 13.0, FG);
+    let tw = t.draw(fb, 42.0, 0.0, title, 13.0, FG);
     let x = draw_status(fb, t, &app.status);
     let snd = if app.muted { "音×".to_string() } else { format!("音{}", app.vol + 1) };
+    let m = trend_mark(trend);
+    if !m.is_empty() {
+        let mx = tw + 4.0;
+        if mx + t.width(m, 13.0) < x - 6.0 - t.width(&snd, 12.0) - 2.0 {
+            t.draw(fb, mx, 0.0, m, 13.0, TREND);
+        }
+    }
     t.draw_right(fb, x - 6.0, 1.0, &snd, 12.0, DIM);
 }
 
@@ -847,7 +872,9 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
     app.venue_sel = app.venue_sel.min(vs.len().saturating_sub(1));
     match app.screen {
         Screen::Venues => {
-            header(fb, t, app, &format!("KyoteiMania {dlabel}"));
+            // 印が付く日は、見出しが長くて印が入らないので、アプリ名を省く
+            let title = if day.trend { dlabel.clone() } else { format!("KyoteiMania {dlabel}") };
+            header_mark(fb, t, app, &title, day.trend);
             const ROW: i32 = 17;
             let rows = 8usize;
             if app.venue_sel < app.scroll {
@@ -916,7 +943,7 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                 } else {
                     format!("{vname} {dlabel}")
                 };
-                header(fb, t, app, &title);
+                header_mark(fb, t, app, &title, day.trend);
                 const ROW: i32 = 17;
                 let rows = 8usize;
                 if app.race_sel < app.scroll {
@@ -1407,7 +1434,7 @@ fn draw_name_input(fb: &mut Fb, t: &Text, ni: &name_input::NameInput) {
 }
 
 /// 説明の画面のページ数(draw_help の pages と同じ数にする)。
-const HELP_PAGES: usize = 6;
+const HELP_PAGES: usize = 7;
 
 fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
     header(fb, t, app, "説明");
@@ -1448,6 +1475,15 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "学習に使っていない1年のボックスの回収率は、".into(),
             "黄色が約79%、それ以外が約73%でした。".into(),
             "どちらも100%には届かず、検証中です。".into(),
+        ],
+        vec![
+            "日付の横の ▲".into(),
+            "黄色の★のレースの本線で、直近7日の回収率が".into(),
+            "直近28日を上回っている日です。".into(),
+            "検証中の印で、おすすめではありません。".into(),
+            "回収率は100%に届かない見込みです。".into(),
+            "印がない日は、上回っていない日か、".into(),
+            "データがない日です。".into(),
         ],
         vec![
             "キー操作".into(),
@@ -2121,6 +2157,16 @@ mod day_tests {
     }
 
     #[test]
+    fn trend_mark_next_to_the_date() {
+        assert_eq!(trend_mark(true), "▲");
+        assert_eq!(trend_mark(false), "");
+        // 見出しの例(日付の文字列はそのまま。印は日付の後ろに別の色で描く)
+        for (on, want) in [(true, "KyoteiMania 今日 12/16(水) ▲"), (false, "KyoteiMania 今日 12/16(水) ")] {
+            assert_eq!(format!("KyoteiMania 今日 12/16(水) {}", trend_mark(on)), want);
+        }
+    }
+
+    #[test]
     fn weekdays() {
         assert_eq!(weekday("20261215"), "火");
         assert_eq!(weekday("20240229"), "木");
@@ -2212,10 +2258,10 @@ mod preview {
             results.insert((24, r), data::RaceResult { combo: Some(perms[(r as usize * 7) % 6]), yen: 1230, refund: vec![], void: false });
         }
         let mut store = Store::default();
-        store.days.insert(ymd.clone(), Day { ymd: ymd.clone(), prog: vec![], table_asof: String::new(), items, results: Some(results) });
+        store.days.insert(ymd.clone(), Day { ymd: ymd.clone(), prog: vec![], table_asof: String::new(), trend: false, items, results: Some(results) });
         let mut app = App {
             screen: Screen::Macro, back: Screen::Venues, day_ofs: -1, venue_sel: 0, race_sel: 0, scroll: 0, show_box: false,
-            marks: HashSet::new(), alerted: HashSet::new(), banner: None, muted: false, vol: 1, status: Status::default(), help_page: 6 - 1,
+            marks: HashSet::new(), alerted: HashSet::new(), banner: None, muted: false, vol: 1, status: Status::default(), help_page: 7 - 1,
             scratched: HashMap::new(), by_time: false, upcoming: false, only_b1: false, settings_sel: 0,
             mac: macros::Macro { name: "A1in1".into(), conds: vec![
                 macros::Cond { field: macros::Field::Star, op: macros::Op::Ge, value: 3.0, or: false, open: 0, close: 0 },

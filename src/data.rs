@@ -336,6 +336,28 @@ pub struct Table {
     /// racer -> days with a flying start (F) in the last 300 days.
     #[serde(default)]
     pub f: HashMap<String, Vec<String>>,
+    /// The signal for the day after `asof` (see `Trend`). Missing, null or malformed: none.
+    #[serde(default, deserialize_with = "lenient_trend")]
+    pub trend: Option<Trend>,
+}
+
+/// 黄色の★のレースの本線の回収率が、直近 7 日で直近 28 日を上回っているか(検証中の印。おすすめではない)。
+/// `for_day` の日の分で、`on` なら日付の横に ▲ を出す。
+#[derive(serde::Deserialize, Clone, Debug, PartialEq)]
+pub struct Trend {
+    #[serde(rename = "for")]
+    pub for_day: String,
+    pub on: bool,
+    #[serde(default)]
+    pub r7: f64,
+    #[serde(default)]
+    pub r28: f64,
+}
+
+/// A malformed `trend` must not make the whole table unreadable.
+fn lenient_trend<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Trend>, D::Error> {
+    let v = <serde_json::Value as serde::Deserialize>::deserialize(d)?;
+    Ok(serde_json::from_value(v).ok())
 }
 
 /// YYYYMMDD plus `n` days.
@@ -369,6 +391,10 @@ pub fn parse_table(gz: &[u8]) -> Result<Table, String> {
 }
 
 impl Table {
+    /// True when this table says the signal is on for `ymd`.
+    pub fn trend_on(&self, ymd: &str) -> bool {
+        self.trend.as_ref().map(|t| t.for_day == ymd && t.on).unwrap_or(false)
+    }
     pub fn grade(&self, ymd: &str, venue: u32) -> &str {
         self.grades.get(&format!("{ymd}-{venue:02}")).map(|s| s.as_str()).unwrap_or("Ippan")
     }
@@ -539,5 +565,35 @@ mod form_tests {
         // a renewal recorded on or after the day is not used before it
         t.m.insert("4".into(), vec!["20260410".into()]);
         assert_eq!(t.renewal_feats("20260409", 4, 0.0, &m2)[0], [0.0, 0.0, 0.0]);
+    }
+}
+
+#[cfg(test)]
+mod trend_tests {
+    use super::*;
+
+    fn table_gz(extra: &str) -> Vec<u8> {
+        use std::io::Write;
+        let body = format!(r#"{{"asof":"20261215","grades":{{}},"a":{{}},"v":{{}}{extra}}}"#);
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(body.as_bytes()).unwrap();
+        e.finish().unwrap()
+    }
+
+    #[test]
+    fn trend_field_absent_null_or_present() {
+        // 古い表(項目なし)も null も、印なし
+        let old = parse_table(&table_gz("")).unwrap();
+        assert!(old.trend.is_none());
+        assert!(!old.trend_on("20261216"));
+        assert!(parse_table(&table_gz(r#","trend":null"#)).unwrap().trend.is_none());
+        let on = parse_table(&table_gz(r#","trend":{"for":"20261216","on":true,"r7":0.9,"r28":0.7,"n7":30,"n28":110}"#)).unwrap();
+        assert_eq!(on.trend.as_ref().unwrap().for_day, "20261216");
+        assert!(on.trend_on("20261216"));
+        assert!(!on.trend_on("20261217")); // 別の日の印は使わない
+        let off = parse_table(&table_gz(r#","trend":{"for":"20261216","on":false,"r7":0.5,"r28":0.7}"#)).unwrap();
+        assert!(!off.trend_on("20261216"));
+        // 壊れた項目で、表全体を読めなくしない
+        assert!(parse_table(&table_gz(r#","trend":"x""#)).unwrap().trend.is_none());
     }
 }

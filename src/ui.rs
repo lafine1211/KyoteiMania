@@ -102,6 +102,7 @@ pub const HI: u16 = rgb(255, 210, 0);
 pub const STAR: u16 = rgb(170, 170, 170);
 pub const SEL: u16 = rgb(30, 60, 110);
 pub const BAR: u16 = rgb(40, 40, 40);
+pub const TREND: u16 = rgb(80, 200, 230);
 pub const RED: u16 = rgb(230, 60, 60);
 pub const GREEN: u16 = rgb(60, 200, 90);
 pub const BOAT: [(u16, u16); 6] = [
