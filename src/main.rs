@@ -747,12 +747,32 @@ fn list_guide(app: &App, its: &[&Item], kind: GuideKind) -> Option<model::Guide>
     model::guide(&ps, band)
 }
 
-/// 結果がまだない一覧の下の行: 的中の目安のあとに、短い操作の案内。目安が出せないときは、ふだんの案内。
-fn guide_footer(app: &App, its: &[&Item], kind: GuideKind, help: &str, plain: &str) -> String {
-    match list_guide(app, its, kind) {
-        Some(g) => format!("{}  {help}", guide_text(&g)),
-        None => plain.to_string(),
+/// 的中の目安の文字の色。高めは緑、低めは橙、普段並みと平均だけのときは水色。
+fn guide_color(g: &model::Guide) -> u16 {
+    match g.level {
+        Some(model::Level::High) => GREEN,
+        Some(model::Level::Low) => ORANGE,
+        _ => GUIDE_BLUE,
     }
+}
+
+/// 結果がまだない一覧の下の行: 的中の目安(色つき)のあとに、短い操作の案内。目安が出せないときは、ふだんの案内。
+fn draw_guide_footer(fb: &mut Fb, t: &Text, app: &App, its: &[&Item], kind: GuideKind, help: &str, plain: &str) {
+    let Some(g) = list_guide(app, its, kind) else {
+        footer(fb, t, plain);
+        return;
+    };
+    let head = guide_text(&g);
+    let rest = format!("  {help}");
+    let avail = fb.w as f32 - 4.0;
+    let mut size = 13.0_f32;
+    let w = t.width(&head, size) + t.width(&rest, size);
+    if w > avail {
+        size = (size * avail / w).max(9.0);
+    }
+    let y = fb.h as f32 - (size + 3.0);
+    let hw = t.draw(fb, 2.0, y, &head, size, guide_color(&g));
+    t.draw(fb, hw, y, &rest, size, FOOT);
 }
 
 const VOLUMES: [f32; 3] = [0.3, 0.6, 1.0];
@@ -985,7 +1005,7 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                 _ => {
                     let all: Vec<&Item> = day.items.iter().collect();
                     let plain = "F↑X↓ Enter選択 Tab時間順 Z←C→日付 T今日 A明日";
-                    footer(fb, t, &guide_footer(app, &all, GuideKind::All, "Enter Tab Z←C→ T A", plain));
+                    draw_guide_footer(fb, t, app, &all, GuideKind::All, "Enter Tab Z←C→ T A", plain);
                 }
             }
         }
@@ -1092,7 +1112,7 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                     } else {
                         "F↑X↓ Enter詳細 Tab時間順 S締切 G マクロ Z←C→日付 T今日"
                     };
-                    footer(fb, t, &guide_footer(app, &its, kind, "Enter Tab Z←C→ T", plain));
+                    draw_guide_footer(fb, t, app, &its, kind, "Enter Tab Z←C→ T", plain);
                 }
             } else if let Some(it) = its.get(app.race_sel) {
                 let res = day.results.as_ref().and_then(|m| m.get(&(it.race.venue, it.race.rno)));
@@ -2250,6 +2270,15 @@ mod day_tests {
         assert_eq!(guide_text(&g(0.3, Some(model::Level::Low))), "的中の目安 30% 低め");
         assert_eq!(guide_text(&g(0.33, Some(model::Level::Normal))), "的中の目安 33% 普段並み");
         assert_eq!(guide_text(&g(0.33, None)), "的中の目安 33%");
+    }
+
+    #[test]
+    fn guide_colors_follow_the_level() {
+        let g = |level| model::Guide { mean: 0.33, level };
+        assert_eq!(guide_color(&g(Some(model::Level::High))), GREEN);
+        assert_eq!(guide_color(&g(Some(model::Level::Low))), ORANGE);
+        assert_eq!(guide_color(&g(Some(model::Level::Normal))), GUIDE_BLUE);
+        assert_eq!(guide_color(&g(None)), GUIDE_BLUE);
     }
 
     #[test]

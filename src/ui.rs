@@ -105,6 +105,10 @@ pub const BAR: u16 = rgb(40, 40, 40);
 pub const TREND: u16 = rgb(80, 200, 230);
 pub const RED: u16 = rgb(230, 60, 60);
 pub const GREEN: u16 = rgb(60, 200, 90);
+/// 的中の目安が「低め」のときの色。
+pub const ORANGE: u16 = rgb(240, 150, 40);
+/// 的中の目安が「普段並み」のとき(と、比べる線がないとき)の色。操作の案内の白と見分けがつく水色。
+pub const GUIDE_BLUE: u16 = rgb(110, 170, 255);
 pub const BOAT: [(u16, u16); 6] = [
     (rgb(255, 255, 255), rgb(0, 0, 0)),
     (rgb(20, 20, 20), rgb(255, 255, 255)),
