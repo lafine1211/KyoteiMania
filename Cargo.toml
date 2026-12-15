@@ -1,6 +1,6 @@
 [package]
 name = "kyoteimania"
-version = "0.8.1"
+version = "0.9.0"
 edition = "2021"
 description = "Previous-day trifecta prediction for CardputerZero (4 boats, 6-combo main line, confidence)"
 license = "MIT"
