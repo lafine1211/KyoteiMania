@@ -724,15 +724,20 @@ fn mac_band(stem: &str) -> Option<model::Band> {
     c.as_ref().and_then(|(_, b, _)| *b)
 }
 
-/// 下の行の文字: 「的中の目安 34% 高め」。比べる線がなければ平均だけ。
-fn guide_text(g: &model::Guide) -> String {
+/// 下の行の文字: 「本日の的中の目安 34% 高め」。比べる線がなければ平均だけ。day_ofs は開いている日(0 今日、1 明日)。
+fn guide_text(g: &model::Guide, day_ofs: i64) -> String {
+    let day = match day_ofs {
+        0 => "本日",
+        1 => "明日",
+        _ => "この日",
+    };
     let w = match g.level {
         Some(model::Level::High) => " 高め",
         Some(model::Level::Low) => " 低め",
         Some(model::Level::Normal) => " 普段並み",
         None => "",
     };
-    format!("的中の目安 {:.0}%{w}", g.mean * 100.0)
+    format!("{day}の的中の目安 {:.0}%{w}", g.mean * 100.0)
 }
 
 /// 一覧のレースの的中の目安(本線の的中確率の平均)。レースが少なければ None。
@@ -762,17 +767,9 @@ fn draw_guide_footer(fb: &mut Fb, t: &Text, app: &App, its: &[&Item], kind: Guid
         footer(fb, t, plain);
         return;
     };
-    let head = guide_text(&g);
+    let head = guide_text(&g, app.day_ofs);
     let rest = format!("  {help}");
-    let avail = fb.w as f32 - 4.0;
-    let mut size = 13.0_f32;
-    let w = t.width(&head, size) + t.width(&rest, size);
-    if w > avail {
-        size = (size * avail / w).max(9.0);
-    }
-    let y = fb.h as f32 - (size + 3.0);
-    let hw = t.draw(fb, 2.0, y, &head, size, guide_color(&g));
-    t.draw(fb, hw, y, &rest, size, FOOT);
+    footer_runs(fb, t, &[(&head, guide_color(&g)), (&rest, FOOT)]);
 }
 
 const VOLUMES: [f32; 3] = [0.3, 0.6, 1.0];
@@ -891,15 +888,39 @@ fn header_mark(fb: &mut Fb, t: &Text, app: &App, title: &str, trend: bool) {
     t.draw_right(fb, x - 6.0, 1.0, &snd, 12.0, DIM);
 }
 
-/// 画面下の操作の案内。13 px で描き、幅に収まらない長さのときだけ縮める。
-fn footer(fb: &mut Fb, t: &Text, s: &str) {
+/// 下の行が画面の幅を超えて、横にスクロールしているか(スクロール中は、メインの繰り返しが細かく描き直す)。
+static FOOT_SCROLL: AtomicBool = AtomicBool::new(false);
+
+/// ティッカーの、文字の終わりと次の始まりの間の空き(px)。
+const TICKER_GAP: f32 = 40.0;
+
+/// 下の行の文字のずれ(px)。止まらずに左へ流し、一周(文字の幅 + 空き)で最初に戻る。
+fn ticker_offset(w: f32, elapsed_ms: u128) -> f32 {
+    const SPEED: f32 = 45.0; // px/秒
+    (elapsed_ms as f32 / 1000.0 * SPEED) % (w + TICKER_GAP)
+}
+
+/// 画面下の操作の案内(色の違う文字をつなげたもの)。13 px で描き、幅に収まらないときは縮めず、ティッカーのように流す。
+fn footer_runs(fb: &mut Fb, t: &Text, runs: &[(&str, u16)]) {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let size = 13.0_f32;
     let avail = fb.w as f32 - 4.0;
-    let mut size = 13.0_f32;
-    let w = t.width(s, size);
-    if w > avail {
-        size = (size * avail / w).max(9.0);
+    let w: f32 = runs.iter().map(|(s, _)| t.width(s, size)).sum();
+    let scroll = w > avail;
+    FOOT_SCROLL.store(scroll, Ordering::Relaxed);
+    let y = fb.h as f32 - (size + 3.0);
+    let x0 = 2.0 - if scroll { ticker_offset(w, START.get_or_init(Instant::now).elapsed().as_millis()) } else { 0.0 };
+    // 流すときは、末尾の右に先頭をもう一度つなげて描く(継ぎ目なく一周する)
+    for k in 0..if scroll { 2 } else { 1 } {
+        let mut x = x0 + k as f32 * (w + TICKER_GAP);
+        for (s, c) in runs {
+            x = t.draw(fb, x, y, s, size, *c);
+        }
     }
-    t.draw(fb, 2.0, fb.h as f32 - (size + 3.0), s, size, FOOT);
+}
+
+fn footer(fb: &mut Fb, t: &Text, s: &str) {
+    footer_runs(fb, t, &[(s, FOOT)]);
 }
 
 fn star_stat(pr: &Params, star: u8) -> Option<&model::StarStat> {
@@ -1584,13 +1605,13 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "データがない日です。".into(),
         ],
         vec![
-            "下の行の「的中の目安」".into(),
+            "下の行の「本日の的中の目安」".into(),
             "その一覧のレースの、本線が当たる確率の平均です。".into(),
             "高め・低めは、過去3年の普段と比べた上位・下位2割".into(),
             "です。学習に使っていない1年の的中率は、高めの日が".into(),
             "約3〜7ポイント高く、回収率に差は見えませんでした。".into(),
             "マクロは、28日分の記録がたまると比べます。".into(),
-            "レースが8本に満たない一覧では出しません。".into(),
+            "5本に満たない一覧は、高め・低めを付けません。".into(),
         ],
         vec![
             "キー操作".into(),
@@ -2227,7 +2248,7 @@ fn main() {
             asleep = true;
             backlight.off();
         }
-        if !asleep && (dirty || last_draw.elapsed() >= Duration::from_millis(500)) {
+        if !asleep && (dirty || last_draw.elapsed() >= Duration::from_millis(500) || (FOOT_SCROLL.load(Ordering::Relaxed) && last_draw.elapsed() >= Duration::from_millis(100))) {
             draw(&mut fb, &text, &mut app, &st, &pr, &perms);
             drop(st);
             fb.flush();
@@ -2264,12 +2285,24 @@ mod day_tests {
     }
 
     #[test]
+    fn long_footer_flows_like_a_ticker() {
+        let w = 360.0; // 一周は 360 + 空き 40 = 400 px、45 px/秒
+        assert_eq!(ticker_offset(w, 0), 0.0);
+        assert!((ticker_offset(w, 1000) - 45.0).abs() < 0.01); // 止まらずに流れる
+        assert!((ticker_offset(w, 4000) - 180.0).abs() < 0.01);
+        let lap_ms = ((w + TICKER_GAP) / 45.0 * 1000.0) as u128;
+        assert!(ticker_offset(w, lap_ms + 1) < 1.0); // 一周で最初に戻る
+        assert!(ticker_offset(w, lap_ms - 1) > w + TICKER_GAP - 1.0);
+    }
+
+    #[test]
     fn guide_text_words() {
         let g = |mean, level| model::Guide { mean, level };
-        assert_eq!(guide_text(&g(0.341, Some(model::Level::High))), "的中の目安 34% 高め");
-        assert_eq!(guide_text(&g(0.3, Some(model::Level::Low))), "的中の目安 30% 低め");
-        assert_eq!(guide_text(&g(0.33, Some(model::Level::Normal))), "的中の目安 33% 普段並み");
-        assert_eq!(guide_text(&g(0.33, None)), "的中の目安 33%");
+        assert_eq!(guide_text(&g(0.341, Some(model::Level::High)), 0), "本日の的中の目安 34% 高め");
+        assert_eq!(guide_text(&g(0.3, Some(model::Level::Low)), 0), "本日の的中の目安 30% 低め");
+        assert_eq!(guide_text(&g(0.33, Some(model::Level::Normal)), 0), "本日の的中の目安 33% 普段並み");
+        assert_eq!(guide_text(&g(0.33, None), 0), "本日の的中の目安 33%");
+        assert_eq!(guide_text(&g(0.33, None), 1), "明日の的中の目安 33%");
     }
 
     #[test]

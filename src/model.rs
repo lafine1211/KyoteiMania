@@ -60,8 +60,8 @@ pub fn day_ref() -> Option<&'static DayRef> {
     R.get_or_init(|| serde_json::from_str(include_str!("../model/day_ref.json")).ok()).as_ref()
 }
 
-/// 的中の目安を出す最小のレース数。これより少ない一覧では、平均が偶然に振れすぎるので出さない。
-pub const GUIDE_MIN_RACES: usize = 8;
+/// 「高め」「低め」を付ける最小のレース数(検定はこの本数以上の日で行った)。これより少ない一覧は、平均だけを出す。
+pub const GUIDE_MIN_RACES: usize = 5;
 /// マクロの線を作るのに要る、記録の日数。
 pub const GUIDE_MIN_DAYS: usize = 28;
 
@@ -79,12 +79,13 @@ pub struct Guide {
 }
 
 /// 一覧のレースの本線の的中確率(p_line)から、的中の目安。band があれば普段と比べる(上位・下位 2 割の線)。
-/// レースが GUIDE_MIN_RACES 本に満たなければ None。
+/// レースが 1 本もなければ None。GUIDE_MIN_RACES 本に満たなければ、比べずに平均だけ。
 pub fn guide(p_lines: &[f64], band: Option<Band>) -> Option<Guide> {
-    if p_lines.len() < GUIDE_MIN_RACES {
+    if p_lines.is_empty() {
         return None;
     }
     let mean = p_lines.iter().sum::<f64>() / p_lines.len() as f64;
+    let band = band.filter(|_| p_lines.len() >= GUIDE_MIN_RACES);
     let level = band.map(|b| if mean >= b.hi { Level::High } else if mean <= b.lo { Level::Low } else { Level::Normal });
     Some(Guide { mean, level })
 }
@@ -425,11 +426,15 @@ mod guide_tests {
     use super::*;
 
     #[test]
-    fn guide_needs_enough_races() {
-        assert!(guide(&[0.3; GUIDE_MIN_RACES - 1], None).is_none());
+    fn guide_needs_a_race_and_compares_only_with_enough() {
+        assert!(guide(&[], None).is_none());
         let g = guide(&[0.3; GUIDE_MIN_RACES], None).unwrap();
         assert!((g.mean - 0.3).abs() < 1e-12);
         assert_eq!(g.level, None);
+        // 少ない本数は、線があっても平均だけ
+        let b = Band { lo: 0.32, hi: 0.35 };
+        assert_eq!(guide(&[0.4; GUIDE_MIN_RACES - 1], Some(b)).unwrap().level, None);
+        assert_eq!(guide(&[0.4; GUIDE_MIN_RACES], Some(b)).unwrap().level, Some(Level::High));
     }
 
     #[test]
