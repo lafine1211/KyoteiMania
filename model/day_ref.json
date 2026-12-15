@@ -1,5 +1,5 @@
 {
- "note": "daily mean of the main-line hit probability: 20th and 80th percentile over 2023-12..2026-11 (days with 8+ races), scaled by 1.02 to the app's current weights. Refresh when the weights are retrained.",
- "all": {"lo": 0.329, "hi": 0.351},
- "yellow": {"lo": 0.272, "hi": 0.317}
+ "note": "daily mean of the main-line hit probability under the app's own weights (85 features, each day with the table of the day before): 20th and 80th percentile over the year not used for training, 2025-12..2026-11 (days with 5+ races for yellow). Refresh when the weights are retrained.",
+ "all": {"lo": 0.3164, "hi": 0.3363},
+ "yellow": {"lo": 0.2471, "hi": 0.3099}
 }

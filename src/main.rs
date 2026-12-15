@@ -1119,7 +1119,12 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                     );
                     footer(fb, t, &line);
                 } else {
-                    let kind = if !app.by_time || from_now(app, sod).is_some() {
+                    // 「これから」の一覧の「本日の」目安は、その日の全レース(一部だけの平均では、普段と比べられない)
+                    let whole_day: Vec<&Item> = day.items.iter().collect();
+                    let upcoming = from_now(app, sod).is_some();
+                    let kind = if upcoming {
+                        GuideKind::All
+                    } else if !app.by_time {
                         GuideKind::Mean
                     } else if app.only_mac && app.mac_on {
                         GuideKind::Mac
@@ -1133,7 +1138,7 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                     } else {
                         "F↑X↓ Enter詳細 Tab時間順 S締切 G マクロ Z←C→日付 T今日"
                     };
-                    draw_guide_footer(fb, t, app, &its, kind, "Enter Tab Z←C→ T", plain);
+                    draw_guide_footer(fb, t, app, if upcoming { &whole_day } else { &its }, kind, "Enter Tab Z←C→ T", plain);
                 }
             } else if let Some(it) = its.get(app.race_sel) {
                 let res = day.results.as_ref().and_then(|m| m.get(&(it.race.venue, it.race.rno)));
@@ -1607,9 +1612,10 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
         vec![
             "下の行の「本日の的中の目安」".into(),
             "その一覧のレースの、本線が当たる確率の平均です。".into(),
-            "高め・低めは、過去3年の普段と比べた上位・下位2割".into(),
-            "です。学習に使っていない1年の的中率は、高めの日が".into(),
-            "約3〜7ポイント高く、回収率に差は見えませんでした。".into(),
+            "高め・低めは、過去1年の普段と比べた上位・下位2割".into(),
+            "です。学習に使っていない1年では、高めの日は低め".into(),
+            "の日より的中率が、全レースで約3ポイント、黄色の".into(),
+            "★で約15ポイント高く、回収率の差は見えません。".into(),
             "マクロは、28日分の記録がたまると比べます。".into(),
             "5本に満たない一覧は、高め・低めを付けません。".into(),
         ],
