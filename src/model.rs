@@ -235,14 +235,14 @@ pub fn predict(pr: &Params, perms: &[[usize; 3]], x: &[[f64; NF]; 6], x_b1: Opti
 fn trifecta(pr: &Params, perms: &[[usize; 3]], x: &[[f64; NF]; 6]) -> Vec<f64> {
     let nf = pr.mu.len().min(NF);
     let mut e = [[0.0f64; 6]; 3];
-    for s in 0..3 {
+    for (s, es) in e.iter_mut().enumerate() {
         let mut u = [0.0; 6];
         for j in 0..6 {
             u[j] = (0..nf).map(|k| (x[j][k] - pr.mu[k]) / pr.sd[k] * pr.w[s][k]).sum();
         }
         let m = u.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        for j in 0..6 {
-            e[s][j] = (u[j] - m).exp();
+        for (ej, uj) in es.iter_mut().zip(u) {
+            *ej = (uj - m).exp();
         }
     }
     let s0: f64 = e[0].iter().sum();

@@ -148,7 +148,7 @@ pub fn parse_program(text: &str) -> Vec<Race> {
             let frame: usize = m[1].parse().unwrap_or(1);
             out[i].boats[frame - 1] = Some(Boat {
                 toban: m[2].parse().unwrap_or(0),
-                name: m[3].replace(' ', "").replace('\u{3000}', ""),
+                name: m[3].replace([' ', '\u{3000}'], ""),
                 age: f(4),
                 weight: f(6),
                 grade: m[7].to_string(),
@@ -305,6 +305,15 @@ pub fn parse_results(text: &str) -> HashMap<(u32, u32), RaceResult> {
 /// Daily table published with the app's GitHub releases: meeting grades and racer x venue counts.
 pub const TABLE_URL: &str = "https://github.com/lafine1211/KyoteiMania/releases/download/data/kyoteimania-data.json.gz";
 
+/// The table whose results end on `asof` (YYYYMMDD). The last week of them is kept next to the newest one,
+/// for the predictions of past days.
+pub fn table_url_for(asof: &str) -> String {
+    format!("https://github.com/lafine1211/KyoteiMania/releases/download/data/kyoteimania-data-{asof}.json.gz")
+}
+
+/// One entry of the last 14 days: (day, venue, first day of the meeting, points, exhibition time).
+pub type MeetingEntry = (String, u32, String, Option<f64>, Option<f64>);
+
 #[derive(serde::Deserialize, Default, Clone)]
 pub struct Table {
     /// Last day whose results are counted (YYYYMMDD).
@@ -320,7 +329,7 @@ pub struct Table {
     pub r: HashMap<String, Vec<(String, f64)>>,
     /// racer -> [[day, venue, first day of the meeting, points, exhibition time], ...]: entries of the last 14 days.
     #[serde(default)]
-    pub s: HashMap<String, Vec<(String, u32, String, Option<f64>, Option<f64>)>>,
+    pub s: HashMap<String, Vec<MeetingEntry>>,
     /// venue -> the last motor renewals (YYYYMMDD, newest last), counted from the programs.
     #[serde(default)]
     pub m: HashMap<String, Vec<String>>,
@@ -379,7 +388,7 @@ impl Table {
     /// motor 2-rate / 10 x that, days since the renewal / 60 (0 when not)] for each motor 2-rate.
     pub fn renewal_feats(&self, ymd: &str, venue: u32, share: f64, motor2s: &[f64; 6]) -> [[f64; 3]; 6] {
         const FRESH: i64 = 60;
-        let last = self.m.get(&venue.to_string()).and_then(|l| l.iter().filter(|d| d.as_str() < ymd).next_back().cloned());
+        let last = self.m.get(&venue.to_string()).and_then(|l| l.iter().rfind(|d| d.as_str() < ymd).cloned());
         let days_between = |a: &str, b: &str| -> i64 {
             // days from a to b (both YYYYMMDD), by stepping with ymd_add from a known gap
             let mut lo = 0i64;

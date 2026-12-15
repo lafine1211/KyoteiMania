@@ -161,10 +161,8 @@ impl NameInput {
                 let s = self.rb.flush(KanaMode::Hiragana);
                 self.text.push_str(&s);
             }
-            Key::Back => {
-                if !self.rb.backspace() {
-                    self.text.pop();
-                }
+            Key::Back if !self.rb.backspace() => {
+                self.text.pop();
             }
             _ => {}
         }

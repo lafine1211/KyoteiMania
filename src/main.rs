@@ -49,7 +49,11 @@ struct Store {
     days: HashMap<String, Day>,
     message: String,
     tries: HashMap<String, (u32, Option<Instant>)>, // ymd -> (failures today, last try)
+    view: String,                                   // the day on screen (YYYYMMDD), set by the screen
 }
+
+/// How far back the days can be opened: a week before today.
+const PAST_DAYS: i64 = 7;
 
 /// 設定「キャッシュをSDに残す」。しない(既定)なら、取得したファイルは /dev/shm(再起動で消える)に置く。
 static CACHE_SD: AtomicBool = AtomicBool::new(false);
@@ -231,6 +235,66 @@ impl Tables {
     }
 }
 
+/// The table for predicting `ymd`: the one whose results end the day before it. The two kept tables are used
+/// when one of them is that; otherwise the dated one is downloaded into `past` (memory only, one at a time).
+/// When it cannot be had, the newest kept table older than the day (or none) is used, as before.
+fn table_for<'a>(ymd: &str, tables: &'a Tables, past: &'a mut Option<data::Table>) -> Option<&'a data::Table> {
+    let want = add_days(ymd, -1);
+    if let Some(t) = tables.pick(ymd).filter(|t| t.asof == want) {
+        return Some(t);
+    }
+    if past.as_ref().map(|t| t.asof != want).unwrap_or(true) {
+        if let Some(t) = data::fetch(&data::table_url_for(&want)).ok().and_then(|b| data::parse_table(&b).ok()).filter(|t| t.asof == want) {
+            *past = Some(t);
+        }
+    }
+    match past.as_ref().filter(|t| t.asof == want) {
+        Some(t) => Some(t),
+        None => tables.pick(ymd),
+    }
+}
+
+/// Day of the week of YYYYMMDD in Japanese (日 to 土), by Sakamoto's method.
+fn weekday(ymd: &str) -> &'static str {
+    const T: [i64; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let (Ok(y), Ok(m), Ok(d)) = (ymd[..4].parse::<i64>(), ymd[4..6].parse::<usize>(), ymd[6..8].parse::<i64>()) else {
+        return "";
+    };
+    if !(1..=12).contains(&m) {
+        return "";
+    }
+    let y = if m < 3 { y - 1 } else { y };
+    ["日", "月", "火", "水", "木", "金", "土"][((y + y / 4 - y / 100 + y / 400 + T[m - 1] + d) % 7) as usize]
+}
+
+/// Moves the screen to the day `ofs` from today. On the race list, it stays on the same venue when that venue
+/// races on the new day.
+fn switch_day(app: &mut App, st: &Store, today: &str, ofs: i64) {
+    let ofs = ofs.clamp(-PAST_DAYS, 1);
+    if ofs == app.day_ofs {
+        return;
+    }
+    let cur_ymd = add_days(today, app.day_ofs);
+    let cur_v = st.days.get(&cur_ymd).and_then(|d| venues_of(d).get(app.venue_sel).copied());
+    app.day_ofs = ofs;
+    app.scroll = 0;
+    app.race_sel = 0;
+    match app.screen {
+        Screen::Races if !app.by_time => {
+            let nymd = add_days(today, ofs);
+            match st.days.get(&nymd).and_then(|d| venues_of(d).iter().position(|v| Some(*v) == cur_v)) {
+                Some(i) => app.venue_sel = i,
+                None => {
+                    app.screen = Screen::Venues;
+                    app.venue_sel = 0;
+                }
+            }
+        }
+        Screen::Races => {}
+        _ => app.venue_sel = 0,
+    }
+}
+
 fn add_days(ymd: &str, n: i64) -> String {
     // via JST epoch arithmetic
     let y: i64 = ymd[..4].parse().unwrap();
@@ -304,6 +368,8 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
     let perms = model::perms();
     let mut fans: HashMap<String, HashMap<u32, Racer>> = HashMap::new();
     let mut tables = Tables::load();
+    // The table for one past day, in memory only (never written): the day before it is its last result day.
+    let mut past: Option<data::Table> = None;
     let mut table_try: (String, u32, Option<Instant>) = (String::new(), 0, None); // day, tries, last
     let mut last_wifi_reset: Option<Instant> = None;
     loop {
@@ -353,14 +419,15 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
                 let st = store.lock().unwrap();
                 st.days
                     .values()
-                    .filter(|d| tables.pick(&d.ymd).map(|t| t.asof.as_str()).unwrap_or("") != d.table_asof)
+                    .filter(|d| d.table_asof != add_days(&d.ymd, -1) && tables.pick(&d.ymd).map(|t| t.asof.as_str()).unwrap_or("") != d.table_asof)
                     .map(|d| (d.ymd.clone(), d.prog.clone()))
                     .collect()
             };
             for (ymd, prog) in stale {
                 let fname = data::fan_for(&ymd);
                 if let Some(fan) = fans.get(&fname) {
-                    if let Ok(mut day) = build_day(&ymd, &prog, fan, tables.pick(&ymd), &pr, &perms) {
+                    let table = table_for(&ymd, &tables, &mut past);
+                    if let Ok(mut day) = build_day(&ymd, &prog, fan, table, &pr, &perms) {
                         let mut st = store.lock().unwrap();
                         if let Some(old) = st.days.get_mut(&ymd) {
                             day.results = old.results.take();
@@ -370,14 +437,19 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
                 }
             }
         }
+        let view = store.lock().unwrap().view.clone();
+        let oldest = add_days(&today, -PAST_DAYS);
+        let past_view = (view.as_str() < yesterday.as_str() && view >= oldest).then(|| view.clone());
         let mut want = vec![today.clone(), yesterday.clone()];
         if sod >= 17 * 3600 {
             want.push(add_days(&today, 1));
         }
+        want.extend(past_view.clone());
         for ymd in want {
             let due = {
                 let mut st = store.lock().unwrap();
-                st.days.retain(|k, _| *k >= yesterday);
+                // a past day stays only while it is on screen
+                st.days.retain(|k, _| *k >= yesterday || Some(k) == past_view.as_ref());
                 if st.days.contains_key(&ymd) {
                     false
                 } else {
@@ -388,7 +460,7 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
             if !due {
                 continue;
             }
-            if ymd == today {
+            if ymd == today || Some(&ymd) == past_view.as_ref() {
                 store.lock().unwrap().message = format!("{}/{} の番組表を取得中", &ymd[4..6], &ymd[6..]);
             }
             let fname = data::fan_for(&ymd);
@@ -401,11 +473,14 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
                     None => {
                         let b = data::fetch(&data::program_url(&ymd))?;
                         data::unlzh(&b)?; // 保存の前に確かめる
-                        write_prog_cache(&ymd, &b, &yesterday);
+                        if ymd >= yesterday {
+                            write_prog_cache(&ymd, &b, &yesterday); // 昨日より前の日は置かない
+                        }
                         b
                     }
                 };
-                let built = build_day(&ymd, &b, &fans[&fname], tables.pick(&ymd), &pr, &perms);
+                let table = table_for(&ymd, &tables, &mut past);
+                let built = build_day(&ymd, &b, &fans[&fname], table, &pr, &perms);
                 if built.is_err() {
                     let _ = std::fs::remove_file(prog_cache_path(&ymd)); // 壊れた保存は使わない
                 }
@@ -421,7 +496,7 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
                     let ent = st.tries.entry(ymd.clone()).or_insert((0, None));
                     ent.0 += 1;
                     ent.1 = Some(Instant::now());
-                    st.message = if ymd == today { if e.is_ascii() { format!("取得できません: {}", e.chars().take(30).collect::<String>()) } else { e.chars().take(30).collect::<String>() } } else { String::new() };
+                    st.message = if ymd == today || Some(&ymd) == past_view.as_ref() { if e.is_ascii() { format!("取得できません: {}", e.chars().take(30).collect::<String>()) } else { e.chars().take(30).collect::<String>() } } else { String::new() };
                 }
             }
         }
@@ -430,6 +505,7 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
         if sod >= 21 * 3600 + 1800 {
             rwant.push(today.clone());
         }
+        rwant.extend(past_view.clone());
         for ymd in rwant {
             let key = format!("K{ymd}");
             let due = {
@@ -494,7 +570,7 @@ enum Input {
 struct App {
     screen: Screen,
     back: Screen,
-    day_ofs: i64, // -1 yesterday, 0 today, 1 tomorrow
+    day_ofs: i64, // -7 (a week ago) to -1 yesterday, 0 today, 1 tomorrow
     venue_sel: usize,
     race_sel: usize,
     scroll: usize,
@@ -709,9 +785,10 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
     let dname = match app.day_ofs {
         -1 => "昨日 ",
         0 => "今日 ",
-        _ => "明日 ",
+        1 => "明日 ",
+        _ => "",
     };
-    let dlabel = format!("{}{}/{}", dname, ymd[4..6].trim_start_matches('0'), &ymd[6..]);
+    let dlabel = format!("{}{}/{}({})", dname, ymd[4..6].trim_start_matches('0'), &ymd[6..], weekday(&ymd));
     if app.screen == Screen::Help {
         draw_help(fb, t, app, pr);
         return;
@@ -730,13 +807,13 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
             store.message.clone()
         } else if app.day_ofs == 1 {
             "明日の番組表はまだ出ていません".to_string()
-        } else if app.day_ofs == -1 {
-            "昨日の番組表を取得中".to_string()
+        } else if app.day_ofs < 0 {
+            format!("{}/{} の番組表を取得中", ymd[4..6].trim_start_matches('0'), &ymd[6..])
         } else {
             "番組表を待っています".to_string()
         };
         t.draw(fb, 8.0, 60.0, &msg, 14.0, FG);
-        footer(fb, t, "T 今日/明日  R 取り直し  H 説明  Q 終了");
+        footer(fb, t, "Z←C→ 日付  T 今日  A 明日  R 取り直し  Q 終了");
         return;
     };
     let vs = venues_of(day);
@@ -795,7 +872,7 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                     );
                     footer(fb, t, &line);
                 }
-                _ => footer(fb, t, "F↑X↓ Enter選択 Tab時間順 T日の切替 H説明 Q終了"),
+                _ => footer(fb, t, "F↑X↓ Enter選択 Tab時間順 Z←C→日付 T今日 A明日"),
             }
         }
         Screen::Races | Screen::Detail => {
@@ -887,9 +964,9 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                     );
                     footer(fb, t, &line);
                 } else if app.by_time {
-                    footer(fb, t, "F↑X↓ Enter詳細 Tab切替 S締切通知 G マクロ T日の切替 Esc戻る");
+                    footer(fb, t, "F↑X↓ Enter詳細 Tab切替 S締切 G マクロ Z←C→日付 T今日");
                 } else {
-                    footer(fb, t, "F↑X↓ Enter詳細 Tab時間順 S締切通知 G マクロ T日の切替 Esc戻る");
+                    footer(fb, t, "F↑X↓ Enter詳細 Tab時間順 S締切 G マクロ Z←C→日付 T今日");
                 }
             } else if let Some(it) = its.get(app.race_sel) {
                 let res = day.results.as_ref().and_then(|m| m.get(&(it.race.venue, it.race.rno)));
@@ -1309,7 +1386,7 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "本線: 4艇の中で確率の高い6点".into(),
             "★: 本線が当たる見込みの5段階".into(),
             "場の一覧の★×N: その場の★5のレースの数".into(),
-            "T: 今日・明日・昨日。昨日は結果と的中を表示".into(),
+            "Z← C→: 1週間前から明日まで。過去は結果と的中".into(),
         ],
         {
             let mut v = vec![format!("過去の成績(学習 {})", pr.train), "★  本線的中 回収率 ボックス的中 回収率".into()];
@@ -1341,9 +1418,9 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
         vec![
             "キー操作".into(),
             "F↑ X↓: 選ぶ  Enter: 開く  Esc: 戻る".into(),
-            "Z← C→: 詳細で前後のレース".into(),
+            "Z← C→: 一覧で日付、詳細で前後のレース".into(),
             "Tab: 場→これから→時間順→黄色の★のみ".into(),
-            "T: 今日・明日・昨日  B: 本線とボックス".into(),
+            "T: 今日  A: 明日  B: 本線とボックス".into(),
             "S: 締切の5分前と3分前に、音と表示で知らせる".into(),
             "1〜6: 欠場の艇を入れて、予想し直す".into(),
             "M: 音  V: 音量  R: 取り直し  P: 設定".into(),
@@ -1873,47 +1950,15 @@ fn main() {
                         }
                     }
                 }
-                (Screen::Venues, KEY_T) => {
-                    app.day_ofs = match app.day_ofs {
-                        0 => 1,
-                        1 => -1,
-                        _ => 0,
+                (Screen::Venues | Screen::Races, KEY_T | KEY_A | KEY_LEFT | KEY_Z | KEY_RIGHT | KEY_C) => {
+                    let ofs = match k {
+                        KEY_T => 0,
+                        KEY_A => 1,
+                        KEY_LEFT | KEY_Z => app.day_ofs - 1,
+                        _ => app.day_ofs + 1,
                     };
-                    app.venue_sel = 0;
-                    app.scroll = 0;
-                }
-                (Screen::Races, KEY_T) if app.by_time => {
-                    app.day_ofs = match app.day_ofs {
-                        0 => 1,
-                        1 => -1,
-                        _ => 0,
-                    };
-                    app.race_sel = 0;
-                    app.scroll = 0;
-                }
-                (Screen::Races, KEY_T) => {
-                    // switch the day and stay on the same venue if it races that day
                     let st = store.lock().unwrap();
-                    let cur_v = st.days.get(&ymd).and_then(|d| venues_of(d).get(app.venue_sel).copied());
-                    app.day_ofs = match app.day_ofs {
-                        0 => 1,
-                        1 => -1,
-                        _ => 0,
-                    };
-                    let nymd = add_days(&today, app.day_ofs);
-                    let pos = st.days.get(&nymd).and_then(|d| venues_of(d).iter().position(|v| Some(*v) == cur_v));
-                    match pos {
-                        Some(i) => {
-                            app.venue_sel = i;
-                            app.race_sel = 0;
-                            app.scroll = 0;
-                        }
-                        None => {
-                            app.screen = Screen::Venues;
-                            app.venue_sel = 0;
-                            app.scroll = 0;
-                        }
-                    }
+                    switch_day(&mut app, &st, &today, ofs);
                 }
                 (Screen::Races, KEY_ESC | KEY_BACKSPACE) => {
                     app.by_time = false;
@@ -1965,14 +2010,18 @@ fn main() {
                 _ => {}
             }
         }
-        let st = store.lock().unwrap();
+        let mut st = store.lock().unwrap();
+        // the day on screen, after this round's keys: the loader fetches a past day only while it is shown
+        st.view = add_days(&jst_now().0, app.day_ofs);
         let before = app.banner.as_ref().map(|b| b.1);
         check_alerts(&mut app, &st, &perms);
-        // マクロの成績を、結果がそろった日(今日より前)ごとに SD に残す(変わったときだけ書く)
+        // マクロの成績を、結果がそろった昨日の分だけ SD に残す(変わったときだけ書く)
         if app.mac_on && app.mac.actions.tally && history_at.elapsed() >= Duration::from_secs(60) {
             history_at = Instant::now();
             if let Some(stem) = app.mac_stem.clone() {
-                for (d, day) in st.days.iter().filter(|(d, day)| d.as_str() < today.as_str() && day.results.is_some()) {
+                // yesterday only: the past days opened by hand are not written to the SD card
+                let yesterday = add_days(&today, -1);
+                for (d, day) in st.days.iter().filter(|(d, day)| d.as_str() < today.as_str() && **d >= yesterday && day.results.is_some()) {
                     let r = macro_day_result(&app, day, &perms);
                     if r.races > 0 {
                         macros::record(&stem, d, &r);
@@ -2017,6 +2066,42 @@ fn main() {
 
 /// Screen previews (not run by default): renders the macro screens and a macro list into PNG files without a device.
 /// KYOTEI_FONT=<a Japanese font> KYOTEI_PREVIEW_DIR=<folder> cargo test -- --ignored preview
+#[cfg(test)]
+mod day_tests {
+    use super::*;
+
+    #[test]
+    fn weekdays() {
+        assert_eq!(weekday("20261215"), "火");
+        assert_eq!(weekday("20240229"), "木");
+        assert_eq!(weekday("20000101"), "土");
+        let _ = weekday("20261399"); // a bad month does not panic
+        assert_eq!(weekday("20261399"), "");
+    }
+
+    #[test]
+    fn days_go_from_a_week_ago_to_tomorrow() {
+        let st = Store::default();
+        let mut app = App {
+            screen: Screen::Venues, back: Screen::Venues, day_ofs: 0, venue_sel: 3, race_sel: 2, scroll: 1, show_box: false,
+            marks: HashSet::new(), alerted: HashSet::new(), banner: None, muted: false, vol: 1, status: Status::default(), help_page: 0,
+            scratched: HashMap::new(), by_time: false, upcoming: false, only_b1: false, settings_sel: 0,
+            mac: macros::Macro::default(), mac_stem: None, mac_on: false, mac_sel: 0, mac_part: 0, mac_scroll: 0, only_mac: false,
+            input: None, name_in: None, anthy: None, load_names: vec![], load_sel: 0, del_armed: None,
+        };
+        for _ in 0..10 {
+            let o = app.day_ofs - 1;
+            switch_day(&mut app, &st, "20261215", o);
+        }
+        assert_eq!(app.day_ofs, -PAST_DAYS);
+        assert_eq!((app.venue_sel, app.race_sel, app.scroll), (0, 0, 0));
+        switch_day(&mut app, &st, "20261215", 5);
+        assert_eq!(app.day_ofs, 1);
+        switch_day(&mut app, &st, "20261215", 0);
+        assert_eq!(app.day_ofs, 0);
+    }
+}
+
 #[cfg(test)]
 mod preview {
     use super::*;
