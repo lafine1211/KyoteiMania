@@ -693,7 +693,66 @@ fn mac_filter<'a>(app: &'a App, perms: &'a [[usize; 3]]) -> Option<(&'a macros::
 fn macro_day_result(app: &App, day: &Day, perms: &[[usize; 3]]) -> macros::DayResult {
     let its: Vec<&Item> = day.items.iter().filter(|it| mac_match(&app.mac, it, perms)).collect();
     let tl = tally_items(day, perms, &its);
-    macros::DayResult { races: tl.races, line_hits: tl.line_hits, line_ret: tl.line_ret, box_hits: tl.box_hits, box_ret: tl.box_ret }
+    macros::DayResult { races: tl.races, line_hits: tl.line_hits, line_ret: tl.line_ret, box_hits: tl.box_hits, box_ret: tl.box_ret, p_sum: tl.p_sum }
+}
+
+/// 的中の目安を、何と比べるか。
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum GuideKind {
+    /// 全レース(1 日分)。同梱の線と比べる。
+    All,
+    /// 黄色の★のレース(1 日分)。同梱の線と比べる。
+    Yellow,
+    /// マクロに当てはまるレース(1 日分)。自分の記録の線と比べる(28 日分たまるまでは平均だけ)。
+    Mac,
+    /// 場ごと・これからのレースなど、一部だけの一覧。平均だけ(比べる線がない)。
+    Mean,
+}
+
+/// マクロの日ごとの平均の線(記録から作る)。SD を読むので、60 秒ごとと、マクロが変わったときだけ作り直す。
+fn mac_band(stem: &str) -> Option<model::Band> {
+    static C: Mutex<Option<(String, Option<model::Band>, Instant)>> = Mutex::new(None);
+    let mut c = C.lock().ok()?;
+    if c.as_ref().map(|(s, _, at)| s != stem || at.elapsed() > Duration::from_secs(60)).unwrap_or(true) {
+        let means: Vec<f64> = macros::history(stem)
+            .values()
+            .filter(|r| r.races as usize >= model::GUIDE_MIN_RACES && r.p_sum > 0.0)
+            .map(|r| r.p_sum / r.races as f64)
+            .collect();
+        *c = Some((stem.to_string(), model::band_from_means(&means), Instant::now()));
+    }
+    c.as_ref().and_then(|(_, b, _)| *b)
+}
+
+/// 下の行の文字: 「的中の目安 34% 高め」。比べる線がなければ平均だけ。
+fn guide_text(g: &model::Guide) -> String {
+    let w = match g.level {
+        Some(model::Level::High) => " 高め",
+        Some(model::Level::Low) => " 低め",
+        Some(model::Level::Normal) => " 普段並み",
+        None => "",
+    };
+    format!("的中の目安 {:.0}%{w}", g.mean * 100.0)
+}
+
+/// 一覧のレースの的中の目安(本線の的中確率の平均)。レースが少なければ None。
+fn list_guide(app: &App, its: &[&Item], kind: GuideKind) -> Option<model::Guide> {
+    let ps: Vec<f64> = its.iter().filter_map(|it| it.pred.as_ref().map(|p| p.p_line)).collect();
+    let band = match kind {
+        GuideKind::All => model::day_ref().map(|r| r.all),
+        GuideKind::Yellow => model::day_ref().map(|r| r.yellow),
+        GuideKind::Mac => app.mac_stem.as_deref().and_then(mac_band),
+        GuideKind::Mean => None,
+    };
+    model::guide(&ps, band)
+}
+
+/// 結果がまだない一覧の下の行: 的中の目安のあとに、短い操作の案内。目安が出せないときは、ふだんの案内。
+fn guide_footer(app: &App, its: &[&Item], kind: GuideKind, help: &str, plain: &str) -> String {
+    match list_guide(app, its, kind) {
+        Some(g) => format!("{}  {help}", guide_text(&g)),
+        None => plain.to_string(),
+    }
 }
 
 const VOLUMES: [f32; 3] = [0.3, 0.6, 1.0];
@@ -923,7 +982,11 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                     );
                     footer(fb, t, &line);
                 }
-                _ => footer(fb, t, "F↑X↓ Enter選択 Tab時間順 Z←C→日付 T今日 A明日"),
+                _ => {
+                    let all: Vec<&Item> = day.items.iter().collect();
+                    let plain = "F↑X↓ Enter選択 Tab時間順 Z←C→日付 T今日 A明日";
+                    footer(fb, t, &guide_footer(app, &all, GuideKind::All, "Enter Tab Z←C→ T A", plain));
+                }
             }
         }
         Screen::Races | Screen::Detail => {
@@ -1014,10 +1077,22 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                         tl.box_hits, tl.races, tl.box_ret / (24.0 * tl.races as f64) * 100.0
                     );
                     footer(fb, t, &line);
-                } else if app.by_time {
-                    footer(fb, t, "F↑X↓ Enter詳細 Tab切替 S締切 G マクロ Z←C→日付 T今日");
                 } else {
-                    footer(fb, t, "F↑X↓ Enter詳細 Tab時間順 S締切 G マクロ Z←C→日付 T今日");
+                    let kind = if !app.by_time || from_now(app, sod).is_some() {
+                        GuideKind::Mean
+                    } else if app.only_mac && app.mac_on {
+                        GuideKind::Mac
+                    } else if app.only_b1 {
+                        GuideKind::Yellow
+                    } else {
+                        GuideKind::All
+                    };
+                    let plain = if app.by_time {
+                        "F↑X↓ Enter詳細 Tab切替 S締切 G マクロ Z←C→日付 T今日"
+                    } else {
+                        "F↑X↓ Enter詳細 Tab時間順 S締切 G マクロ Z←C→日付 T今日"
+                    };
+                    footer(fb, t, &guide_footer(app, &its, kind, "Enter Tab Z←C→ T", plain));
                 }
             } else if let Some(it) = its.get(app.race_sel) {
                 let res = day.results.as_ref().and_then(|m| m.get(&(it.race.venue, it.race.rno)));
@@ -1042,6 +1117,8 @@ struct Tally {
     line_ret: f64,
     box_hits: u32,
     box_ret: f64,
+    /// 結果のあるレースの、本線の的中確率の合計(的中の目安の記録用)。
+    p_sum: f64,
 }
 
 /// Day (or one venue) results of the main line and the box, 100 yen per combo.
@@ -1058,6 +1135,7 @@ fn tally_items(day: &Day, perms: &[[usize; 3]], its: &[&Item]) -> Tally {
         let (Some(p), Some(r)) = (&it.pred, res.get(&(it.race.venue, it.race.rno))) else { continue };
         let bx = model::box_combos(perms, &p.four);
         tl.races += 1;
+        tl.p_sum += p.p_line;
         tl.line_ret += model::settle(perms, &p.line, r);
         tl.box_ret += model::settle(perms, &bx, r);
         if !r.void {
@@ -1434,7 +1512,7 @@ fn draw_name_input(fb: &mut Fb, t: &Text, ni: &name_input::NameInput) {
 }
 
 /// 説明の画面のページ数(draw_help の pages と同じ数にする)。
-const HELP_PAGES: usize = 7;
+const HELP_PAGES: usize = 8;
 
 fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
     header(fb, t, app, "説明");
@@ -1484,6 +1562,15 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "回収率は100%に届かない見込みです。".into(),
             "印がない日は、上回っていない日か、".into(),
             "データがない日です。".into(),
+        ],
+        vec![
+            "下の行の「的中の目安」".into(),
+            "その一覧のレースの、本線が当たる確率の平均です。".into(),
+            "高め・低めは、過去3年の普段と比べた上位・下位2割".into(),
+            "です。学習に使っていない1年の的中率は、高めの日が".into(),
+            "約3〜7ポイント高く、回収率に差は見えませんでした。".into(),
+            "マクロは、28日分の記録がたまると比べます。".into(),
+            "レースが8本に満たない一覧では出しません。".into(),
         ],
         vec![
             "キー操作".into(),
@@ -2154,6 +2241,15 @@ mod day_tests {
         assert_eq!(next_sleep(77, 1), 60); // an unknown value counts as the default 30
         assert_eq!(sleep_label(0), "しない");
         assert_eq!(sleep_label(90), "90秒");
+    }
+
+    #[test]
+    fn guide_text_words() {
+        let g = |mean, level| model::Guide { mean, level };
+        assert_eq!(guide_text(&g(0.341, Some(model::Level::High))), "的中の目安 34% 高め");
+        assert_eq!(guide_text(&g(0.3, Some(model::Level::Low))), "的中の目安 30% 低め");
+        assert_eq!(guide_text(&g(0.33, Some(model::Level::Normal))), "的中の目安 33% 普段並み");
+        assert_eq!(guide_text(&g(0.33, None)), "的中の目安 33%");
     }
 
     #[test]

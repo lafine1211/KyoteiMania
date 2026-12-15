@@ -41,6 +41,65 @@ impl Params {
     }
 }
 
+/// 日の「的中の目安」(その日のレースの本線の的中確率の平均)を、普段と比べるための線。
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Band {
+    pub lo: f64,
+    pub hi: f64,
+}
+
+#[derive(Deserialize)]
+pub struct DayRef {
+    pub all: Band,
+    pub yellow: Band,
+}
+
+/// 全レースと黄色の★の線(同梱。読めなければ None で、比べずに平均だけを出す)。
+pub fn day_ref() -> Option<&'static DayRef> {
+    static R: std::sync::OnceLock<Option<DayRef>> = std::sync::OnceLock::new();
+    R.get_or_init(|| serde_json::from_str(include_str!("../model/day_ref.json")).ok()).as_ref()
+}
+
+/// 的中の目安を出す最小のレース数。これより少ない一覧では、平均が偶然に振れすぎるので出さない。
+pub const GUIDE_MIN_RACES: usize = 8;
+/// マクロの線を作るのに要る、記録の日数。
+pub const GUIDE_MIN_DAYS: usize = 28;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Level {
+    High,
+    Normal,
+    Low,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Guide {
+    pub mean: f64,
+    pub level: Option<Level>,
+}
+
+/// 一覧のレースの本線の的中確率(p_line)から、的中の目安。band があれば普段と比べる(上位・下位 2 割の線)。
+/// レースが GUIDE_MIN_RACES 本に満たなければ None。
+pub fn guide(p_lines: &[f64], band: Option<Band>) -> Option<Guide> {
+    if p_lines.len() < GUIDE_MIN_RACES {
+        return None;
+    }
+    let mean = p_lines.iter().sum::<f64>() / p_lines.len() as f64;
+    let level = band.map(|b| if mean >= b.hi { Level::High } else if mean <= b.lo { Level::Low } else { Level::Normal });
+    Some(Guide { mean, level })
+}
+
+/// 自分の記録(日ごとの平均)から線を作る。GUIDE_MIN_DAYS 日に満たなければ None。
+pub fn band_from_means(means: &[f64]) -> Option<Band> {
+    if means.len() < GUIDE_MIN_DAYS {
+        return None;
+    }
+    let mut v = means.to_vec();
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+    Some(Band { lo: at(0.2), hi: at(0.8) })
+}
+
 pub fn params() -> Params {
     serde_json::from_str(include_str!("../model/params.json")).expect("params.json")
 }
@@ -358,5 +417,45 @@ mod b1_tests {
             case([[2.6, 0.2, 0.5, 2.8, 2.5, 0.8], [1.1, 0.2, 0.5, 0.1, 1.8, 1.9], [0.5, 2.5, 1.5, 1.8, 2.0, 0.7]]),
             (true, 10)
         );
+    }
+}
+
+#[cfg(test)]
+mod guide_tests {
+    use super::*;
+
+    #[test]
+    fn guide_needs_enough_races() {
+        assert!(guide(&[0.3; GUIDE_MIN_RACES - 1], None).is_none());
+        let g = guide(&[0.3; GUIDE_MIN_RACES], None).unwrap();
+        assert!((g.mean - 0.3).abs() < 1e-12);
+        assert_eq!(g.level, None);
+    }
+
+    #[test]
+    fn guide_levels_against_a_band() {
+        let b = Band { lo: 0.32, hi: 0.35 };
+        let lvl = |m: f64| guide(&vec![m; 10], Some(b)).unwrap().level;
+        assert_eq!(lvl(0.36), Some(Level::High));
+        assert_eq!(lvl(0.35), Some(Level::High));
+        assert_eq!(lvl(0.335), Some(Level::Normal));
+        assert_eq!(lvl(0.32), Some(Level::Low));
+        assert_eq!(lvl(0.30), Some(Level::Low));
+    }
+
+    #[test]
+    fn band_from_own_record_needs_28_days() {
+        let v: Vec<f64> = (0..GUIDE_MIN_DAYS - 1).map(|i| 0.3 + i as f64 * 0.001).collect();
+        assert!(band_from_means(&v).is_none());
+        let v: Vec<f64> = (0..100).map(|i| 0.3 + i as f64 * 0.001).collect();
+        let b = band_from_means(&v).unwrap();
+        assert!((b.lo - 0.32).abs() < 0.002 && (b.hi - 0.38).abs() < 0.002, "{b:?}");
+    }
+
+    #[test]
+    fn shipped_reference_is_readable_and_ordered() {
+        let r = day_ref().expect("day_ref.json");
+        assert!(r.all.lo < r.all.hi && r.yellow.lo < r.yellow.hi);
+        assert!(r.yellow.hi < r.all.lo, "yellow races have a lower hit probability");
     }
 }

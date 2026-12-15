@@ -502,10 +502,14 @@ pub struct DayResult {
     pub line_ret: f64,
     pub box_hits: u32,
     pub box_ret: f64,
+    /// 当てはまったレースの、本線の的中確率の合計(的中の目安の線に使う)。古い記録にはない。
+    #[serde(default)]
+    pub p_sum: f64,
 }
 
 impl DayResult {
     pub fn add(&mut self, o: &DayResult) {
+        self.p_sum += o.p_sum;
         self.races += o.races;
         self.line_hits += o.line_hits;
         self.line_ret += o.line_ret;
@@ -960,8 +964,8 @@ mod tests {
         let jp = file_stem("本命狙い").unwrap();
         assert!(jp.starts_with('m') && jp.len() == 9 && jp.is_ascii(), "{jp}");
         assert!(file_stem("my rule/1").unwrap().starts_with("myrule1-"));
-        let mut a = DayResult { races: 2, line_hits: 1, line_ret: 9.0, box_hits: 1, box_ret: 30.0 };
-        a.add(&DayResult { races: 2, line_hits: 0, line_ret: 0.0, box_hits: 0, box_ret: 0.0 });
+        let mut a = DayResult { races: 2, line_hits: 1, line_ret: 9.0, box_hits: 1, box_ret: 30.0, p_sum: 0.0 };
+        a.add(&DayResult { races: 2, line_hits: 0, line_ret: 0.0, box_hits: 0, box_ret: 0.0, p_sum: 0.0 });
         assert_eq!(a.races, 4);
         assert!((a.line_roi() - 37.5).abs() < 1e-9);
         assert!((a.box_roi() - 31.25).abs() < 1e-9);
