@@ -5,7 +5,7 @@ use ab_glyph::{point, Font, FontRef, PxScale, ScaleFont};
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const FONT_PATH: &str = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc";
 pub const SHM_DIR: &str = "/dev/shm";
@@ -387,7 +387,6 @@ impl Backlight {
     }
 }
 
-pub const SLEEP_AFTER: Duration = Duration::from_secs(30);
 
 pub const KEY_T: u16 = 20;
 pub const KEY_TAB: u16 = 15;

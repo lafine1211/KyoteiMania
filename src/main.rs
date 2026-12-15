@@ -14,7 +14,7 @@ mod ui;
 use data::{Race, Racer};
 use model::{Params, Prediction};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use ui::*;
@@ -59,6 +59,28 @@ const PAST_DAYS: i64 = 7;
 static CACHE_SD: AtomicBool = AtomicBool::new(false);
 /// 設定「通信に失敗が続いたら Wi-Fi をつなぎ直す」。既定はしない。
 static WIFI_RESET: AtomicBool = AtomicBool::new(false);
+/// 設定「画面を暗くするまで」の秒数。0 は暗くしない。既定は 30 秒。
+static SLEEP_SECS: AtomicU32 = AtomicU32::new(30);
+/// 選べる秒数(0 は「しない」)。
+const SLEEP_CHOICES: [u32; 6] = [15, 30, 60, 90, 120, 0];
+
+/// 画面を暗くするまでの時間。`None` は暗くしない。
+fn sleep_after() -> Option<Duration> {
+    match SLEEP_SECS.load(Ordering::SeqCst) {
+        0 => None,
+        s => Some(Duration::from_secs(s as u64)),
+    }
+}
+
+/// 選べる秒数のうち、いまの値から `dir`(1 か -1)だけ進めたもの。端では反対の端へ回る。
+fn next_sleep(cur: u32, dir: i32) -> u32 {
+    let i = SLEEP_CHOICES.iter().position(|&s| s == cur).unwrap_or(1) as i32;
+    SLEEP_CHOICES[(i + dir).rem_euclid(SLEEP_CHOICES.len() as i32) as usize]
+}
+
+fn sleep_label(s: u32) -> String {
+    if s == 0 { "しない".into() } else { format!("{s}秒") }
+}
 /// 設定を「する」に変えた直後に立てる。読み込み済みの番組表と表を、SDに書き直す。
 static RESAVE: AtomicBool = AtomicBool::new(false);
 
@@ -79,6 +101,8 @@ fn load_settings() {
         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b) {
             CACHE_SD.store(v.get("cache_sd").and_then(|x| x.as_bool()).unwrap_or(false), Ordering::SeqCst);
             WIFI_RESET.store(v.get("wifi_reset").and_then(|x| x.as_bool()).unwrap_or(false), Ordering::SeqCst);
+            let s = v.get("sleep_secs").and_then(|x| x.as_u64()).map(|x| x as u32).unwrap_or(30);
+            SLEEP_SECS.store(if SLEEP_CHOICES.contains(&s) { s } else { 30 }, Ordering::SeqCst);
         }
     }
     if !CACHE_SD.load(Ordering::SeqCst) {
@@ -94,7 +118,7 @@ fn save_settings() {
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    let _ = std::fs::write(p, serde_json::json!({ "cache_sd": CACHE_SD.load(Ordering::SeqCst), "wifi_reset": WIFI_RESET.load(Ordering::SeqCst) }).to_string());
+    let _ = std::fs::write(p, serde_json::json!({ "cache_sd": CACHE_SD.load(Ordering::SeqCst), "wifi_reset": WIFI_RESET.load(Ordering::SeqCst), "sleep_secs": SLEEP_SECS.load(Ordering::SeqCst) }).to_string());
 }
 
 /// 番組表と、選手と場の表の置き場所。設定に従う。
@@ -1120,22 +1144,35 @@ fn draw_settings(fb: &mut Fb, t: &Text, app: &App) {
     header(fb, t, app, "設定");
     let cache = CACHE_SD.load(Ordering::SeqCst);
     let wifi = WIFI_RESET.load(Ordering::SeqCst);
-    let rows = [("キャッシュをSDに残す", cache), ("通信が続けて失敗したらWi-Fiをつなぎ直す", wifi)];
-    for (i, (name, on)) in rows.iter().enumerate() {
+    let sleep = SLEEP_SECS.load(Ordering::SeqCst);
+    let onoff = |b: bool| if b { "する".to_string() } else { "しない".to_string() };
+    let rows = [("キャッシュをSDに残す", onoff(cache)), ("通信が続けて失敗したらWi-Fiをつなぎ直す", onoff(wifi)), ("画面を暗くするまで", sleep_label(sleep))];
+    for (i, (name, val)) in rows.iter().enumerate() {
         let y = 18 + i as i32 * 17;
         if i == app.settings_sel {
             fb.rect(0, y, fb.w as i32, 17, SEL);
         }
         t.draw(fb, 4.0, y as f32, name, if i == 1 { 11.0 } else { 13.0 }, FG);
-        t.draw_right(fb, fb.w as f32 - 4.0, y as f32, if *on { "する" } else { "しない" }, 13.0, HI);
+        t.draw_right(fb, fb.w as f32 - 4.0, y as f32, val, 13.0, HI);
     }
-    let lines: [&str; 6] = match (app.settings_sel, cache, wifi) {
+    let sleep_text = if sleep == 0 {
+        "キーを押さなくても、画面を暗くしません。".to_string()
+    } else {
+        format!("キーを{sleep}秒押さないと、画面を暗くします。")
+    };
+    let lines: [&str; 5] = match (app.settings_sel, cache, wifi) {
+        (2, _, _) => [
+            sleep_text.as_str(),
+            "Z←C→ で 15秒・30秒・60秒・90秒・120秒・",
+            "しない から選びます(既定は30秒)。",
+            "暗い間も、締切の通知は鳴ります。",
+            "長くすると、電池の減りが早くなります。",
+        ],
         (0, true, _) => [
             "取得したファイルを、圧縮したままSDに残します。",
             "再起動のあとも使い、昨日より前の日は消します。",
-            "SDカードは、書き込める回数に限りがあります。",
-            "この設定は書き込みを増やし、寿命を縮めます。",
-            "番組表と選手と場の表は、1日1回書きます。",
+            "SDカードは書き込める回数に限りがあり、",
+            "この設定は書き込みを増やして寿命を縮めます。",
             "期別成績は、設定にかかわらず期ごとに1回残します。",
         ],
         (0, false, _) => [
@@ -1144,7 +1181,6 @@ fn draw_settings(fb: &mut Fb, t: &Text, app: &App) {
             "期別成績だけは、期ごとに1回SDに残します。",
             "「する」にすると、番組表と表も残せますが、",
             "SDカードへの書き込みが増え、寿命を縮めます。",
-            "",
         ],
         (_, _, true) => [
             "通信の失敗が3回続いたら、Wi-Fiを切って、",
@@ -1152,7 +1188,6 @@ fn draw_settings(fb: &mut Fb, t: &Text, app: &App) {
             "つなぎ直している間は、ほかのアプリの通信も",
             "途切れます。端末のnmcliを使い、許可がなければ",
             "何もしません。",
-            "",
         ],
         (_, _, false) => [
             "通信の失敗が続いても、Wi-Fiには触りません。",
@@ -1160,13 +1195,12 @@ fn draw_settings(fb: &mut Fb, t: &Text, app: &App) {
             "Wi-Fiを切って、つなぎ直します(10分に1回まで)。",
             "つなぎ直している間は、ほかのアプリの通信も",
             "途切れます。",
-            "",
         ],
     };
     for (i, l) in lines.iter().enumerate() {
-        t.draw(fb, 6.0, 56.0 + i as f32 * 16.0, l, 12.0, FG);
+        t.draw(fb, 6.0, 74.0 + i as f32 * 16.0, l, 12.0, FG);
     }
-    footer(fb, t, "F↑X↓ 選ぶ  Enter 切替  Esc戻る");
+    footer(fb, t, "F↑X↓ 選ぶ  Enter Z←C→ 切替  Esc戻る");
 }
 
 /// マクロに当てはまるレースの行の地の色。
@@ -1661,7 +1695,12 @@ fn main() {
                 (Screen::Help, KEY_RIGHT | KEY_C) => app.help_page = (app.help_page + 1).min(HELP_PAGES - 1),
                 (Screen::Settings, KEY_ESC | KEY_BACKSPACE | KEY_P) => app.screen = app.back,
                 (Screen::Settings, KEY_UP | KEY_F) => app.settings_sel = app.settings_sel.saturating_sub(1),
-                (Screen::Settings, KEY_DOWN | KEY_X) => app.settings_sel = (app.settings_sel + 1).min(1),
+                (Screen::Settings, KEY_DOWN | KEY_X) => app.settings_sel = (app.settings_sel + 1).min(2),
+                (Screen::Settings, KEY_ENTER | KEY_LEFT | KEY_RIGHT | KEY_Z | KEY_C) if app.settings_sel == 2 => {
+                    let dir = if matches!(k, KEY_LEFT | KEY_Z) { -1 } else { 1 };
+                    SLEEP_SECS.store(next_sleep(SLEEP_SECS.load(Ordering::SeqCst), dir), Ordering::SeqCst);
+                    save_settings();
+                }
                 (Screen::Settings, KEY_ENTER | KEY_LEFT | KEY_RIGHT | KEY_Z | KEY_C) if app.settings_sel == 1 => {
                     WIFI_RESET.fetch_xor(true, Ordering::SeqCst);
                     save_settings();
@@ -2041,7 +2080,7 @@ fn main() {
             app.status = read_status();
             status_at = Instant::now();
         }
-        if !asleep && last_input.elapsed() >= SLEEP_AFTER {
+        if !asleep && sleep_after().is_some_and(|d| last_input.elapsed() >= d) {
             asleep = true;
             backlight.off();
         }
@@ -2069,6 +2108,17 @@ fn main() {
 #[cfg(test)]
 mod day_tests {
     use super::*;
+
+    #[test]
+    fn sleep_choices_go_round() {
+        assert_eq!(next_sleep(30, 1), 60);
+        assert_eq!(next_sleep(120, 1), 0);
+        assert_eq!(next_sleep(0, 1), 15);
+        assert_eq!(next_sleep(15, -1), 0);
+        assert_eq!(next_sleep(77, 1), 60); // an unknown value counts as the default 30
+        assert_eq!(sleep_label(0), "しない");
+        assert_eq!(sleep_label(90), "90秒");
+    }
 
     #[test]
     fn weekdays() {
@@ -2203,6 +2253,12 @@ mod preview {
         draw(&mut fb, &t, &mut app, &store, &pr, &perms);
         png(&fb, &out.join("macro_name_conv.png"));
         app.name_in = None;
+        for sel in 0..3 {
+            app.screen = Screen::Settings;
+            app.settings_sel = sel;
+            draw(&mut fb, &t, &mut app, &store, &pr, &perms);
+            png(&fb, &out.join(format!("settings_{sel}.png")));
+        }
         app.screen = Screen::Races;
         app.by_time = false;
         draw(&mut fb, &t, &mut app, &store, &pr, &perms);
