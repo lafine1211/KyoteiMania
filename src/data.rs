@@ -342,7 +342,7 @@ pub struct Table {
 }
 
 /// 黄色の★のレースの本線の回収率が、直近 7 日で直近 28 日を上回っているか(検証中の印。おすすめではない)。
-/// `for_day` の日の分で、`on` なら日付の横に ▲ を出す。
+/// `for_day` の日の分で、`on` なら日付の横に ↑ を出す。
 #[derive(serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct Trend {
     #[serde(rename = "for")]

@@ -784,7 +784,7 @@ fn header(fb: &mut Fb, t: &Text, app: &App, title: &str) {
 }
 
 /// 日付の横の印。黄色の★のレースの本線の回収率が、直近 7 日で直近 28 日を上回る日(検証中)。
-const TREND_MARK: &str = "▲";
+const TREND_MARK: &str = "↑";
 
 fn trend_mark(on: bool) -> &'static str {
     if on {
@@ -1477,7 +1477,7 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "どちらも100%には届かず、検証中です。".into(),
         ],
         vec![
-            "日付の横の ▲".into(),
+            "日付の横の ↑".into(),
             "黄色の★のレースの本線で、直近7日の回収率が".into(),
             "直近28日を上回っている日です。".into(),
             "検証中の印で、おすすめではありません。".into(),
@@ -2158,10 +2158,10 @@ mod day_tests {
 
     #[test]
     fn trend_mark_next_to_the_date() {
-        assert_eq!(trend_mark(true), "▲");
+        assert_eq!(trend_mark(true), "↑");
         assert_eq!(trend_mark(false), "");
         // 見出しの例(日付の文字列はそのまま。印は日付の後ろに別の色で描く)
-        for (on, want) in [(true, "KyoteiMania 今日 12/16(水) ▲"), (false, "KyoteiMania 今日 12/16(水) ")] {
+        for (on, want) in [(true, "KyoteiMania 今日 12/16(水) ↑"), (false, "KyoteiMania 今日 12/16(水) ")] {
             assert_eq!(format!("KyoteiMania 今日 12/16(水) {}", trend_mark(on)), want);
         }
     }
