@@ -1520,8 +1520,8 @@ fn draw_sim(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
     let what = ["STの棒(線は10〜90%の幅)", "最も多い展開(王冠は先頭)", "向正面の伸び足の順(伸1が最も伸びる)", "1着の確率(線は順位の幅)", "最終6点(モデル×展開)"][sess.stage];
     t.draw_right(fb, 318.0, 15.0, what, 11.0, DIM);
     if sess.stage == 4 {
-        let n = draw_final_six(fb, t, cx.pred.as_ref(), &o);
-        sim_bottom(fb, t, sess, &o, false, Some(n));
+        let ns = draw_final_six(fb, t, cx.pred.as_ref(), &o);
+        sim_bottom(fb, t, sess, &o, false, Some(ns));
         return;
     }
     if matches!(sess.stage, 1 | 2) {
@@ -1778,10 +1778,10 @@ fn draw_piece(fb: &mut Fb, t: &Text, cx: f32, cy: f32, ang: f32, len: f32, wid: 
 }
 
 /// 一致で評価した最終予想の 6 点。モデルの 4 艇の中から、モデルの確率と展開の確率がどちらも高い買い目を選ぶ。
-fn draw_final_six(fb: &mut Fb, t: &Text, pred: Option<&model::Prediction>, o: &sim::Output) -> usize {
+fn draw_final_six(fb: &mut Fb, t: &Text, pred: Option<&model::Prediction>, o: &sim::Output) -> (usize, u8) {
     let Some(p) = pred else {
         t.draw(fb, 8.0, 60.0, "このレースは番組表を読めなかったため予想がありません", 12.0, FG);
-        return 0;
+        return (0, 0);
     };
     let six = sim::final_six(&p.four, &p.p, &o.tri);
     t.draw(fb, 70.0, 30.0, "モデル", 10.0, DIM);
@@ -1803,15 +1803,26 @@ fn draw_final_six(fb: &mut Fb, t: &Text, pred: Option<&model::Prediction>, o: &s
             t.draw(fb, 236.0, y as f32 - 1.0, "本線", 11.0, DIM);
         }
     }
-    six.iter().filter(|x| p.line.contains(&x.0)).count()
+    // 総合評価: 6 点が当たる見込みを、モデルと展開の平均で見て、本線の★と同じ区切りで 5 段階にする
+    let avg = six.iter().map(|x| x.1 + x.2).sum::<f64>() / 2.0;
+    let star = 1 + model::params().cuts.iter().filter(|&&c| c <= avg).count() as u8;
+    (six.iter().filter(|x| p.line.contains(&x.0)).count(), star)
 }
 
+/// 総合評価の★ごとの、過去 1 年の的中率(%)。検証: 54,467 レース、モデルの 4 艇の中から選んだ 6 点。
+const FINAL_STAR_HIT: [u32; 5] = [24, 34, 41, 47, 56];
+
 /// 展開シミュレータの下の 1 行と、キーの案内。
-fn sim_bottom(fb: &mut Fb, t: &Text, sess: &sim::Session, o: &sim::Output, moving: bool, same_as_line: Option<usize>) {
+fn sim_bottom(fb: &mut Fb, t: &Text, sess: &sim::Session, o: &sim::Output, moving: bool, final6: Option<(usize, u8)>) {
     let mode = if o.direct { "直前情報" } else { "前日の予想" };
     let edit = if sess.edited() { "・入力あり" } else { "" };
     let line = if sess.stage == 4 {
-        format!("想定 {mode}{edit}  モデルの本線と同じ買い目 {}点", same_as_line.unwrap_or(0))
+        let (_, star) = final6.unwrap_or((0, 0));
+        if star == 0 {
+            String::new()
+        } else {
+            format!("総合評価 {}{}  過去1年の的中 約{}%", "★".repeat(star as usize), "☆".repeat(5 - star as usize), FINAL_STAR_HIT[star as usize - 1])
+        }
     } else if matches!(sess.stage, 1 | 2) {
         let mut ks: Vec<usize> = (0..6).filter(|&k| o.kim_p[k] >= 0.005).collect();
         ks.sort_by(|&a, &b| o.kim_p[b].partial_cmp(&o.kim_p[a]).unwrap_or(std::cmp::Ordering::Equal));
@@ -1824,7 +1835,8 @@ fn sim_bottom(fb: &mut Fb, t: &Text, sess: &sim::Session, o: &sim::Output, movin
     };
     t.draw(fb, 2.0, if sess.stage == 4 { 131.0 } else { 135.0 }, &line, 11.0, FG);
     if sess.stage == 4 {
-        t.draw(fb, 2.0, 142.0, "過去1年は的中37%・回収79%で、本線と同程度", 11.0, DIM);
+        let n = final6.map(|x| x.0).unwrap_or(0);
+        t.draw(fb, 2.0, 142.0, &format!("本線と同じ{n}点。回収率79%は本線と同程度"), 11.0, DIM);
     }
     if let Some(ty) = &sess.typing {
         footer(fb, t, &format!("{}号艇のST {}  0〜9で打つ F=フライング Enter確定(空なら消す) Esc取消", sess.sel + 1, ty.label()));
@@ -2262,7 +2274,7 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "ゴールの並びを出します。進入(F↑X↓)や ST(S)を".into(),
             "入力すると出し直し、なければ平均STから引きます。".into(),
             "D: 直前情報(展示タイム・チルト・風・波)を反映。".into(),
-            "「予想」: モデルと展開がどちらも高い6点です。".into(),
+            "「予想」: 両方が高い6点と、総合評価の★です。".into(),
             "過去1年は本線と同程度で、上回りません。".into(),
             "1M・2Mの展開は推定です。".into(),
         ],
