@@ -71,6 +71,8 @@ struct BeforeState {
     note: Option<String>,
     /// 取得が終わった回数(再取得が終わったかを見分ける)。
     seq: u32,
+    /// 間隔の待ちで再取得を断られたとき、いつ取れるようになるか(画面が、あと何秒かを数える)。
+    wait_until: Option<Instant>,
 }
 
 /// 展開シミュレータの画面: 見ているレースと、その入力・表示の状態。
@@ -524,6 +526,9 @@ fn before_worker(store: Arc<Mutex<Store>>) {
         let e = st.before.entry(key).or_default();
         e.pending = false;
         e.seq += 1;
+        if let Some(w) = before::take_wait() {
+            e.wait_until = Some(Instant::now() + w);
+        }
         match res {
             Ok(b) => {
                 // 展示の前に取ると、展示タイムが空。あとで再取得できるように、理由を残す
@@ -1168,7 +1173,16 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
     }
     if app.screen == Screen::Sim {
         draw_sim(fb, t, app, store);
-        draw_banner(fb, t, app);
+        // 再取得の待ちのカウントダウン(待っている間は、知らせの代わりにこれを出す)
+        let left = app.sim.as_ref().and_then(|cx| wait_left(store.before.get(&cx.key)));
+        match left {
+            Some(n) => {
+                let y = fb.h as i32 - 32;
+                fb.rect(0, y, fb.w as i32, 32, HI);
+                t.draw(fb, 4.0, y as f32 + 6.0, &format!("再取得まで、あと{n}秒"), 16.0, BG);
+            }
+            None => draw_banner(fb, t, app),
+        }
         return;
     }
     let Some(day) = store.days.get(&ymd) else {
@@ -1438,16 +1452,24 @@ fn result_mark(perms: &[[usize; 3]], p: Option<&Prediction>, r: &data::RaceResul
 }
 
 /// 直前情報の画面: 艇ごとの 展示タイム・チルト・体重・スタート展示(並びと ST)・部品交換と、水面気象。
+/// 再取得まで、あと何秒か(待ちがなければ None)。画面を描くたびに数え直すので、カウントダウンになる。
+fn wait_left(st: Option<&BeforeState>) -> Option<u64> {
+    let until = st?.wait_until?;
+    let left = until.checked_duration_since(Instant::now())?;
+    Some(left.as_secs() + 1)
+}
+
 fn draw_before(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
     let Some((ymd, venue, rno, vname)) = app.before_race.as_ref() else { return };
     header(fb, t, app, &format!("直前情報 {vname} {rno}R"));
     let key = format!("{ymd}-{venue}-{rno}");
     let st = store.before.get(&key);
     let Some(info) = st.and_then(|s| s.info.as_ref()) else {
-        let msg = match st {
-            Some(s) if s.pending => s.note.clone().unwrap_or_else(|| "取得中…".to_string()),
-            Some(s) => s.note.clone().unwrap_or_else(|| "取得できませんでした".into()),
-            None => "取得を待っています".to_string(),
+        let msg = match (st, wait_left(st)) {
+            (_, Some(n)) => format!("あと{n}秒で再取得できます"),
+            (Some(s), _) if s.pending => s.note.clone().unwrap_or_else(|| "取得中…".to_string()),
+            (Some(s), _) => s.note.clone().unwrap_or_else(|| "取得できませんでした".into()),
+            (None, _) => "取得を待っています".to_string(),
         };
         t.draw(fb, 8.0, 56.0, &msg, 14.0, FG);
         footer(fb, t, "R 再取得  E 展開  Esc 戻る");
@@ -1485,7 +1507,10 @@ fn draw_before(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
     let wline = format!("{} 風{} 波{} 気温{}", w.weather.as_deref().unwrap_or("-"), f(w.wind, "m"), f(w.wave, "cm"), f(w.air_temp, "℃"));
     t.draw(fb, 4.0, 124.0, &wline, 12.0, FG);
     let age = st.and_then(|s| s.at).map(|a| a.elapsed().as_secs() / 60);
-    let note = st.and_then(|s| s.note.clone());
+    let note = match wait_left(st) {
+        Some(n) => Some(format!("あと{n}秒で再取得できます  E 展開  Esc 戻る")),
+        None => st.and_then(|s| s.note.clone()),
+    };
     let foot = match (note, age) {
         (Some(n), _) => n,
         (None, Some(m)) => format!("{}分前に取得  R 再取得  E 展開  Esc 戻る", m),
@@ -3137,8 +3162,11 @@ fn main() {
             match (app.screen, app.sim.as_ref().and_then(|cx| st.before.get(&cx.key))) {
                 (Screen::Sim, Some(b)) if b.seq > seq0 && !b.pending => {
                     app.sim_refetch = None;
-                    let msg = b.note.clone().unwrap_or_else(|| "直前情報を再取得しました".into());
-                    app.banner = Some((msg, Instant::now()));
+                    // 間隔の待ちで断られたときは、カウントダウンを出すので、知らせは出さない
+                    if wait_left(Some(b)).is_none() {
+                        let msg = b.note.clone().unwrap_or_else(|| "直前情報を再取得しました".into());
+                        app.banner = Some((msg, Instant::now()));
+                    }
                 }
                 (Screen::Sim, _) => {}
                 _ => app.sim_refetch = None,

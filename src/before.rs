@@ -6,7 +6,7 @@
 use regex::Regex;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -185,6 +185,8 @@ pub struct Limiter {
     last: Option<Instant>,
     per_race: HashMap<String, Instant>,
     hour: VecDeque<Instant>,
+    /// 直前に断った理由が、時間がたてば取れるもの(間隔、同じレースの再取得)のとき、あと何秒か。
+    pub wait: Option<Duration>,
 }
 
 pub const MIN_GAP: Duration = Duration::from_secs(5);
@@ -193,24 +195,27 @@ pub const MAX_PER_HOUR: usize = 30;
 
 impl Limiter {
     pub fn new() -> Limiter {
-        Limiter { last: None, per_race: HashMap::new(), hour: VecDeque::new() }
+        Limiter { last: None, per_race: HashMap::new(), hour: VecDeque::new(), wait: None }
     }
 
     /// 取ってよいか。よければ記録して Ok。だめなら、利用者に出す文を返す(記録しない)。
     pub fn allow(&mut self, now: Instant, key: &str) -> Result<(), String> {
+        self.wait = None;
         while self.hour.front().is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(3600)) {
             self.hour.pop_front();
         }
         if let Some(t) = self.per_race.get(key) {
             let since = now.duration_since(*t);
             if since < RACE_COOLDOWN {
-                return Err(format!("このレースは、あと{}秒たってから再取得できます", (RACE_COOLDOWN - since).as_secs() + 1));
+                self.wait = Some(RACE_COOLDOWN - since);
+                return Err(format!("あと{}秒で再取得できます", (RACE_COOLDOWN - since).as_secs() + 1));
             }
         }
         if let Some(t) = self.last {
             let since = now.duration_since(t);
             if since < MIN_GAP {
-                return Err(format!("続けて取れません。あと{}秒待ってください", (MIN_GAP - since).as_secs() + 1));
+                self.wait = Some(MIN_GAP - since);
+                return Err(format!("あと{}秒で再取得できます", (MIN_GAP - since).as_secs() + 1));
             }
         }
         if self.hour.len() >= MAX_PER_HOUR {
@@ -230,6 +235,16 @@ impl Limiter {
 
 static LIMITER: OnceLock<Mutex<Limiter>> = OnceLock::new();
 
+/// 直前の取得が、間隔の待ちで断られたときの、あと何ミリ秒か(取り出すと 0 に戻る)。
+pub static WAIT_MS: AtomicU64 = AtomicU64::new(0);
+
+pub fn take_wait() -> Option<Duration> {
+    match WAIT_MS.swap(0, Ordering::SeqCst) {
+        0 => None,
+        ms => Some(Duration::from_millis(ms)),
+    }
+}
+
 /// 直前の取得が、通信そのものの失敗で終わったか(取り出すと false に戻す)。
 pub static LAST_NET_FAIL: AtomicBool = AtomicBool::new(false);
 
@@ -240,7 +255,16 @@ pub fn take_net_fail() -> bool {
 /// 制限を確かめて、そのレースのページを取り、読む。
 pub fn fetch(ymd: &str, venue: u32, rno: u32) -> Result<BeforeInfo, String> {
     let key = format!("{ymd}-{venue}-{rno}");
-    LIMITER.get_or_init(|| Mutex::new(Limiter::new())).lock().map_err(|_| "内部の状態が壊れています".to_string())?.allow(Instant::now(), &key)?;
+    {
+        let mut l = LIMITER.get_or_init(|| Mutex::new(Limiter::new())).lock().map_err(|_| "内部の状態が壊れています".to_string())?;
+        if let Err(m) = l.allow(Instant::now(), &key) {
+            // 時間がたてば取れる断りは、あと何秒かを残す(画面がカウントダウンで出す)
+            if let Some(w) = l.wait {
+                WAIT_MS.store(w.as_millis() as u64 + 1, Ordering::SeqCst);
+            }
+            return Err(m);
+        }
+    }
     let mut args: Vec<String> = ["-sSL", "--compressed", "--connect-timeout", "10", "--max-time", "25", "--max-filesize", "2097152"].iter().map(|s| s.to_string()).collect();
     for h in browser_headers(ymd, venue, rno) {
         args.push("-H".into());
@@ -373,10 +397,12 @@ mod tests {
         let mut l = Limiter::new();
         assert!(l.allow(t0, "a").is_ok());
         // 続けては取れない(5 秒あける)
-        assert!(l.allow(t0 + Duration::from_secs(2), "b").unwrap_err().contains("待って"));
+        assert!(l.allow(t0 + Duration::from_secs(2), "b").unwrap_err().contains("あと"));
+        assert!(l.wait.is_some_and(|w| w <= MIN_GAP));
         assert!(l.allow(t0 + Duration::from_secs(6), "b").is_ok());
         // 同じレースは 60 秒あける
         assert!(l.allow(t0 + Duration::from_secs(20), "a").unwrap_err().contains("再取得できます"));
+        assert!(l.wait.is_some_and(|w| w <= RACE_COOLDOWN));
         assert!(l.allow(t0 + Duration::from_secs(70), "a").is_ok());
         // 1 時間に 30 回まで(間隔と同じレースの制限は守ったうえで)
         let mut l = Limiter::new();
