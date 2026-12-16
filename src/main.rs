@@ -787,6 +787,12 @@ struct App {
 }
 
 const KEY_W: u16 = 17;
+/// 展開ボードの水面と、その上の文字の色(明るい水色の上に、濃い紺)。
+const WATER: u16 = rgb(185, 240, 255);
+const WATER_LINE: u16 = rgb(150, 205, 225);
+const INK: u16 = rgb(20, 35, 60);
+const INK_DIM: u16 = rgb(70, 100, 135);
+const INK_HI: u16 = rgb(200, 90, 0);
 const KEY_I: u16 = 23;
 const KEY_D: u16 = 32;
 const KEY_G: u16 = 34;
@@ -1461,7 +1467,7 @@ fn direct_of(store: &Store, key: &str) -> Option<sim::Direct> {
 /// 展開シミュレータ。スタート(STの棒)→ 1M → 2M → ゴールの 4 つの場面を、水面の上に並べる。
 fn draw_sim(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
     let Some(cx) = app.sim.as_ref() else { return };
-    header(fb, t, app, &format!("展開 {} {}R", cx.vname, cx.rno));
+    header(fb, t, app, &format!("展開ボード {} {}R", cx.vname, cx.rno));
     let sess = &cx.sess;
     let d = direct_of(store, &cx.key);
     let inp = sess.input(d.as_ref());
@@ -1472,86 +1478,275 @@ fn draw_sim(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
     for (i, name) in tabs.iter().enumerate() {
         x = t.draw(fb, x, 15.0, name, 12.0, if i == sess.stage { HI } else { DIM }) + 8.0;
     }
-    let what = ["STの棒(灰の線は10〜90%の幅)", "1Mで先頭になる確率", "2Mの平均順位", "1着になる確率"][sess.stage];
+    let what = ["STの棒(線は10〜90%の幅)", "最も多い展開(王冠は先頭)", "向正面の伸び足の順(伸1が最も伸びる)", "1着の確率(線は順位の幅)"][sess.stage];
     t.draw_right(fb, 318.0, 15.0, what, 11.0, DIM);
-    // 水面
+    if matches!(sess.stage, 1 | 2) {
+        draw_scene(fb, t, &inp, &o, sess);
+        sim_bottom(fb, t, sess, &o, false);
+        return;
+    }
+    // 水面(スタートとゴールの場面。艇はコースの順に上から並ぶ)
     let (top, lane) = (30, 17);
-    fb.rect(0, top, 320, lane * 6, rgb(8, 30, 52));
+    fb.rect(0, top, 320, lane * 6, WATER);
     for l in 1..6 {
-        fb.rect(0, top + lane * l, 320, 1, rgb(20, 52, 84));
+        fb.rect(0, top + lane * l, 320, 1, WATER_LINE);
     }
     let line_x = 236.0_f32;
     if sess.stage == 0 {
-        fb.rect(line_x as i32, top, 2, lane * 6, FG);
+        for st in [0.05_f32, 0.10, 0.15, 0.20, 0.25] {
+            let gx = (line_x - 340.0 * st) as i32;
+            for yy in (top..top + lane * 6).step_by(4) {
+                fb.rect(gx, yy, 1, 2, rgb(120, 175, 205));
+            }
+        }
+        fb.rect(line_x as i32, top, 2, lane * 6, INK);
+    } else {
+        // ゴールのライン(白黒の市松)
+        for yy in (top..top + lane * 6).step_by(4) {
+            fb.rect(312, yy, 3, 4, if (yy - top) / 4 % 2 == 0 { INK } else { WATER });
+        }
     }
-    let orders: [[usize; 6]; 3] = [o.order(0), o.order(1), o.order(2)];
-    // 場面ごとの舟の位置(左端の x)
+    let rank_x = |r: f64| -> f32 { 262.0 - (r as f32 - 1.0) * 42.0 };
     let x_at = |stage: usize, i: usize| -> f32 {
         if stage == 0 {
             (line_x - 340.0 * o.st[i] as f32).clamp(16.0, 300.0) - 7.0
         } else {
-            270.0 - orders[stage - 1].iter().position(|&b| b == i).unwrap_or(0) as f32 * 44.0
+            rank_x(o.rank[2][i])
         }
     };
-    let moving = sess.stage != cx.from_stage && cx.moved_at.elapsed() < Duration::from_millis(600);
+    let moving = sess.stage != cx.from_stage && !matches!(cx.from_stage, 1 | 2) && cx.moved_at.elapsed() < Duration::from_millis(600);
     let k = if moving { cx.moved_at.elapsed().as_secs_f32() / 0.6 } else { 1.0 };
     let ease = k * k * (3.0 - 2.0 * k);
+    let from_stage = if matches!(cx.from_stage, 1 | 2) { sess.stage } else { cx.from_stage };
     for i in 0..6 {
         let c = inp.course[i];
         let y = top + lane * (c as i32 - 1);
-        let (bg, _) = BOAT[i];
         let typed = inp.st[i].is_some();
         let target = x_at(sess.stage, i);
-        let px = if moving { x_at(cx.from_stage, i) + (target - x_at(cx.from_stage, i)) * ease } else { target };
+        let px = if moving { x_at(from_stage, i) + (target - x_at(from_stage, i)) * ease } else { target };
         let mut label = String::new();
-        let mut lcol = FG;
+        let mut lcol = INK;
         if !moving {
             if sess.stage == 0 {
                 let st = o.st[i];
                 let bx0 = px + 7.0;
+                let bar = if i == 0 { rgb(120, 150, 175) } else { BOAT[i].0 };
                 if st >= 0.0 {
-                    fb.rect(bx0 as i32, y + 7, (line_x - bx0) as i32, 3, bg);
+                    fb.rect(bx0 as i32, y + 7, (line_x - bx0) as i32, 3, bar);
                 } else {
                     fb.rect(line_x as i32, y + 7, (bx0 - line_x) as i32, 3, RED);
                 }
                 if !typed {
                     let (lo, hi) = ((line_x - 340.0 * o.st_hi[i] as f32).clamp(16.0, 300.0), (line_x - 340.0 * o.st_lo[i] as f32).clamp(16.0, 300.0));
-                    fb.rect(lo as i32, y + 14, (hi - lo).max(1.0) as i32, 1, STAR);
+                    fb.rect(lo as i32, y + 14, (hi - lo).max(1.0) as i32, 1, INK_DIM);
                 }
                 label = if st < 0.0 { format!("F.{:02.0}", -st * 100.0) } else { format!(".{:02.0}", st * 100.0) };
-                lcol = if st < 0.0 { RED } else if typed { HI } else { DIM };
+                lcol = if st < 0.0 { RED } else if typed { INK_HI } else { INK_DIM };
             } else {
-                let pos = orders[sess.stage - 1].iter().position(|&b| b == i).unwrap_or(0);
-                label = match sess.stage {
-                    1 => format!("{:.0}%", o.lead1m[i] * 100.0),
-                    2 => format!("{:.1}位", o.rank[1][i]),
-                    _ => format!("{:.0}%", o.win[i] * 100.0),
-                };
-                fb.rect(px as i32 + 14, y + 7, (294.0 - px - 14.0).max(0.0) as i32 - 24, 1, rgb(20, 52, 84));
-                lcol = if pos == 0 { HI } else { FG };
+                let (lo, hi) = (rank_x(o.rank_hi[2][i]), rank_x(o.rank_lo[2][i]));
+                fb.rect(lo as i32 + 6, y + 15, ((hi - lo).max(1.0)) as i32, 1, INK_DIM);
+                label = format!("{:.0}%", o.win[i] * 100.0);
+                lcol = if o.order(2)[0] == i { INK_HI } else { INK };
             }
         }
         let bx = px as i32;
-        boat_badge(fb, t, bx, y + 2, (i + 1) as u32, 13);
+        draw_piece(fb, t, bx as f32 + 9.0, y as f32 + 8.5, 0.0, 19.0, 13.0, i);
         if i == sess.sel {
-            for (rx, ry, rw, rh) in [(bx - 2, y + 1, 17, 1), (bx - 2, y + 16, 17, 1), (bx - 2, y + 1, 1, 16), (bx + 14, y + 1, 1, 16)] {
-                fb.rect(rx, ry, rw, rh, HI);
+            for (rx, ry, rw, rh) in [(bx - 2, y + 1, 21, 1), (bx - 2, y + 16, 21, 1), (bx - 2, y + 1, 1, 16), (bx + 18, y + 1, 1, 16)] {
+                fb.rect(rx, ry, rw, rh, INK_HI);
             }
         }
         if !label.is_empty() {
-            let lx = if sess.stage == 0 { line_x + 6.0 } else { px + 18.0 };
+            let lx = if sess.stage == 0 { line_x + 6.0 } else { px + 22.0 };
             t.draw(fb, lx, y as f32 + 2.0, &label, 11.0, lcol);
         }
         if sess.stage == 0 && !moving && c != i + 1 {
-            t.draw(fb, 1.0, y as f32 + 2.0, &format!("{c}C"), 10.0, HI);
+            t.draw(fb, 1.0, y as f32 + 2.0, &format!("{c}C"), 10.0, INK_HI);
         }
     }
-    // 下の 1 行: 条件と、1着の見込み
+    sim_bottom(fb, t, sess, &o, moving);
+}
+
+/// 紅白のブイ(円すい)。(x, y) は底の中心。
+fn draw_buoy(fb: &mut Fb, x: i32, y: i32) {
+    for r in 0..14 {
+        let half = (r as f32 * 0.45) as i32 + 1; // 先が細い
+        let yy = y - 13 + r;
+        fb.rect(x - half, yy, half * 2 + 1, 1, RED);
+        if half >= 3 {
+            fb.rect(x - half / 3, yy, (half / 3) * 2 + 1, 1, rgb(250, 250, 250));
+        }
+    }
+    fb.rect(x - 8, y + 1, 17, 3, rgb(250, 250, 250));
+    fb.rect(x - 8, y + 2, 17, 1, RED);
+    fb.rect(x - 8, y + 4, 17, 1, INK_DIM);
+}
+
+/// 1M・2M の場面: 展開ボード。ブイを回る周回コースの上に、想定の展開の艇を置く。
+/// 艇はコースごとの道すじ(ブイを中心にした円弧と直線)の上にいて、向きは道すじの接線。
+/// 距離は、円弧の長さを内の艇と同じ角度の進み方にそろえて測る(同じ距離なら、並んで回っている)。
+/// 先頭の艇がブイに入る手前(1M は円弧に入って少し回ったところ)の瞬間で、後ろの艇は同じ時間だけ遅れた位置にいる。
+#[allow(clippy::needless_range_loop)]
+fn draw_scene(fb: &mut Fb, t: &Text, inp: &sim::Input, o: &sim::Output, sess: &sim::Session) {
+    use std::f32::consts::PI;
+    fb.rect(0, 30, 320, 102, WATER);
+    let sc = &o.scene;
+    let stage = sess.stage;
+    let order = if stage == 1 { &sc.order1m } else { &sc.order2m };
+    let (bx1, bx2, by) = (250.0_f32, 72.0_f32, 81.0_f32);
+    let r_ref = 12.0_f32; // 一番内のコースの半径(距離をそろえる基準)
+    // 半径 r の艇の道すじ: 下の直線(右へ)→ 1M の円弧 → 上の直線(左へ)→ 2M の円弧 → 下の直線
+    let path = |r: f32| -> Vec<(f32, f32)> {
+        let mut v = vec![(36.0, by + r), (bx1, by + r)];
+        for j in 1..=12 {
+            let f = PI * j as f32 / 12.0;
+            v.push((bx1 + r * f.sin(), by + r * f.cos()));
+        }
+        v.push((bx2, by - r));
+        for j in 1..=12 {
+            let f = PI * j as f32 / 12.0;
+            v.push((bx2 - r * f.sin(), by - r * f.cos()));
+        }
+        v.push((bx1 - 40.0, by + r));
+        v
+    };
+    let seg = |a: (f32, f32), b: (f32, f32)| ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+    // 線分 k の、そろえた長さ(円弧は r_ref / r 倍)
+    let eff = |pts: &[(f32, f32)], r: f32, k: usize| -> f32 {
+        let l = seg(pts[k], pts[k + 1]);
+        if (1..=12).contains(&k) || (14..=25).contains(&k) {
+            l * r_ref / r
+        } else {
+            l
+        }
+    };
+    let along = |pts: &[(f32, f32)], r: f32, d: f32| -> (f32, f32) {
+        let mut left = d.max(0.0);
+        for k in 0..pts.len() - 1 {
+            let l = eff(pts, r, k);
+            if left <= l || l == 0.0 {
+                let u = if l == 0.0 { 0.0 } else { left / l };
+                return (pts[k].0 + (pts[k + 1].0 - pts[k].0) * u, pts[k].1 + (pts[k + 1].1 - pts[k].1) * u);
+            }
+            left -= l;
+        }
+        *pts.last().unwrap_or(&(0.0, 0.0))
+    };
+    let len_to = |pts: &[(f32, f32)], r: f32, idx: usize| -> f32 { (0..idx).map(|k| eff(pts, r, k)).sum() };
+    // 艇ごとの回る半径。基本はコースの順(内ほど小さい)で、1M は決まり手によって変わる
+    //   逃げ: 先頭の 1 コースが小さく回る / 差し: 先頭が内側に切れ込み、すぐ内の艇は外へふくらむ
+    //   まくり: 先頭が外を大きく回って前に出る / まくり差し: 先頭が内に切れ込み、内の艇は外へふくらむ
+    let base_r = |c: usize| r_ref + 6.5 * (c as f32 - 1.0);
+    let lead = sc.leader;
+    let c_lead = inp.course[lead];
+    let rr: [f32; 6] = std::array::from_fn(|i| {
+        let c = inp.course[i];
+        let r = base_r(c);
+        let r = if stage != 1 {
+            r
+        } else {
+            match (sc.kim, i == lead) {
+                (1, true) | (3, true) => base_r(1),
+                (1, false) if c + 1 == c_lead => r + 9.0,
+                (3, false) if c < c_lead => r + 9.0,
+                (2, true) => r + 5.0,
+                _ => r,
+            }
+        };
+        r.min(45.0)
+    });
+    // スタートで遅れた艇は、その分(0.01 秒で約 1.5px)だけ後ろになる
+    let st_lag = |i: usize| -> f32 { (154.0 * (o.st[i] - o.st[lead]).max(0.0) as f32).min(40.0) };
+    let lead_path = path(rr[lead]);
+    // 先頭の艇の位置: 1M は円弧に入って少し回ったところ(決まり手の違いが見える)、2M は上の直線の終わり
+    let mut d_lead = if stage == 1 { len_to(&lead_path, rr[lead], 1) + 0.4 * PI * r_ref } else { len_to(&lead_path, rr[lead], 14) - 16.0 };
+    if stage == 1 && sc.kim == 2 {
+        d_lead += 10.0; // まくりは、内の艇より前に出る
+    }
+    let gap = 19.0; // 1 つ後ろの艇との距離(艇の長さより少し長く)
+    // ブイ(1M は右、2M は左)
+    let bb = if stage == 1 { bx1 } else { bx2 };
+    draw_buoy(fb, bb as i32, by as i32 + 3);
+    // 艇: 道すじの上の位置と、道すじの向き
+    let mut crown: Option<(f32, f32)> = None;
+    for i in 0..6 {
+        let pos = order.iter().position(|&b| b == i).unwrap_or(0) as f32;
+        let pts = path(rr[i]);
+        let d = (d_lead - gap * pos - if i == lead { 0.0 } else { st_lag(i) }).max(0.0);
+        let (x, y) = along(&pts, rr[i], d);
+        let (a, b) = (along(&pts, rr[i], d - 3.0), along(&pts, rr[i], d + 3.0));
+        draw_piece(fb, t, x, y, (b.1 - a.1).atan2(b.0 - a.0), 16.0, 10.0, i);
+        if i == sess.sel {
+            for (rx, ry, rw, rh) in [(-9.0, -7.0, 19, 1), (-9.0, 7.0, 19, 1), (-9.0, -7.0, 1, 15), (9.0, -7.0, 1, 15)] {
+                fb.rect((x + rx) as i32, (y + ry) as i32, rw, rh, INK_HI);
+            }
+        }
+        if stage == 2 {
+            // 向正面の伸び足の順(展示タイム、なければモーター)
+            let rank = 1 + (0..6).filter(|&j| o.straight[j] > o.straight[i]).count();
+            t.draw(fb, x - 8.0, y + 5.0, &format!("伸{rank}"), 9.0, INK_DIM);
+        }
+        if (stage == 1 && i == sc.leader) || (stage == 2 && i == sc.winner) {
+            crown = Some((x, y));
+        }
+    }
+    // 王冠(1M は先頭の艇、2M は 1着になる艇)
+    if let Some((x, y)) = crown {
+        let (x, y) = (x as i32, y as i32 - 14);
+        fb.rect(x - 4, y, 9, 2, INK_HI);
+        for dx in [-4, 0, 3] {
+            fb.rect(x + dx, y - 2, 2, 2, INK_HI);
+        }
+    }
+    // 決まり手(白い札)
+    let label = format!("{} {:.0}%", sim::KIM[sc.kim], sc.prob * 100.0);
+    let w = t.width(&label, 12.0) + 10.0;
+    fb.rect(3, 32, w as i32, 16, rgb(250, 250, 250));
+    t.draw(fb, 8.0, 32.0, &label, 12.0, INK);
+}
+
+/// 展開ボードの駒: 進む向き(ang、ラジアン。右が 0)を向いた、先の尖った艇の形。艇の色で塗って、濃い縁取りと艇番。
+#[allow(clippy::too_many_arguments)]
+fn draw_piece(fb: &mut Fb, t: &Text, cx: f32, cy: f32, ang: f32, len: f32, wid: f32, boat: usize) {
+    let (sn, cs) = ang.sin_cos();
+    let tip = (wid / 2.0).max(4.0);
+    let inside = |u: f32, v: f32, shrink: f32| -> bool {
+        let (l, w) = (len / 2.0 - shrink, wid / 2.0 - shrink);
+        if u < -l || u > l || v.abs() > w {
+            return false;
+        }
+        u <= l - tip || v.abs() <= (l - u) * w / tip
+    };
+    let r = (len / 2.0 + 2.0) as i32;
+    let (bg, fg) = BOAT[boat];
+    for dy in -r..=r {
+        for dx in -r..=r {
+            let (u, v) = (dx as f32 * cs + dy as f32 * sn, -(dx as f32) * sn + dy as f32 * cs);
+            if inside(u, v, 0.0) {
+                let c = if inside(u, v, 1.1) { bg } else { INK };
+                fb.rect(cx as i32 + dx, cy as i32 + dy, 1, 1, c);
+            }
+        }
+    }
+    let n = (boat + 1).to_string();
+    let w = t.width(&n, 10.0);
+    t.draw(fb, cx - w / 2.0 - 1.0, cy - 7.0, &n, 10.0, fg);
+}
+
+/// 展開シミュレータの下の 1 行と、キーの案内。
+fn sim_bottom(fb: &mut Fb, t: &Text, sess: &sim::Session, o: &sim::Output, moving: bool) {
     let mode = if o.direct { "直前情報" } else { "前日の予想" };
     let edit = if sess.edited() { "・入力あり" } else { "" };
-    let mut idx = [0usize, 1, 2, 3, 4, 5];
-    idx.sort_by(|&a, &b| o.win[b].partial_cmp(&o.win[a]).unwrap_or(std::cmp::Ordering::Equal));
-    let line = format!("想定 {mode}{edit}  1着 {}号艇{:.0}% {}号艇{:.0}% {}号艇{:.0}%", idx[0] + 1, o.win[idx[0]] * 100.0, idx[1] + 1, o.win[idx[1]] * 100.0, idx[2] + 1, o.win[idx[2]] * 100.0);
+    let line = if matches!(sess.stage, 1 | 2) {
+        let mut ks: Vec<usize> = (0..6).filter(|&k| o.kim_p[k] >= 0.005).collect();
+        ks.sort_by(|&a, &b| o.kim_p[b].partial_cmp(&o.kim_p[a]).unwrap_or(std::cmp::Ordering::Equal));
+        let list: Vec<String> = ks.iter().take(3).map(|&k| format!("{}{:.0}%", sim::KIM[k], o.kim_p[k] * 100.0)).collect();
+        format!("想定 {mode}{edit}  決まり手 {}", list.join(" "))
+    } else {
+        let mut idx = [0usize, 1, 2, 3, 4, 5];
+        idx.sort_by(|&a, &b| o.win[b].partial_cmp(&o.win[a]).unwrap_or(std::cmp::Ordering::Equal));
+        format!("想定 {mode}{edit}  1着 {}号艇{:.0}% {}号艇{:.0}% {}号艇{:.0}%", idx[0] + 1, o.win[idx[0]] * 100.0, idx[1] + 1, o.win[idx[1]] * 100.0, idx[2] + 1, o.win[idx[2]] * 100.0)
+    };
     t.draw(fb, 2.0, 135.0, &line, 11.0, FG);
     if let Some(ty) = &sess.typing {
         footer(fb, t, &format!("{}号艇のST {}  0〜9で打つ F=フライング Enter確定(空なら消す) Esc取消", sess.sel + 1, ty.label()));
@@ -1984,12 +2179,12 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "M: 音  V: 音量  R: 取り直し  P: 設定".into(),
         ],
         vec![
-            "展開シミュレータ(詳細で E。I は直前情報)".into(),
+            "展開ボード(詳細で E。I は直前情報)".into(),
             "予想のモデルとは別の式で、スタート→1M→2M→".into(),
             "ゴールの並びを出します。進入(F↑X↓)や ST(S)を".into(),
             "入力すると出し直し、なければ平均STから引きます。".into(),
             "D: 展示のあとの直前情報(展示タイム・チルト・".into(),
-            "風・波)を反映。1M・2Mの並びは推定です。".into(),
+            "風・波)を反映。1M・2Mの展開は推定です。".into(),
             "1着の当たりやすさは予想のモデルのほうが上で、".into(),
             "一致しても、レースを選ぶ材料になりません。".into(),
         ],

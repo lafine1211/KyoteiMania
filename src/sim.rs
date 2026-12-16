@@ -76,6 +76,31 @@ pub struct SimParams {
     pub tilt: Tilt,
     #[serde(default)]
     pub calibration: Cal,
+    /// 1着になった艇のコース別の決まり手の割合(KIM の並び)。
+    #[serde(default)]
+    pub kimarite: std::collections::HashMap<String, std::collections::HashMap<String, f64>>,
+}
+
+/// 決まり手の並び。
+pub const KIM: [&str; 6] = ["逃げ", "差し", "まくり", "まくり差し", "抜き", "恵まれ"];
+
+/// 1M・2M・ゴールの並びを作るときの、実力の効かせ方。1M・2M は、スタートとコースの得点に実力を足す割合。
+const MIX: [f64; 3] = [0.70, 0.9, 1.0];
+
+/// 2M の順位に、向正面の直線の伸びを効かせる重み(向正面は長く、伸びた艇は前に出る)。
+const STRAIGHT_W: f64 = 1.5;
+
+/// 最も多い展開(1M で先頭の艇、1着の艇、決まり手)と、そのときの 1M・2M の並び。
+#[derive(Clone, Debug, Default)]
+pub struct Scene {
+    pub leader: usize,
+    pub winner: usize,
+    /// KIM の添字
+    pub kim: usize,
+    /// その展開になる割合
+    pub prob: f64,
+    pub order1m: [usize; 6],
+    pub order2m: [usize; 6],
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -133,6 +158,16 @@ pub struct Output {
     /// 1M・2M・ゴールでの平均順位(1〜6)と、1M で先頭になる確率
     pub rank: [[f64; 6]; 3],
     pub lead1m: [f64; 6],
+    /// 各場面の順位の、およそ 10%・90% の位置(1〜6。場面と同じ並びで 0 = 1M)
+    pub rank_lo: [[f64; 6]; 3],
+    pub rank_hi: [[f64; 6]; 3],
+    /// 1M で先頭の艇が 1着にならない割合
+    pub pass_rate: f64,
+    /// 直線の伸びの得点(大きいほど伸びる)
+    pub straight: [f64; 6],
+    /// 決まり手ごとの割合(KIM の並び)
+    pub kim_p: [f64; 6],
+    pub scene: Scene,
     pub direct: bool,
 }
 
@@ -213,15 +248,18 @@ pub fn simulate_with(p: &SimParams, inp: &Input, draws: usize) -> Output {
     // ST を引かない部分の得点(ability_part は 2M・ゴールで効かせる実力)
     let mut base = [0.0f64; 6];
     let mut ability = [0.0f64; 6];
+    let mut motor = [0.0f64; 6]; // モーターの得点(直線の伸びの手がかり)
+    let mut et_t = [0.0f64; 6]; // 展示タイムの得点(直線の伸び)
     for i in 0..6 {
         let c = inp.course[i].clamp(1, 6) - 1;
         let (course, ab) = if direct { (p.score.course[c], &p.score.ability) } else { (p.score_base.course[c], &p.score_base.ability) };
         ability[i] = ab[0] * inp.nw[i] + ab[1] * inp.lw[i] + ab[2] * inp.motor2[i] / 10.0 + ab[3] * inp.boat2[i] / 10.0;
+        motor[i] = ab[2] * inp.motor2[i] / 10.0;
         base[i] = course;
         if direct {
             if let Some(e) = et_eff[i] {
                 let d = (em - e) * 10.0;
-                base[i] += p.score.exhibition_time[0] * d + if c == 0 { p.score.exhibition_time[1] * d } else { 0.0 };
+                et_t[i] = p.score.exhibition_time[0] * d + if c == 0 { p.score.exhibition_time[1] * d } else { 0.0 };
             }
             if let Some(w) = inp.wind {
                 base[i] += p.score.wind_x_course[c] * w / 5.0;
@@ -233,13 +271,18 @@ pub fn simulate_with(p: &SimParams, inp: &Input, draws: usize) -> Output {
             base[i] += p.tilt.turn.coef * rel_tilt[i] / 0.5;
         }
     }
+    // 直線の伸び: 展示タイムが分かればそれ、なければモーター
+    let straight: [f64; 6] = std::array::from_fn(|i| if direct && et_eff[i].is_some() { et_t[i] } else { motor[i] });
     let (slope, st_ref) = if direct { (p.score.st_slope, p.score.st_ref) } else { (p.score_base.st_slope, p.score_base.st_ref) };
 
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ (inp.course.iter().fold(7u64, |a, &c| a * 7 + c as u64)));
-    let mut out = Output { direct, ..Default::default() };
+    let mut out = Output { direct, straight, ..Default::default() };
     let mut st_samples: [Vec<f64>; 6] = Default::default();
     let perm = perms();
     let mut rank_sum = [[0.0f64; 6]; 3];
+    let mut rank_cnt = [[[0u32; 6]; 6]; 3];
+    let mut pair_cnt = [[0u32; 6]; 6];
+    let mut pair_rank = [[[[0.0f64; 6]; 2]; 6]; 6];
     for _ in 0..draws {
         // ST
         let mut st = [0.0f64; 6];
@@ -264,7 +307,7 @@ pub fn simulate_with(p: &SimParams, inp: &Input, draws: usize) -> Output {
             let c = inp.course[i].clamp(1, 6) - 1;
             let stt = slope[c] * (st_ref - st[i]) * 10.0;
             s1[i] = base[i] + stt;
-            s[i] = s1[i] + ability[i];
+            s[i] = s1[i] + ability[i] + et_t[i];
         }
         // 着順の確率(厳密)
         let mx = s.iter().cloned().fold(f64::MIN, f64::max);
@@ -279,15 +322,30 @@ pub fn simulate_with(p: &SimParams, inp: &Input, draws: usize) -> Output {
         }
         // 1M・2M・ゴールの並び(同じ乱数の揺れを使う)
         let g: [f64; 6] = std::array::from_fn(|_| rng.gumbel());
-        for (stage, mix) in [(0usize, 0.0), (1, 0.5), (2, 1.0)] {
+        let mut orders = [[0usize; 6]; 3];
+        for (stage, mix) in MIX.iter().copied().enumerate() {
             let mut idx = [0usize, 1, 2, 3, 4, 5];
-            let z: [f64; 6] = std::array::from_fn(|i| s1[i] + mix * ability[i] + g[i]);
+            // 1M: スタートとコースとターンの腕。2M: 向正面の直線の伸び(展示タイム、なければモーター)が順位を決める。ゴール: すべて
+            let z: [f64; 6] = std::array::from_fn(|i| match stage {
+                0 => s1[i] + mix * (ability[i] - motor[i]) + g[i],
+                1 => s1[i] + mix * (ability[i] - motor[i]) + STRAIGHT_W * straight[i] + g[i],
+                _ => s[i] + g[i],
+            });
             idx.sort_by(|&a, &b| z[b].partial_cmp(&z[a]).unwrap_or(std::cmp::Ordering::Equal));
             for (pos, &boat) in idx.iter().enumerate() {
                 rank_sum[stage][boat] += (pos + 1) as f64;
+                rank_cnt[stage][boat][pos] += 1;
                 if stage == 0 && pos == 0 {
                     out.lead1m[boat] += 1.0;
                 }
+            }
+            orders[stage] = idx;
+        }
+        let (l, w) = (orders[0][0], orders[2][0]);
+        pair_cnt[l][w] += 1;
+        for st in 0..2 {
+            for (pos, &boat) in orders[st].iter().enumerate() {
+                pair_rank[l][w][st][boat] += (pos + 1) as f64;
             }
         }
     }
@@ -298,6 +356,18 @@ pub fn simulate_with(p: &SimParams, inp: &Input, draws: usize) -> Output {
         out.lead1m[i] /= n;
         for st in 0..3 {
             out.rank[st][i] = rank_sum[st][i] / n;
+            let q = |frac: f64| -> f64 {
+                let mut acc = 0.0;
+                for pos in 0..6 {
+                    acc += rank_cnt[st][i][pos] as f64 / n;
+                    if acc >= frac {
+                        return (pos + 1) as f64;
+                    }
+                }
+                6.0
+            };
+            out.rank_lo[st][i] = q(0.1);
+            out.rank_hi[st][i] = q(0.9);
         }
         let mut v = std::mem::take(&mut st_samples[i]);
         v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -316,6 +386,58 @@ pub fn simulate_with(p: &SimParams, inp: &Input, draws: usize) -> Output {
             out.win[i] = e[i] / z;
         }
     }
+    // 展開(先頭の艇 × 1着の艇)ごとの割合。1着の確率は補正したものに合わせて、重みを掛ける
+    let mut raw_w = [0.0f64; 6];
+    for l in 0..6 {
+        for w in 0..6 {
+            raw_w[w] += pair_cnt[l][w] as f64 / n;
+        }
+    }
+    let mut weight = [[0.0f64; 6]; 6];
+    let (mut bl, mut bw) = (0, 0);
+    for l in 0..6 {
+        for w in 0..6 {
+            weight[l][w] = if raw_w[w] > 0.0 { pair_cnt[l][w] as f64 / n * out.win[w] / raw_w[w] } else { 0.0 };
+            if weight[l][w] > weight[bl][bw] {
+                (bl, bw) = (l, w);
+            }
+        }
+    }
+    let kim_of = |l: usize, w: usize| -> [f64; 6] {
+        let tab = p.kimarite.get(&inp.course[w].clamp(1, 6).to_string());
+        let get = |k: usize| tab.and_then(|t| t.get(KIM[k])).copied().unwrap_or(0.0);
+        let ks: &[usize] = if l == w { &[0, 1, 2, 3] } else { &[4, 5] };
+        let tot: f64 = ks.iter().map(|&k| get(k)).sum();
+        let mut r = [0.0; 6];
+        if tot > 0.0 {
+            for &k in ks {
+                r[k] = get(k) / tot;
+            }
+        } else {
+            r[if l == w { 0 } else { 4 }] = 1.0;
+        }
+        r
+    };
+    for l in 0..6 {
+        for w in 0..6 {
+            if l != w {
+                out.pass_rate += weight[l][w];
+            }
+            let r = kim_of(l, w);
+            for k in 0..6 {
+                out.kim_p[k] += weight[l][w] * r[k];
+            }
+        }
+    }
+    let sorted = |st: usize| -> [usize; 6] {
+        let mut o = [0usize, 1, 2, 3, 4, 5];
+        o.sort_by(|&a, &b| pair_rank[bl][bw][st][a].partial_cmp(&pair_rank[bl][bw][st][b]).unwrap_or(std::cmp::Ordering::Equal));
+        o
+    };
+    // その展開で最も多い決まり手(逃げ・差し・まくり・まくり差し。先頭の艇が抜かれたときは抜き)
+    let r = kim_of(bl, bw);
+    let kim = (0..6).max_by(|&a, &b| r[a].partial_cmp(&r[b]).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0);
+    out.scene = Scene { leader: bl, winner: bw, kim, prob: weight[bl][bw], order1m: sorted(0), order2m: sorted(1) };
     out
 }
 
@@ -454,6 +576,47 @@ mod tests {
         assert!((o.lead1m.iter().sum::<f64>() - 1.0).abs() < 1e-9);
         // 同じ実力なら、イン(1コース)が一番
         assert!(o.win[0] > o.win[5]);
+    }
+
+    #[test]
+    fn rank_spread_is_ordered() {
+        let o = simulate(&even());
+        for st in 0..3 {
+            for i in 0..6 {
+                assert!(o.rank_lo[st][i] <= o.rank[st][i] + 1e-9 && o.rank[st][i] <= o.rank_hi[st][i] + 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn scene_and_kimarite() {
+        let o = simulate(&even());
+        assert!((o.kim_p.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+        assert_eq!(o.scene.leader, o.scene.order1m[0]);
+        assert!(o.scene.prob > 0.0 && o.scene.prob <= 1.0);
+        // 同じ実力なら、イン(1コース)が逃げる展開が最も多い
+        assert_eq!(KIM[o.scene.kim], "逃げ");
+        println!("pass_rate {:.3} kim {:?} scene {:?}", o.pass_rate, o.kim_p, o.scene);
+    }
+
+    #[test]
+    #[ignore]
+    fn calibrate_mix() {
+        let mut r = Rng(12345);
+        let mut gauss = |m: f64, sd: f64| m + sd * (-2.0 * r.unit().ln()).sqrt() * (6.283185307 * r.unit()).cos();
+        let (mut tot, mut n, mut win1) = (0.0, 0.0, 0.0);
+        for _ in 0..300 {
+            let nw: [f64; 6] = std::array::from_fn(|_| gauss(5.2, 1.3).max(2.0));
+            let lw: [f64; 6] = std::array::from_fn(|_| gauss(5.2, 1.3).max(2.0));
+            let m2: [f64; 6] = std::array::from_fn(|_| gauss(33.0, 8.0).max(10.0));
+            let b2: [f64; 6] = std::array::from_fn(|_| gauss(33.0, 8.0).max(10.0));
+            let a: [f64; 6] = std::array::from_fn(|_| gauss(0.165, 0.02));
+            let o = simulate(&Input::pre_day(nw, lw, m2, b2, a));
+            tot += o.pass_rate;
+            win1 += o.kim_p[0];
+            n += 1.0;
+        }
+        println!("MIX {:?} pass {:.3} nige {:.3}", MIX, tot / n, win1 / n);
     }
 
     #[test]
