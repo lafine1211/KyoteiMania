@@ -78,6 +78,8 @@ struct SimCtx {
     venue: u32,
     rno: u32,
     vname: String,
+    /// このレースのモデルの予想(最終予想の 6 点の元)
+    pred: Option<model::Prediction>,
     sess: sim::Session,
     /// 場面を替えたときの、舟が動く 0.6 秒の始まり。
     from_stage: usize,
@@ -467,6 +469,69 @@ fn add_days(ymd: &str, n: i64) -> String {
 
 /// Wi-Fi をつなぎ直す。NetworkManager の切断と接続を試し、許可がなければ電波の入れ直しを試す。
 /// 成功したかどうかを返す。
+/// 前にWi-Fiをつなぎ直した時刻(番組表の取得と、直前情報の取得で共有する)。
+static LAST_WIFI_RESET: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// 設定が「する」で、前のつなぎ直しから 10 分たっていれば、今回の分として記録して true。
+fn take_wifi_reset_turn() -> bool {
+    if !WIFI_RESET.load(Ordering::SeqCst) {
+        return false;
+    }
+    let Ok(mut last) = LAST_WIFI_RESET.lock() else { return false };
+    if last.map(|t| t.elapsed() >= Duration::from_secs(600)).unwrap_or(true) {
+        *last = Some(Instant::now());
+        true
+    } else {
+        false
+    }
+}
+
+/// 直前情報の取得の係。番組表などの取得(loader)が通信の失敗で長く待たされていても、押した分をすぐ取りに行く。
+/// 通信そのものの失敗で、設定が「する」なら、Wi-Fi をつなぎ直して、もう 1 回だけ取る。
+fn before_worker(store: Arc<Mutex<Store>>) {
+    loop {
+        if STOP.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some((ymd, venue, rno)) = BEFORE_REQ.lock().ok().and_then(|mut g| g.take()) else {
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        };
+        let key = format!("{ymd}-{venue}-{rno}");
+        {
+            let mut st = store.lock().unwrap();
+            let e = st.before.entry(key.clone()).or_default();
+            e.pending = true;
+            e.note = None;
+        }
+        let mut res = before::fetch(&ymd, venue, rno);
+        if res.is_err() && before::take_net_fail() && take_wifi_reset_turn() {
+            if let Ok(mut st) = store.lock() {
+                st.before.entry(key.clone()).or_default().note = Some("Wi-Fiをつなぎ直しています".into());
+            }
+            let ok = reset_wifi();
+            data::NET_FAILS.store(0, Ordering::SeqCst);
+            if ok {
+                res = before::fetch(&ymd, venue, rno);
+                before::take_net_fail();
+            } else {
+                res = Err("Wi-Fiをつなぎ直せませんでした".into());
+            }
+        }
+        let mut st = store.lock().unwrap();
+        let e = st.before.entry(key).or_default();
+        e.pending = false;
+        match res {
+            Ok(b) => {
+                e.info = Some(b);
+                e.at = Some(Instant::now());
+                e.note = None;
+            }
+            Err(m) => e.note = Some(m),
+        }
+    }
+}
+
 fn reset_wifi() -> bool {
     let run = |args: &[&str]| {
         std::process::Command::new("nmcli")
@@ -518,39 +583,13 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
     // The table for one past day, in memory only (never written): the day before it is its last result day.
     let mut past: Option<data::Table> = None;
     let mut table_try: (String, u32, Option<Instant>) = (String::new(), 0, None); // day, tries, last
-    let mut last_wifi_reset: Option<Instant> = None;
     loop {
         if STOP.load(Ordering::SeqCst) {
             return;
         }
-        // 直前情報: 利用者が押したレースの 1 ページだけ。間隔と回数の制限は before::fetch の中
-        if let Some((ymd, venue, rno)) = BEFORE_REQ.lock().ok().and_then(|mut g| g.take()) {
-            let key = format!("{ymd}-{venue}-{rno}");
-            {
-                let mut st = store.lock().unwrap();
-                let e = st.before.entry(key.clone()).or_default();
-                e.pending = true;
-                e.note = None;
-            }
-            let res = before::fetch(&ymd, venue, rno);
-            let mut st = store.lock().unwrap();
-            let e = st.before.entry(key).or_default();
-            e.pending = false;
-            match res {
-                Ok(b) => {
-                    e.info = Some(b);
-                    e.at = Some(Instant::now());
-                }
-                Err(m) => e.note = Some(m),
-            }
-        }
         let manual = refresh.swap(false, Ordering::SeqCst);
         // 通信の失敗が 3 回続いたら(設定が「する」のときだけ)Wi-Fi をつなぎ直す。10 分に 1 回まで
-        if WIFI_RESET.load(Ordering::SeqCst)
-            && data::NET_FAILS.load(Ordering::SeqCst) >= 3
-            && last_wifi_reset.map(|t: Instant| t.elapsed() >= Duration::from_secs(600)).unwrap_or(true)
-        {
-            last_wifi_reset = Some(Instant::now());
+        if data::NET_FAILS.load(Ordering::SeqCst) >= 3 && take_wifi_reset_turn() {
             store.lock().unwrap().message = "Wi-Fiをつなぎ直しています".into();
             let ok = reset_wifi();
             data::NET_FAILS.store(0, Ordering::SeqCst);
@@ -717,7 +756,7 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
             }
         }
         for _ in 0..50 {
-            if refresh.load(Ordering::SeqCst) || RESAVE.load(Ordering::SeqCst) || STOP.load(Ordering::SeqCst) || BEFORE_REQ.lock().map(|g| g.is_some()).unwrap_or(false) {
+            if refresh.load(Ordering::SeqCst) || RESAVE.load(Ordering::SeqCst) || STOP.load(Ordering::SeqCst) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(200));
@@ -1392,7 +1431,7 @@ fn draw_before(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
     let st = store.before.get(&key);
     let Some(info) = st.and_then(|s| s.info.as_ref()) else {
         let msg = match st {
-            Some(s) if s.pending => "取得中…".to_string(),
+            Some(s) if s.pending => s.note.clone().unwrap_or_else(|| "取得中…".to_string()),
             Some(s) => s.note.clone().unwrap_or_else(|| "取得できませんでした".into()),
             None => "取得を待っています".to_string(),
         };
@@ -1473,16 +1512,21 @@ fn draw_sim(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
     let inp = sess.input(d.as_ref());
     let o = sim::simulate(&inp);
     // 場面の見出し(いまの場面を黄色)
-    let tabs = ["スタート", "1M", "2M", "ゴール"];
+    let tabs = ["スタート", "1M", "2M", "ゴール", "予想"];
     let mut x = 3.0;
     for (i, name) in tabs.iter().enumerate() {
         x = t.draw(fb, x, 15.0, name, 12.0, if i == sess.stage { HI } else { DIM }) + 8.0;
     }
-    let what = ["STの棒(線は10〜90%の幅)", "最も多い展開(王冠は先頭)", "向正面の伸び足の順(伸1が最も伸びる)", "1着の確率(線は順位の幅)"][sess.stage];
+    let what = ["STの棒(線は10〜90%の幅)", "最も多い展開(王冠は先頭)", "向正面の伸び足の順(伸1が最も伸びる)", "1着の確率(線は順位の幅)", "最終6点(モデル×展開)"][sess.stage];
     t.draw_right(fb, 318.0, 15.0, what, 11.0, DIM);
+    if sess.stage == 4 {
+        let n = draw_final_six(fb, t, cx.pred.as_ref(), &o);
+        sim_bottom(fb, t, sess, &o, false, Some(n));
+        return;
+    }
     if matches!(sess.stage, 1 | 2) {
         draw_scene(fb, t, &inp, &o, sess);
-        sim_bottom(fb, t, sess, &o, false);
+        sim_bottom(fb, t, sess, &o, false, None);
         return;
     }
     // 水面(スタートとゴールの場面。艇はコースの順に上から並ぶ)
@@ -1514,10 +1558,10 @@ fn draw_sim(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
             rank_x(o.rank[2][i])
         }
     };
-    let moving = sess.stage != cx.from_stage && !matches!(cx.from_stage, 1 | 2) && cx.moved_at.elapsed() < Duration::from_millis(600);
+    let moving = sess.stage != cx.from_stage && matches!(cx.from_stage, 0 | 3) && cx.moved_at.elapsed() < Duration::from_millis(600);
     let k = if moving { cx.moved_at.elapsed().as_secs_f32() / 0.6 } else { 1.0 };
     let ease = k * k * (3.0 - 2.0 * k);
-    let from_stage = if matches!(cx.from_stage, 1 | 2) { sess.stage } else { cx.from_stage };
+    let from_stage = if matches!(cx.from_stage, 0 | 3) { cx.from_stage } else { sess.stage };
     for i in 0..6 {
         let c = inp.course[i];
         let y = top + lane * (c as i32 - 1);
@@ -1564,7 +1608,7 @@ fn draw_sim(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
             t.draw(fb, 1.0, y as f32 + 2.0, &format!("{c}C"), 10.0, INK_HI);
         }
     }
-    sim_bottom(fb, t, sess, &o, moving);
+    sim_bottom(fb, t, sess, &o, moving, None);
 }
 
 /// 紅白のブイ(円すい)。(x, y) は底の中心。
@@ -1733,11 +1777,42 @@ fn draw_piece(fb: &mut Fb, t: &Text, cx: f32, cy: f32, ang: f32, len: f32, wid: 
     t.draw(fb, cx - w / 2.0 - 1.0, cy - 7.0, &n, 10.0, fg);
 }
 
+/// 一致で評価した最終予想の 6 点。モデルの 4 艇の中から、モデルの確率と展開の確率がどちらも高い買い目を選ぶ。
+fn draw_final_six(fb: &mut Fb, t: &Text, pred: Option<&model::Prediction>, o: &sim::Output) -> usize {
+    let Some(p) = pred else {
+        t.draw(fb, 8.0, 60.0, "このレースは番組表を読めなかったため予想がありません", 12.0, FG);
+        return 0;
+    };
+    let six = sim::final_six(&p.four, &p.p, &o.tri);
+    t.draw(fb, 70.0, 30.0, "モデル", 10.0, DIM);
+    t.draw(fb, 128.0, 30.0, "展開", 10.0, DIM);
+    t.draw(fb, 186.0, 30.0, "一致", 10.0, DIM);
+    for (r, (i, mp, sp)) in six.iter().enumerate() {
+        let y = 41 + r as i32 * 15;
+        let c = sim::perms()[*i];
+        for (k, &b) in c.iter().enumerate() {
+            boat_badge(fb, t, 4 + k as i32 * 17, y, b as u32 + 1, 13);
+        }
+        t.draw(fb, 70.0, y as f32 - 1.0, &format!("{:.1}%", mp * 100.0), 12.0, FG);
+        t.draw(fb, 128.0, y as f32 - 1.0, &format!("{:.1}%", sp * 100.0), 12.0, FG);
+        // 一致: 2 つの確率の小さいほう ÷ 大きいほう(1 に近いほど、2 つが同じ見方)
+        let agree = mp.min(*sp) / mp.max(*sp).max(1e-9);
+        let col = if agree >= 0.8 { GREEN } else if agree >= 0.6 { FG } else { ORANGE };
+        t.draw(fb, 186.0, y as f32 - 1.0, &format!("{:.0}%", agree * 100.0), 12.0, col);
+        if p.line.contains(i) {
+            t.draw(fb, 236.0, y as f32 - 1.0, "本線", 11.0, DIM);
+        }
+    }
+    six.iter().filter(|x| p.line.contains(&x.0)).count()
+}
+
 /// 展開シミュレータの下の 1 行と、キーの案内。
-fn sim_bottom(fb: &mut Fb, t: &Text, sess: &sim::Session, o: &sim::Output, moving: bool) {
+fn sim_bottom(fb: &mut Fb, t: &Text, sess: &sim::Session, o: &sim::Output, moving: bool, same_as_line: Option<usize>) {
     let mode = if o.direct { "直前情報" } else { "前日の予想" };
     let edit = if sess.edited() { "・入力あり" } else { "" };
-    let line = if matches!(sess.stage, 1 | 2) {
+    let line = if sess.stage == 4 {
+        format!("想定 {mode}{edit}  モデルの本線と同じ買い目 {}点", same_as_line.unwrap_or(0))
+    } else if matches!(sess.stage, 1 | 2) {
         let mut ks: Vec<usize> = (0..6).filter(|&k| o.kim_p[k] >= 0.005).collect();
         ks.sort_by(|&a, &b| o.kim_p[b].partial_cmp(&o.kim_p[a]).unwrap_or(std::cmp::Ordering::Equal));
         let list: Vec<String> = ks.iter().take(3).map(|&k| format!("{}{:.0}%", sim::KIM[k], o.kim_p[k] * 100.0)).collect();
@@ -1747,7 +1822,10 @@ fn sim_bottom(fb: &mut Fb, t: &Text, sess: &sim::Session, o: &sim::Output, movin
         idx.sort_by(|&a, &b| o.win[b].partial_cmp(&o.win[a]).unwrap_or(std::cmp::Ordering::Equal));
         format!("想定 {mode}{edit}  1着 {}号艇{:.0}% {}号艇{:.0}% {}号艇{:.0}%", idx[0] + 1, o.win[idx[0]] * 100.0, idx[1] + 1, o.win[idx[1]] * 100.0, idx[2] + 1, o.win[idx[2]] * 100.0)
     };
-    t.draw(fb, 2.0, 135.0, &line, 11.0, FG);
+    t.draw(fb, 2.0, if sess.stage == 4 { 131.0 } else { 135.0 }, &line, 11.0, FG);
+    if sess.stage == 4 {
+        t.draw(fb, 2.0, 142.0, "過去1年は的中37%・回収79%で、本線と同程度", 11.0, DIM);
+    }
     if let Some(ty) = &sess.typing {
         footer(fb, t, &format!("{}号艇のST {}  0〜9で打つ F=フライング Enter確定(空なら消す) Esc取消", sess.sel + 1, ty.label()));
     } else {
@@ -2183,10 +2261,10 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "予想のモデルとは別の式で、スタート→1M→2M→".into(),
             "ゴールの並びを出します。進入(F↑X↓)や ST(S)を".into(),
             "入力すると出し直し、なければ平均STから引きます。".into(),
-            "D: 展示のあとの直前情報(展示タイム・チルト・".into(),
-            "風・波)を反映。1M・2Mの展開は推定です。".into(),
-            "1着の当たりやすさは予想のモデルのほうが上で、".into(),
-            "一致しても、レースを選ぶ材料になりません。".into(),
+            "D: 直前情報(展示タイム・チルト・風・波)を反映。".into(),
+            "「予想」: モデルと展開がどちらも高い6点です。".into(),
+            "過去1年は本線と同程度で、上回りません。".into(),
+            "1M・2Mの展開は推定です。".into(),
         ],
         vec![
             "マクロ(G): 条件でレースを絞り込みます".into(),
@@ -2276,6 +2354,8 @@ fn main() {
     {
         let (s, r) = (store.clone(), refresh.clone());
         std::thread::spawn(move || loader(s, r));
+        let s = store.clone();
+        std::thread::spawn(move || before_worker(s));
     }
     let mut app = App {
         screen: Screen::Venues,
@@ -2820,6 +2900,7 @@ fn main() {
                                         venue: it.race.venue,
                                         rno: it.race.rno,
                                         vname: venue_name(it.race.venue).to_string(),
+                                        pred: it.pred.clone(),
                                         sess: sim::Session::new(base),
                                         from_stage: 0,
                                         moved_at: Instant::now() - Duration::from_secs(5),
@@ -2848,13 +2929,13 @@ fn main() {
                 }
                 (Screen::Sim, KEY_LEFT | KEY_Z) => {
                     if let Some(cx) = app.sim.as_mut() {
-                        let n = (cx.sess.stage + 3) % 4;
+                        let n = (cx.sess.stage + 4) % 5;
                         cx.go(n);
                     }
                 }
                 (Screen::Sim, KEY_RIGHT | KEY_C | KEY_TAB) => {
                     if let Some(cx) = app.sim.as_mut() {
-                        let n = (cx.sess.stage + 1) % 4;
+                        let n = (cx.sess.stage + 1) % 5;
                         cx.go(n);
                     }
                 }

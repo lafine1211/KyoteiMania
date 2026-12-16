@@ -6,6 +6,7 @@
 use regex::Regex;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -213,9 +214,21 @@ impl Limiter {
         self.hour.push_back(now);
         Ok(())
     }
+
+    /// 相手に届かなかった取得(通信の失敗)は、取り直しの待ちに数えない。
+    pub fn forget_race(&mut self, key: &str) {
+        self.per_race.remove(key);
+    }
 }
 
 static LIMITER: OnceLock<Mutex<Limiter>> = OnceLock::new();
+
+/// 直前の取得が、通信そのものの失敗で終わったか(取り出すと false に戻す)。
+pub static LAST_NET_FAIL: AtomicBool = AtomicBool::new(false);
+
+pub fn take_net_fail() -> bool {
+    LAST_NET_FAIL.swap(false, Ordering::SeqCst)
+}
 
 /// 制限を確かめて、そのレースのページを取り、読む。
 pub fn fetch(ymd: &str, venue: u32, rno: u32) -> Result<BeforeInfo, String> {
@@ -230,8 +243,19 @@ pub fn fetch(ymd: &str, venue: u32, rno: u32) -> Result<BeforeInfo, String> {
     args.push(url(ymd, venue, rno));
     let out = std::process::Command::new("curl").args(&args).output().map_err(|e| format!("curl: {e}"))?;
     if !out.status.success() {
+        if crate::data::is_net_code(out.status.code()) {
+            // 通信そのものの失敗。サイトには届いていないので、取り直しの待ちは付けない。Wi-Fi のつなぎ直しの数え方にも足す
+            crate::data::NET_FAILS.fetch_add(1, Ordering::SeqCst);
+            LAST_NET_FAIL.store(true, Ordering::SeqCst);
+            if let Some(l) = LIMITER.get() {
+                if let Ok(mut l) = l.lock() {
+                    l.forget_race(&key);
+                }
+            }
+        }
         return Err(crate::data::fetch_error(out.status.code(), &String::from_utf8_lossy(&out.stderr)));
     }
+    crate::data::NET_FAILS.store(0, Ordering::SeqCst);
     parse(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| "直前情報がまだ出ていません".to_string())
 }
 
@@ -358,5 +382,17 @@ mod tests {
         assert_eq!(n, MAX_PER_HOUR);
         // 1 時間たてば、また取れる
         assert!(l.allow(t0 + Duration::from_secs(3700), "z").is_ok());
+    }
+
+    #[test]
+    fn a_failed_connection_does_not_start_the_wait() {
+        let mut l = Limiter::new();
+        let t0 = Instant::now();
+        assert!(l.allow(t0, "a").is_ok());
+        // 通信そのものの失敗は、同じレースの取り直しの待ちに数えない(間隔の 5 秒だけは守る)
+        l.forget_race("a");
+        assert!(l.allow(t0 + MIN_GAP, "a").is_ok());
+        // 成功した取得は、待ちが付く
+        assert!(l.allow(t0 + MIN_GAP * 2, "a").is_err());
     }
 }

@@ -34,13 +34,18 @@ pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("curl: {e}"))?;
     if !out.status.success() {
         // 通信そのものの失敗(名前を引けない、つながらない、時間切れなど)が続いた数。成功すると 0 に戻る
-        if matches!(out.status.code(), Some(6 | 7 | 28 | 35 | 52 | 55 | 56)) {
+        if is_net_code(out.status.code()) {
             NET_FAILS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         return Err(fetch_error(out.status.code(), &String::from_utf8_lossy(&out.stderr)));
     }
     NET_FAILS.store(0, std::sync::atomic::Ordering::SeqCst);
     Ok(out.stdout)
+}
+
+/// curl の終了コードが、通信そのものの失敗(名前を引けない、つながらない、時間切れなど)か。
+pub fn is_net_code(code: Option<i32>) -> bool {
+    matches!(code, Some(6 | 7 | 28 | 35 | 52 | 55 | 56))
 }
 
 /// 続けて通信に失敗した回数(取得に成功すると 0)。

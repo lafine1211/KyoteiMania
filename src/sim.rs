@@ -165,6 +165,8 @@ pub struct Output {
     pub pass_rate: f64,
     /// 直線の伸びの得点(大きいほど伸びる)
     pub straight: [f64; 6],
+    /// 120 通りの 3連単の確率(model::perms() と同じ並び。補正なし)
+    pub tri: Vec<f64>,
     /// 決まり手ごとの割合(KIM の並び)
     pub kim_p: [f64; 6],
     pub scene: Scene,
@@ -198,7 +200,7 @@ impl Rng {
 }
 
 const PERMS: usize = 120;
-fn perms() -> &'static Vec<[usize; 3]> {
+pub fn perms() -> &'static Vec<[usize; 3]> {
     static P: OnceLock<Vec<[usize; 3]>> = OnceLock::new();
     P.get_or_init(|| {
         let mut v = Vec::with_capacity(PERMS);
@@ -276,7 +278,7 @@ pub fn simulate_with(p: &SimParams, inp: &Input, draws: usize) -> Output {
     let (slope, st_ref) = if direct { (p.score.st_slope, p.score.st_ref) } else { (p.score_base.st_slope, p.score_base.st_ref) };
 
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ (inp.course.iter().fold(7u64, |a, &c| a * 7 + c as u64)));
-    let mut out = Output { direct, straight, ..Default::default() };
+    let mut out = Output { direct, straight, tri: vec![0.0; PERMS], ..Default::default() };
     let mut st_samples: [Vec<f64>; 6] = Default::default();
     let perm = perms();
     let mut rank_sum = [[0.0f64; 6]; 3];
@@ -313,8 +315,9 @@ pub fn simulate_with(p: &SimParams, inp: &Input, draws: usize) -> Output {
         let mx = s.iter().cloned().fold(f64::MIN, f64::max);
         let e: Vec<f64> = s.iter().map(|x| (x - mx).exp()).collect();
         let z: f64 = e.iter().sum();
-        for &[a, b, c] in perm.iter() {
+        for (pi, &[a, b, c]) in perm.iter().enumerate() {
             let pr = e[a] / z * e[b] / (z - e[a]) * e[c] / (z - e[a] - e[b]);
+            out.tri[pi] += pr;
             out.win[a] += pr;
             out.top3[a] += pr;
             out.top3[b] += pr;
@@ -350,6 +353,7 @@ pub fn simulate_with(p: &SimParams, inp: &Input, draws: usize) -> Output {
         }
     }
     let n = draws as f64;
+    out.tri.iter_mut().for_each(|x| *x /= n);
     for i in 0..6 {
         out.win[i] /= n;
         out.top3[i] /= n;
@@ -439,6 +443,20 @@ pub fn simulate_with(p: &SimParams, inp: &Input, draws: usize) -> Output {
     let kim = (0..6).max_by(|&a, &b| r[a].partial_cmp(&r[b]).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0);
     out.scene = Scene { leader: bl, winner: bw, kim, prob: weight[bl][bw], order1m: sorted(0), order2m: sorted(1) };
     out
+}
+
+/// 一致で評価した最終予想の 6 点: モデルの 4 艇の中の 24 通りから、モデルの確率と展開の確率の幾何平均が大きい 6 点。
+/// (どちらかが低いと下がる = 両方が高い買い目が上に来る)。戻りは (3連単の番号の並び、モデルの確率、展開の確率)。
+pub fn final_six(four: &[usize], model_p: &[f64], sim_p: &[f64]) -> Vec<(usize, f64, f64)> {
+    let mut v: Vec<(usize, f64, f64)> = Vec::new();
+    for (i, c) in perms().iter().enumerate() {
+        if c.iter().all(|j| four.contains(j)) {
+            v.push((i, model_p[i], sim_p[i]));
+        }
+    }
+    v.sort_by(|a, b| (b.1 * b.2).sqrt().partial_cmp(&(a.1 * a.2).sqrt()).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+    v.truncate(6);
+    v
 }
 
 /// 展示のあとの情報(直前情報のページから)。
@@ -617,6 +635,22 @@ mod tests {
             n += 1.0;
         }
         println!("MIX {:?} pass {:.3} nige {:.3}", MIX, tot / n, win1 / n);
+    }
+
+    #[test]
+    fn final_six_needs_both() {
+        let o = simulate(&even());
+        let sum: f64 = o.tri.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-9);
+        let four = [0usize, 1, 2, 3];
+        let six = final_six(&four, &o.tri, &o.tri);
+        assert_eq!(six.len(), 6);
+        assert!(six.iter().all(|(i, _, _)| perms()[*i].iter().all(|j| four.contains(j))));
+        // モデルが 0 の買い目は、展開が高くても上に来ない
+        let mut m = o.tri.clone();
+        let top = final_six(&four, &o.tri, &o.tri)[0].0;
+        m[top] = 0.0;
+        assert!(final_six(&four, &m, &o.tri).iter().all(|x| x.0 != top));
     }
 
     #[test]
