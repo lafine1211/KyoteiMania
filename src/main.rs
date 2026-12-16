@@ -1801,15 +1801,19 @@ fn draw_piece(fb: &mut Fb, t: &Text, cx: f32, cy: f32, ang: f32, len: f32, wid: 
 }
 
 /// 一致で評価した最終予想の 6 点。モデルの 4 艇の中から、モデルの確率と展開の確率がどちらも高い買い目を選ぶ。
-fn draw_final_six(fb: &mut Fb, t: &Text, pred: Option<&model::Prediction>, o: &sim::Output) -> (usize, u8) {
+fn draw_final_six(fb: &mut Fb, t: &Text, pred: Option<&model::Prediction>, o: &sim::Output) -> (usize, u8, bool) {
     let Some(p) = pred else {
         t.draw(fb, 8.0, 60.0, "このレースは番組表を読めなかったため予想がありません", 12.0, FG);
-        return (0, 0);
+        return (0, 0, false);
     };
     let six = sim::final_six(&p.four, &p.p, &o.tri);
     t.draw(fb, 70.0, 30.0, "モデル", 10.0, DIM);
     t.draw(fb, 128.0, 30.0, "展開", 10.0, DIM);
     t.draw(fb, 186.0, 30.0, "一致率", 10.0, DIM);
+    // 黄色★のレース: 一覧と同じ基準(モデルの 4 艇が新旧 2 つの重みで同じで、順位の入れ替わりが大きい)。展開との一致は条件にしない
+    if p.b1 {
+        t.draw(fb, 240.0, 29.0, "黄色★のレース", 11.0, HI);
+    }
     for (r, (i, mp, sp)) in six.iter().enumerate() {
         let y = 41 + r as i32 * 15;
         let c = sim::perms()[*i];
@@ -1829,18 +1833,18 @@ fn draw_final_six(fb: &mut Fb, t: &Text, pred: Option<&model::Prediction>, o: &s
     // 総合評価: 6 点が当たる見込みを、モデルと展開の平均で見て、本線の★と同じ区切りで 5 段階にする
     let avg = six.iter().map(|x| x.1 + x.2).sum::<f64>() / 2.0;
     let star = 1 + model::params().cuts.iter().filter(|&&c| c <= avg).count() as u8;
-    (six.iter().filter(|x| p.line.contains(&x.0)).count(), star)
+    (six.iter().filter(|x| p.line.contains(&x.0)).count(), star, p.b1)
 }
 
 /// 総合評価の★ごとの、過去 1 年の的中率(%)。検証: 54,467 レース、モデルの 4 艇の中から選んだ 6 点。
 const FINAL_STAR_HIT: [u32; 5] = [24, 34, 41, 47, 56];
 
 /// 展開シミュレータの下の 1 行と、キーの案内。
-fn sim_bottom(fb: &mut Fb, t: &Text, sess: &sim::Session, o: &sim::Output, moving: bool, final6: Option<(usize, u8)>) {
+fn sim_bottom(fb: &mut Fb, t: &Text, sess: &sim::Session, o: &sim::Output, moving: bool, final6: Option<(usize, u8, bool)>) {
     let mode = if o.direct { "直前情報" } else { "前日の予想" };
     let edit = if sess.edited() { "・入力あり" } else { "" };
     let line = if sess.stage == 4 {
-        let (_, star) = final6.unwrap_or((0, 0));
+        let (_, star, _) = final6.unwrap_or((0, 0, false));
         if star == 0 {
             String::new()
         } else {
@@ -1858,8 +1862,9 @@ fn sim_bottom(fb: &mut Fb, t: &Text, sess: &sim::Session, o: &sim::Output, movin
     };
     t.draw(fb, 2.0, if sess.stage == 4 { 131.0 } else { 135.0 }, &line, 11.0, FG);
     if sess.stage == 4 {
-        let n = final6.map(|x| x.0).unwrap_or(0);
-        t.draw(fb, 2.0, 142.0, &format!("本線と同じ{n}点。回収率79%は本線と同程度"), 11.0, DIM);
+        let (n, _, yellow) = final6.unwrap_or((0, 0, false));
+        let note = if yellow { "黄色★: 過去1年の6点は的中33%・回収85%(検証中)".to_string() } else { format!("本線と同じ{n}点。回収率79%は本線と同程度") };
+        t.draw(fb, 2.0, 142.0, &note, 11.0, if yellow { HI } else { DIM });
     }
     if let Some(ty) = &sess.typing {
         footer(fb, t, &format!("{}号艇のST {}  0〜9で打つ F=フライング Enter確定(空なら消す) Esc取消", sess.sel + 1, ty.label()));
@@ -2261,6 +2266,7 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "学習に使っていない1年のボックスの回収率は、".into(),
             "黄色が約79%、それ以外が約73%でした。".into(),
             "どちらも100%には届かず、検証中です。".into(),
+            "展開ボードの「予想」にも、同じ基準で出します。".into(),
         ],
         vec![
             "日付の横の ↑".into(),
