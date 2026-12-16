@@ -24,7 +24,7 @@ pub fn fan_for(ymd: &str) -> String {
 }
 
 /// User-Agent sent with every download (a common desktop Firefox).
-const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux aarch64; rv:146.0) Gecko/20100101 Firefox/146.0";
+pub const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux aarch64; rv:146.0) Gecko/20100101 Firefox/146.0";
 
 /// Download with the system curl (installed on CardputerZero). Up to 8 MB, 45 s (the site can take 10 s to answer).
 pub fn fetch(url: &str) -> Result<Vec<u8>, String> {

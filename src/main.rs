@@ -4,6 +4,8 @@
 //! prediction locally; nothing official is redistributed. No betting function.
 
 mod anthy;
+mod before;
+mod sim;
 mod data;
 mod macros;
 mod model;
@@ -35,6 +37,8 @@ struct Item {
     /// その日の的中の目安の水準(全レース、黄色の★のレース)。マクロの条件に使う。
     day_level: Option<model::Level>,
     yellow_level: Option<model::Level>,
+    /// 各艇の平均 ST(期別成績。なければ 0.165)。展開シミュレータの入力。
+    avg_st: [f64; 6],
 }
 
 #[derive(Default)]
@@ -55,7 +59,41 @@ struct Store {
     message: String,
     tries: HashMap<String, (u32, Option<Instant>)>, // ymd -> (failures today, last try)
     view: String,                                   // the day on screen (YYYYMMDD), set by the screen
+    before: HashMap<String, BeforeState>,           // 直前情報(レースのキー → 取得の状態)
 }
+
+/// あるレースの直前情報の取得の状態。取り直しが断られたときは、前に取れた内容を残して、断りの文だけを変える。
+#[derive(Default)]
+struct BeforeState {
+    info: Option<before::BeforeInfo>,
+    at: Option<Instant>,
+    pending: bool,
+    note: Option<String>,
+}
+
+/// 展開シミュレータの画面: 見ているレースと、その入力・表示の状態。
+struct SimCtx {
+    key: String, // 直前情報のキー(日付-場-レース)
+    ymd: String,
+    venue: u32,
+    rno: u32,
+    vname: String,
+    sess: sim::Session,
+    /// 場面を替えたときの、舟が動く 0.6 秒の始まり。
+    from_stage: usize,
+    moved_at: Instant,
+}
+
+impl SimCtx {
+    fn go(&mut self, stage: usize) {
+        self.from_stage = self.sess.stage;
+        self.moved_at = Instant::now();
+        self.sess.stage = stage;
+    }
+}
+
+/// 直前情報を取る依頼(日付、場、レース番号)。画面のキーが入れ、取得の側(loader)が 1 件ずつ取る。
+static BEFORE_REQ: Mutex<Option<(String, u32, u32)>> = Mutex::new(None);
 
 /// How far back the days can be opened: a week before today.
 const PAST_DAYS: i64 = 7;
@@ -240,7 +278,8 @@ fn build_day(ymd: &str, prog_lzh: &[u8], fan: &HashMap<u32, Racer>, table: Optio
             let x_b1 = (b1_fixed != fixed && model::rclass_differs(&race.name)).then(|| model::features(&race, fan, ymd, table, b1_fixed)).flatten();
             let pred = model::features(&race, fan, ymd, table, fixed).map(|x| model::predict(pr, perms, &x, x_b1.as_ref()));
             let grade = table.map(|t| t.grade(ymd, race.venue).to_string()).unwrap_or_else(|| "Ippan".into());
-            Item { race, pred, grade, day_level: None, yellow_level: None }
+            let avg_st = std::array::from_fn(|j| race.boats.get(j).and_then(|b| b.as_ref()).and_then(|b| fan.get(&b.toban)).and_then(|q| q.avg_st).unwrap_or(0.165));
+            Item { race, pred, grade, day_level: None, yellow_level: None, avg_st }
         })
         .collect();
     let mut items: Vec<Item> = items;
@@ -484,6 +523,27 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
         if STOP.load(Ordering::SeqCst) {
             return;
         }
+        // 直前情報: 利用者が押したレースの 1 ページだけ。間隔と回数の制限は before::fetch の中
+        if let Some((ymd, venue, rno)) = BEFORE_REQ.lock().ok().and_then(|mut g| g.take()) {
+            let key = format!("{ymd}-{venue}-{rno}");
+            {
+                let mut st = store.lock().unwrap();
+                let e = st.before.entry(key.clone()).or_default();
+                e.pending = true;
+                e.note = None;
+            }
+            let res = before::fetch(&ymd, venue, rno);
+            let mut st = store.lock().unwrap();
+            let e = st.before.entry(key).or_default();
+            e.pending = false;
+            match res {
+                Ok(b) => {
+                    e.info = Some(b);
+                    e.at = Some(Instant::now());
+                }
+                Err(m) => e.note = Some(m),
+            }
+        }
         let manual = refresh.swap(false, Ordering::SeqCst);
         // 通信の失敗が 3 回続いたら(設定が「する」のときだけ)Wi-Fi をつなぎ直す。10 分に 1 回まで
         if WIFI_RESET.load(Ordering::SeqCst)
@@ -657,7 +717,7 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
             }
         }
         for _ in 0..50 {
-            if refresh.load(Ordering::SeqCst) || RESAVE.load(Ordering::SeqCst) || STOP.load(Ordering::SeqCst) {
+            if refresh.load(Ordering::SeqCst) || RESAVE.load(Ordering::SeqCst) || STOP.load(Ordering::SeqCst) || BEFORE_REQ.lock().map(|g| g.is_some()).unwrap_or(false) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(200));
@@ -672,6 +732,8 @@ enum Screen {
     Venues,
     Races,
     Detail,
+    Before,
+    Sim,
     Help,
     Settings,
     Macro,
@@ -696,6 +758,10 @@ struct App {
     marks: HashSet<String>,
     alerted: HashSet<(String, u8)>,
     banner: Option<(String, Instant)>,
+    /// 直前情報の画面に出すレース: (日付、場の番号、レース番号、場の名前)。
+    before_race: Option<(String, u32, u32, String)>,
+    /// 展開シミュレータの画面の状態。
+    sim: Option<SimCtx>,
     muted: bool,
     vol: usize,
     status: Status,
@@ -1043,6 +1109,14 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
         draw_macro(fb, t, app, store, perms, &ymd);
         return;
     }
+    if app.screen == Screen::Before {
+        draw_before(fb, t, app, store);
+        return;
+    }
+    if app.screen == Screen::Sim {
+        draw_sim(fb, t, app, store);
+        return;
+    }
     let Some(day) = store.days.get(&ymd) else {
         header(fb, t, app, &format!("KyoteiMania {dlabel}"));
         let msg = if !store.message.is_empty() {
@@ -1238,7 +1312,7 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                 draw_detail(fb, t, app, &ymd, it, res, sod, pr, perms, venue_name(it.race.venue));
             }
         }
-        Screen::Help | Screen::Settings | Screen::Macro | Screen::MacroLoad | Screen::MacroShare => {}
+        Screen::Help | Screen::Settings | Screen::Macro | Screen::MacroLoad | Screen::MacroShare | Screen::Before | Screen::Sim => {}
     }
     if let Some((msg, at)) = &app.banner {
         if at.elapsed() < Duration::from_secs(10) {
@@ -1301,6 +1375,191 @@ fn result_mark(perms: &[[usize; 3]], p: Option<&Prediction>, r: &data::RaceResul
         (format!("{txt} ○{}円", r.yen), GREEN)
     } else {
         (format!("{txt} ×"), DIM)
+    }
+}
+
+/// 直前情報の画面: 艇ごとの 展示タイム・チルト・体重・スタート展示(並びと ST)・部品交換と、水面気象。
+fn draw_before(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
+    let Some((ymd, venue, rno, vname)) = app.before_race.as_ref() else { return };
+    header(fb, t, app, &format!("直前情報 {vname} {rno}R"));
+    let key = format!("{ymd}-{venue}-{rno}");
+    let st = store.before.get(&key);
+    let Some(info) = st.and_then(|s| s.info.as_ref()) else {
+        let msg = match st {
+            Some(s) if s.pending => "取得中…".to_string(),
+            Some(s) => s.note.clone().unwrap_or_else(|| "取得できませんでした".into()),
+            None => "取得を待っています".to_string(),
+        };
+        t.draw(fb, 8.0, 56.0, &msg, 14.0, FG);
+        footer(fb, t, "R 取り直し  Esc 戻る");
+        return;
+    };
+    // 見出し
+    let h = 12.0;
+    for (x, s) in [(24.0, "展示"), (62.0, "チルト"), (104.0, "体重"), (146.0, "進入"), (186.0, "ST"), (222.0, "部品交換")] {
+        t.draw(fb, x, 17.0, s, h, DIM);
+    }
+    for (i, b) in info.boats.iter().enumerate().take(6) {
+        let y = 30 + i as i32 * 15;
+        boat_badge(fb, t, 2, y, b.frame as u32, 13);
+        let yf = y as f32 - 1.0;
+        let f1 = |v: Option<f64>, d: usize| v.map(|x| format!("{x:.d$}")).unwrap_or_else(|| "-".into());
+        t.draw(fb, 24.0, yf, &f1(b.et, 2), 12.0, FG);
+        t.draw(fb, 62.0, yf, &f1(b.tilt, 1), 12.0, FG);
+        t.draw(fb, 104.0, yf, &f1(b.weight, 1), 12.0, FG);
+        // スタート展示: この艇が、展示で何番目に並んだか(コース)と、ST
+        if let Some(se) = info.start_exh.iter().find(|x| x.boat == b.frame) {
+            t.draw(fb, 150.0, yf, &se.course.to_string(), 12.0, if se.course == b.frame { FG } else { HI });
+            let st = match (se.flag, se.st) {
+                (Some(f), Some(v)) => format!("{f}.{:02.0}", v.abs() * 100.0),
+                (None, Some(v)) => format!(".{:02.0}", v * 100.0),
+                _ => "-".into(),
+            };
+            t.draw(fb, 186.0, yf, &st, 12.0, if se.flag.is_some() { RED } else { FG });
+        }
+        let parts = b.parts.join(",");
+        t.draw(fb, 222.0, yf, &parts.chars().take(8).collect::<String>(), 11.0, if parts.is_empty() { DIM } else { HI });
+    }
+    // 水面気象
+    let w = &info.weather;
+    let f = |v: Option<f64>, u: &str| v.map(|x| format!("{x:.0}{u}")).unwrap_or_else(|| "-".into());
+    let wline = format!("{} 風{} 波{} 気温{}", w.weather.as_deref().unwrap_or("-"), f(w.wind, "m"), f(w.wave, "cm"), f(w.air_temp, "℃"));
+    t.draw(fb, 4.0, 124.0, &wline, 12.0, FG);
+    let age = st.and_then(|s| s.at).map(|a| a.elapsed().as_secs() / 60);
+    let note = st.and_then(|s| s.note.clone());
+    let foot = match (note, age) {
+        (Some(n), _) => n,
+        (None, Some(m)) => format!("{}分前に取得  R 取り直し  Esc 戻る", m),
+        _ => "R 取り直し  Esc 戻る".into(),
+    };
+    footer(fb, t, &foot);
+}
+
+/// 取れている直前情報から、シミュレータの入力にする分を作る。
+fn direct_of(store: &Store, key: &str) -> Option<sim::Direct> {
+    let info = store.before.get(key)?.info.as_ref()?;
+    let mut d = sim::Direct { wind: info.weather.wind, wave: info.weather.wave, ..Default::default() };
+    for b in info.boats.iter().filter(|b| (1..=6).contains(&b.frame)) {
+        d.et[b.frame as usize - 1] = b.et;
+        d.tilt[b.frame as usize - 1] = b.tilt;
+    }
+    let mut c = [0usize; 6];
+    for x in &info.start_exh {
+        if (1..=6).contains(&x.boat) && (1..=6).contains(&x.course) {
+            c[x.boat as usize - 1] = x.course as usize;
+        }
+    }
+    let mut sorted = c;
+    sorted.sort();
+    if sorted == [1, 2, 3, 4, 5, 6] {
+        d.course = Some(c);
+    }
+    Some(d)
+}
+
+#[allow(clippy::needless_range_loop)]
+/// 展開シミュレータ。スタート(STの棒)→ 1M → 2M → ゴールの 4 つの場面を、水面の上に並べる。
+fn draw_sim(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
+    let Some(cx) = app.sim.as_ref() else { return };
+    header(fb, t, app, &format!("展開 {} {}R", cx.vname, cx.rno));
+    let sess = &cx.sess;
+    let d = direct_of(store, &cx.key);
+    let inp = sess.input(d.as_ref());
+    let o = sim::simulate(&inp);
+    // 場面の見出し(いまの場面を黄色)
+    let tabs = ["スタート", "1M", "2M", "ゴール"];
+    let mut x = 3.0;
+    for (i, name) in tabs.iter().enumerate() {
+        x = t.draw(fb, x, 15.0, name, 12.0, if i == sess.stage { HI } else { DIM }) + 8.0;
+    }
+    let what = ["STの棒(灰の線は10〜90%の幅)", "1Mで先頭になる確率", "2Mの平均順位", "1着になる確率"][sess.stage];
+    t.draw_right(fb, 318.0, 15.0, what, 11.0, DIM);
+    // 水面
+    let (top, lane) = (30, 17);
+    fb.rect(0, top, 320, lane * 6, rgb(8, 30, 52));
+    for l in 1..6 {
+        fb.rect(0, top + lane * l, 320, 1, rgb(20, 52, 84));
+    }
+    let line_x = 236.0_f32;
+    if sess.stage == 0 {
+        fb.rect(line_x as i32, top, 2, lane * 6, FG);
+    }
+    let orders: [[usize; 6]; 3] = [o.order(0), o.order(1), o.order(2)];
+    // 場面ごとの舟の位置(左端の x)
+    let x_at = |stage: usize, i: usize| -> f32 {
+        if stage == 0 {
+            (line_x - 340.0 * o.st[i] as f32).clamp(16.0, 300.0) - 7.0
+        } else {
+            270.0 - orders[stage - 1].iter().position(|&b| b == i).unwrap_or(0) as f32 * 44.0
+        }
+    };
+    let moving = sess.stage != cx.from_stage && cx.moved_at.elapsed() < Duration::from_millis(600);
+    let k = if moving { cx.moved_at.elapsed().as_secs_f32() / 0.6 } else { 1.0 };
+    let ease = k * k * (3.0 - 2.0 * k);
+    for i in 0..6 {
+        let c = inp.course[i];
+        let y = top + lane * (c as i32 - 1);
+        let (bg, _) = BOAT[i];
+        let typed = inp.st[i].is_some();
+        let target = x_at(sess.stage, i);
+        let px = if moving { x_at(cx.from_stage, i) + (target - x_at(cx.from_stage, i)) * ease } else { target };
+        let mut label = String::new();
+        let mut lcol = FG;
+        if !moving {
+            if sess.stage == 0 {
+                let st = o.st[i];
+                let bx0 = px + 7.0;
+                if st >= 0.0 {
+                    fb.rect(bx0 as i32, y + 7, (line_x - bx0) as i32, 3, bg);
+                } else {
+                    fb.rect(line_x as i32, y + 7, (bx0 - line_x) as i32, 3, RED);
+                }
+                if !typed {
+                    let (lo, hi) = ((line_x - 340.0 * o.st_hi[i] as f32).clamp(16.0, 300.0), (line_x - 340.0 * o.st_lo[i] as f32).clamp(16.0, 300.0));
+                    fb.rect(lo as i32, y + 14, (hi - lo).max(1.0) as i32, 1, STAR);
+                }
+                label = if st < 0.0 { format!("F.{:02.0}", -st * 100.0) } else { format!(".{:02.0}", st * 100.0) };
+                lcol = if st < 0.0 { RED } else if typed { HI } else { DIM };
+            } else {
+                let pos = orders[sess.stage - 1].iter().position(|&b| b == i).unwrap_or(0);
+                label = match sess.stage {
+                    1 => format!("{:.0}%", o.lead1m[i] * 100.0),
+                    2 => format!("{:.1}位", o.rank[1][i]),
+                    _ => format!("{:.0}%", o.win[i] * 100.0),
+                };
+                fb.rect(px as i32 + 14, y + 7, (294.0 - px - 14.0).max(0.0) as i32 - 24, 1, rgb(20, 52, 84));
+                lcol = if pos == 0 { HI } else { FG };
+            }
+        }
+        let bx = px as i32;
+        boat_badge(fb, t, bx, y + 2, (i + 1) as u32, 13);
+        if i == sess.sel {
+            for (rx, ry, rw, rh) in [(bx - 2, y + 1, 17, 1), (bx - 2, y + 16, 17, 1), (bx - 2, y + 1, 1, 16), (bx + 14, y + 1, 1, 16)] {
+                fb.rect(rx, ry, rw, rh, HI);
+            }
+        }
+        if !label.is_empty() {
+            let lx = if sess.stage == 0 { line_x + 6.0 } else { px + 18.0 };
+            t.draw(fb, lx, y as f32 + 2.0, &label, 11.0, lcol);
+        }
+        if sess.stage == 0 && !moving && c != i + 1 {
+            t.draw(fb, 1.0, y as f32 + 2.0, &format!("{c}C"), 10.0, HI);
+        }
+    }
+    // 下の 1 行: 条件と、1着の見込み
+    let mode = if o.direct { "直前情報" } else { "前日の予想" };
+    let edit = if sess.edited() { "・入力あり" } else { "" };
+    let mut idx = [0usize, 1, 2, 3, 4, 5];
+    idx.sort_by(|&a, &b| o.win[b].partial_cmp(&o.win[a]).unwrap_or(std::cmp::Ordering::Equal));
+    let line = format!("想定 {mode}{edit}  1着 {}号艇{:.0}% {}号艇{:.0}% {}号艇{:.0}%", idx[0] + 1, o.win[idx[0]] * 100.0, idx[1] + 1, o.win[idx[1]] * 100.0, idx[2] + 1, o.win[idx[2]] * 100.0);
+    t.draw(fb, 2.0, 135.0, &line, 11.0, FG);
+    if let Some(ty) = &sess.typing {
+        footer(fb, t, &format!("{}号艇のST {}  0〜9で打つ F=フライング Enter確定(空なら消す) Esc取消", sess.sel + 1, ty.label()));
+    } else {
+        footer(fb, t, "1-6艇 F↑X↓進入 S ST入力 Tab場面 D直前情報 R戻す Esc戻る");
+    }
+    if moving {
+        FOOT_SCROLL.store(true, Ordering::Relaxed); // 舟が動いている間は、細かく描き直す
     }
 }
 
@@ -1381,7 +1640,7 @@ fn draw_detail(fb: &mut Fb, t: &Text, app: &App, ymd: &str, it: &Item, res: Opti
         "欠場の艇を除いて予想し直しました(★は目安)".to_string()
     };
     t.draw(fb, 2.0, 124.0, &format!("{}  {}", r.name, note), 11.0, DIM);
-    footer(fb, t, "B本線/ボックス S締切通知 Z←C→前後 Esc戻る H説明");
+    footer(fb, t, "B本線/ボックス E展開 I直前情報 S締切通知 Z←C→前後 Esc戻る H説明");
 }
 
 fn draw_settings(fb: &mut Fb, t: &Text, app: &App) {
@@ -1653,7 +1912,7 @@ fn draw_name_input(fb: &mut Fb, t: &Text, ni: &name_input::NameInput) {
 }
 
 /// 説明の画面のページ数(draw_help の pages と同じ数にする)。
-const HELP_PAGES: usize = 9;
+const HELP_PAGES: usize = 10;
 
 fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
     header(fb, t, app, "説明");
@@ -1723,6 +1982,16 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "S: 締切の5分前と3分前に、音と表示で知らせる".into(),
             "1〜6: 欠場の艇を入れて、予想し直す".into(),
             "M: 音  V: 音量  R: 取り直し  P: 設定".into(),
+        ],
+        vec![
+            "展開シミュレータ(詳細で E。I は直前情報)".into(),
+            "予想のモデルとは別の式で、スタート→1M→2M→".into(),
+            "ゴールの並びを出します。進入(F↑X↓)や ST(S)を".into(),
+            "入力すると出し直し、なければ平均STから引きます。".into(),
+            "D: 展示のあとの直前情報(展示タイム・チルト・".into(),
+            "風・波)を反映。1M・2Mの並びは推定です。".into(),
+            "1着の当たりやすさは予想のモデルのほうが上で、".into(),
+            "一致しても、レースを選ぶ材料になりません。".into(),
         ],
         vec![
             "マクロ(G): 条件でレースを絞り込みます".into(),
@@ -1824,6 +2093,7 @@ fn main() {
         marks: HashSet::new(),
         alerted: HashSet::new(),
         banner: None,
+        before_race: None, sim: None,
         muted: false,
         vol: 1,
         status: read_status(),
@@ -1955,6 +2225,30 @@ fn main() {
                 }
                 continue;
             }
+            if app.screen == Screen::Sim && app.sim.as_ref().is_some_and(|c| c.sess.typing.is_some()) {
+                // スタートのタイミングを数字で打ち込んでいる間
+                if let Some(cx) = app.sim.as_mut() {
+                    match k {
+                        2..=10 => cx.sess.type_digit(k as u32 - 1),
+                        KEY_0 => cx.sess.type_digit(0),
+                        KEY_F => cx.sess.toggle_flying(),
+                        KEY_ENTER => cx.sess.confirm_typing(),
+                        KEY_ESC => cx.sess.typing = None,
+                        KEY_BACKSPACE => {
+                            if let Some(t) = cx.sess.typing.as_mut() {
+                                if t.digits.pop().is_none() {
+                                    cx.sess.typing = None;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if cx.sess.typing.as_ref().is_some_and(|t| t.digits.len() >= 2) {
+                        cx.sess.confirm_typing();
+                    }
+                }
+                continue;
+            }
             match (app.screen, k) {
                 (_, KEY_Q) => STOP.store(true, Ordering::SeqCst),
                 (_, KEY_M) => app.muted = !app.muted,
@@ -1964,7 +2258,7 @@ fn main() {
                         play(5, VOLUMES[app.vol]);
                     }
                 }
-                (_, KEY_R) => refresh.store(true, Ordering::SeqCst),
+                (sc, KEY_R) if sc != Screen::Before && sc != Screen::Sim => refresh.store(true, Ordering::SeqCst),
                 (Screen::Help, KEY_ESC | KEY_BACKSPACE | KEY_H) => app.screen = app.back,
                 (Screen::Help, KEY_LEFT | KEY_Z) => app.help_page = app.help_page.saturating_sub(1),
                 (Screen::Help, KEY_RIGHT | KEY_C) => app.help_page = (app.help_page + 1).min(HELP_PAGES - 1),
@@ -2288,6 +2582,126 @@ fn main() {
                 (Screen::Detail, KEY_LEFT | KEY_Z | KEY_UP | KEY_F) => app.race_sel = app.race_sel.saturating_sub(1),
                 (Screen::Detail, KEY_RIGHT | KEY_C | KEY_DOWN | KEY_X) => app.race_sel += 1,
                 (Screen::Detail, KEY_B) => app.show_box = !app.show_box,
+                (Screen::Detail, KEY_I) => {
+                    // 直前情報(展示のあとのページ)。今日のレースだけ。取るのは、押したレースの 1 ページ
+                    if app.day_ofs != 0 {
+                        app.banner = Some(("直前情報は、今日のレースだけ取れます".into(), Instant::now()));
+                    } else {
+                        let st = store.lock().unwrap();
+                        if let Some(day) = st.days.get(&ymd) {
+                            let vs = venues_of(day);
+                            if let Some(v) = vs.get(app.venue_sel) {
+                                let its = race_list_m(day, app.by_time, from_now(&app, jst_now().1), app.only_b1, Some(*v), mac_filter(&app, &perms));
+                                if let Some(it) = its.get(app.race_sel) {
+                                    let key = format!("{ymd}-{}-{}", it.race.venue, it.race.rno);
+                                    let again = st.before.get(&key).is_some_and(|s| s.info.is_some() || s.pending);
+                                    app.before_race = Some((ymd.clone(), it.race.venue, it.race.rno, venue_name(it.race.venue).to_string()));
+                                    app.screen = Screen::Before;
+                                    if !again {
+                                        if let Ok(mut g) = BEFORE_REQ.lock() {
+                                            *g = Some((ymd.clone(), it.race.venue, it.race.rno));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                (Screen::Detail, KEY_E) => {
+                    // 展開シミュレータ(前日の予想の入力は、番組表と期別成績だけ。直前情報は、取れていれば使う)
+                    let st = store.lock().unwrap();
+                    if let Some(day) = st.days.get(&ymd) {
+                        let vs = venues_of(day);
+                        if let Some(v) = vs.get(app.venue_sel) {
+                            let its = race_list_m(day, app.by_time, from_now(&app, jst_now().1), app.only_b1, Some(*v), mac_filter(&app, &perms));
+                            if let Some(it) = its.get(app.race_sel) {
+                                if it.race.complete() {
+                                    let b: Vec<&data::Boat> = it.race.boats.iter().flatten().collect();
+                                    let arr = |f: &dyn Fn(&data::Boat) -> f64| -> [f64; 6] { std::array::from_fn(|j| f(b[j])) };
+                                    let base = sim::Input::pre_day(arr(&|x| x.nw), arr(&|x| x.lw), arr(&|x| x.motor2), arr(&|x| x.boat2), it.avg_st);
+                                    app.sim = Some(SimCtx {
+                                        key: format!("{ymd}-{}-{}", it.race.venue, it.race.rno),
+                                        ymd: ymd.clone(),
+                                        venue: it.race.venue,
+                                        rno: it.race.rno,
+                                        vname: venue_name(it.race.venue).to_string(),
+                                        sess: sim::Session::new(base),
+                                        from_stage: 0,
+                                        moved_at: Instant::now() - Duration::from_secs(5),
+                                    });
+                                    app.screen = Screen::Sim;
+                                } else {
+                                    app.banner = Some(("このレースは番組表を読めなかったため、展開を出せません".into(), Instant::now()));
+                                }
+                            }
+                        }
+                    }
+                }
+                (Screen::Sim, KEY_ESC | KEY_BACKSPACE) => app.screen = Screen::Detail,
+                (Screen::Sim, 2..=7) => {
+                    if let Some(cx) = app.sim.as_mut() {
+                        cx.sess.sel = (k - 2) as usize;
+                    }
+                }
+                (Screen::Sim, KEY_UP | KEY_F | KEY_DOWN | KEY_X) => {
+                    let delta = if matches!(k, KEY_UP | KEY_F) { -1 } else { 1 };
+                    let st = store.lock().unwrap();
+                    if let Some(cx) = app.sim.as_mut() {
+                        let d = direct_of(&st, &cx.key);
+                        cx.sess.move_course(delta, d.as_ref());
+                    }
+                }
+                (Screen::Sim, KEY_LEFT | KEY_Z) => {
+                    if let Some(cx) = app.sim.as_mut() {
+                        let n = (cx.sess.stage + 3) % 4;
+                        cx.go(n);
+                    }
+                }
+                (Screen::Sim, KEY_RIGHT | KEY_C | KEY_TAB) => {
+                    if let Some(cx) = app.sim.as_mut() {
+                        let n = (cx.sess.stage + 1) % 4;
+                        cx.go(n);
+                    }
+                }
+                (Screen::Sim, KEY_S | KEY_ENTER) => {
+                    if let Some(cx) = app.sim.as_mut() {
+                        cx.sess.start_typing();
+                    }
+                }
+                (Screen::Sim, KEY_R) => {
+                    if let Some(cx) = app.sim.as_mut() {
+                        cx.sess.reset();
+                    }
+                }
+                (Screen::Sim, KEY_D) => {
+                    // 直前情報を使う/使わない。まだ取っていなければ、取る(今日のレースだけ)
+                    let st = store.lock().unwrap();
+                    if let Some(cx) = app.sim.as_mut() {
+                        let have = st.before.get(&cx.key).is_some_and(|b| b.info.is_some());
+                        if have {
+                            cx.sess.use_direct = !cx.sess.use_direct;
+                        } else if app.day_ofs != 0 {
+                            app.banner = Some(("直前情報は、今日のレースだけ取れます".into(), Instant::now()));
+                        } else {
+                            cx.sess.use_direct = true;
+                            let pending = st.before.get(&cx.key).is_some_and(|b| b.pending);
+                            if !pending {
+                                if let Ok(mut g) = BEFORE_REQ.lock() {
+                                    *g = Some((cx.ymd.clone(), cx.venue, cx.rno));
+                                }
+                            }
+                            app.banner = Some(("直前情報を取っています".into(), Instant::now()));
+                        }
+                    }
+                }
+                (Screen::Before, KEY_ESC | KEY_BACKSPACE) => app.screen = Screen::Detail,
+                (Screen::Before, KEY_R) => {
+                    if let Some((d, v, r, _)) = &app.before_race {
+                        if let Ok(mut g) = BEFORE_REQ.lock() {
+                            *g = Some((d.clone(), *v, *r));
+                        }
+                    }
+                }
                 (Screen::Detail, 2..=7) => {
                     let j = (k - 2) as usize; // KEY_1 = 2 .. KEY_6 = 7
                     let st = store.lock().unwrap();
@@ -2466,7 +2880,7 @@ mod day_tests {
         let st = Store::default();
         let mut app = App {
             screen: Screen::Venues, back: Screen::Venues, day_ofs: 0, venue_sel: 3, race_sel: 2, scroll: 1, show_box: false,
-            marks: HashSet::new(), alerted: HashSet::new(), banner: None, muted: false, vol: 1, status: Status::default(), help_page: 0,
+            marks: HashSet::new(), alerted: HashSet::new(), banner: None, before_race: None, sim: None, muted: false, vol: 1, status: Status::default(), help_page: 0,
             scratched: HashMap::new(), by_time: false, upcoming: false, only_b1: false, settings_sel: 0,
             mac: macros::Macro::default(), mac_stem: None, mac_on: false, mac_sel: 0, mac_part: 0, mac_scroll: 0, only_mac: false,
             input: None, name_in: None, anthy: None, load_names: vec![], load_sel: 0, del_armed: None,
@@ -2540,14 +2954,14 @@ mod preview {
                 boats: vec![boat(if r % 3 == 0 { "B1" } else { "A1" }), boat("B1"), boat("A2"), boat("B1"), boat("B2"), boat("B1")] };
             let p: Vec<f64> = perms.iter().map(|c| if c[0] == 0 { 0.6 / 20.0 } else { 0.4 / 100.0 }).collect();
             let pred = Prediction { p, top3: [0.9, 0.5, 0.5, 0.4, 0.4, 0.3], four: vec![0, 1, 2, 3], line: vec![0, 1, 2, 3, 4, 5], p_line: 0.3, p_box: 0.6, star: (r % 5 + 1) as u8, b1: r % 4 == 0, ..Default::default() };
-            items.push(Item { race, pred: Some(pred), grade: "G1".into(), day_level: None, yellow_level: None });
+            items.push(Item { race, pred: Some(pred), grade: "G1".into(), day_level: None, yellow_level: None, avg_st: [0.165; 6] });
             results.insert((24, r), data::RaceResult { combo: Some(perms[(r as usize * 7) % 6]), yen: 1230, refund: vec![], void: false });
         }
         let mut store = Store::default();
         store.days.insert(ymd.clone(), Day { ymd: ymd.clone(), prog: vec![], table_asof: String::new(), trend: false, day_ref: None, items, results: Some(results) });
         let mut app = App {
             screen: Screen::Macro, back: Screen::Venues, day_ofs: -1, venue_sel: 0, race_sel: 0, scroll: 0, show_box: false,
-            marks: HashSet::new(), alerted: HashSet::new(), banner: None, muted: false, vol: 1, status: Status::default(), help_page: 7 - 1,
+            marks: HashSet::new(), alerted: HashSet::new(), banner: None, before_race: None, sim: None, muted: false, vol: 1, status: Status::default(), help_page: 7 - 1,
             scratched: HashMap::new(), by_time: false, upcoming: false, only_b1: false, settings_sel: 0,
             mac: macros::Macro { name: "A1in1".into(), conds: vec![
                 macros::Cond { field: macros::Field::Star, op: macros::Op::Ge, value: 3.0, or: false, open: 0, close: 0 },
