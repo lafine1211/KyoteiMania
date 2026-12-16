@@ -1,0 +1,3510 @@
+//! KyoteiMania: previous-day trifecta prediction for CardputerZero.
+//!
+//! Every device downloads the official program (B) and period-stat (fan) files itself and computes the
+//! prediction locally; nothing official is redistributed. No betting function.
+
+mod anthy;
+mod before;
+mod deadline;
+mod sim;
+mod data;
+mod macros;
+mod model;
+mod name_input;
+mod romaji;
+mod ui;
+
+use data::{Race, Racer};
+use model::{Params, Prediction};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use ui::*;
+
+static STOP: AtomicBool = AtomicBool::new(false);
+extern "C" fn on_signal(_: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+}
+
+// ---------- day data ----------
+
+#[derive(Clone)]
+struct Item {
+    race: Race,
+    pred: Option<Prediction>,
+    /// 節のグレード(表の値。表がなければ Ippan)。マクロの条件に使う。
+    grade: String,
+    /// その日の的中の目安の水準(全レース、黄色の★のレース)。マクロの条件に使う。
+    day_level: Option<model::Level>,
+    yellow_level: Option<model::Level>,
+    /// 各艇の平均 ST(期別成績。なければ 0.165)。展開シミュレータの入力。
+    avg_st: [f64; 6],
+}
+
+#[derive(Default)]
+#[allow(dead_code)]
+struct Day {
+    ymd: String,
+    prog: Vec<u8>,      // program file, kept to rebuild when a newer table arrives
+    table_asof: String, // table used for the predictions ("" = none)
+    trend: bool,        // the table says: yellow-star main line, last 7 days above last 28 days (mark next to the date)
+    day_ref: Option<model::DayRef>, // 表で配られた高め・低めの線(このアプリの重みの版と同じときだけ)
+    items: Vec<Item>,
+    results: Option<HashMap<(u32, u32), data::RaceResult>>,
+}
+
+#[derive(Default)]
+struct Store {
+    days: HashMap<String, Day>,
+    message: String,
+    tries: HashMap<String, (u32, Option<Instant>)>, // ymd -> (failures today, last try)
+    view: String,                                   // the day on screen (YYYYMMDD), set by the screen
+    before: HashMap<String, BeforeState>,           // 直前情報(レースのキー → 取得の状態)
+    deadlines: HashMap<(String, u32), Vec<String>>, // 公式の最新の締切予定時刻((日付, 場) → 1R から順に)
+}
+
+/// あるレースの直前情報の取得の状態。再取得が断られたときは、前に取れた内容を残して、断りの文だけを変える。
+#[derive(Default)]
+struct BeforeState {
+    info: Option<before::BeforeInfo>,
+    at: Option<Instant>,
+    pending: bool,
+    note: Option<String>,
+    /// 取得が終わった回数(再取得が終わったかを見分ける)。
+    seq: u32,
+    /// 間隔の待ちで再取得を断られたとき、いつ取れるようになるか(画面が、あと何秒かを数える)。
+    wait_until: Option<Instant>,
+}
+
+/// 展開シミュレータの画面: 見ているレースと、その入力・表示の状態。
+struct SimCtx {
+    key: String, // 直前情報のキー(日付-場-レース)
+    ymd: String,
+    venue: u32,
+    rno: u32,
+    vname: String,
+    /// このレースのモデルの予想(最終予想の 6 点の元)
+    pred: Option<model::Prediction>,
+    sess: sim::Session,
+    /// 場面を替えたときの、舟が動く 0.6 秒の始まり。
+    from_stage: usize,
+    moved_at: Instant,
+}
+
+impl SimCtx {
+    fn go(&mut self, stage: usize) {
+        self.from_stage = self.sess.stage;
+        self.moved_at = Instant::now();
+        self.sess.stage = stage;
+    }
+}
+
+/// 直前情報を取る依頼(日付、場、レース番号)。画面のキーが入れ、取得の側(loader)が 1 件ずつ取る。
+static BEFORE_REQ: Mutex<Option<(String, u32, u32)>> = Mutex::new(None);
+
+/// How far back the days can be opened: a week before today.
+const PAST_DAYS: i64 = 7;
+
+/// 設定「キャッシュをSDに残す」。しない(既定)なら、取得したファイルは /dev/shm(再起動で消える)に置く。
+static CACHE_SD: AtomicBool = AtomicBool::new(false);
+/// 設定「通信に失敗が続いたら Wi-Fi をつなぎ直す」。既定はしない。
+static WIFI_RESET: AtomicBool = AtomicBool::new(false);
+/// 設定「画面を暗くするまで」の秒数。0 は暗くしない。既定は 30 秒。
+static SLEEP_SECS: AtomicU32 = AtomicU32::new(30);
+/// 選べる秒数(0 は「しない」)。
+const SLEEP_CHOICES: [u32; 6] = [15, 30, 60, 90, 120, 0];
+
+/// 画面を暗くするまでの時間。`None` は暗くしない。
+fn sleep_after() -> Option<Duration> {
+    match SLEEP_SECS.load(Ordering::SeqCst) {
+        0 => None,
+        s => Some(Duration::from_secs(s as u64)),
+    }
+}
+
+/// 選べる秒数のうち、いまの値から `dir`(1 か -1)だけ進めたもの。端では反対の端へ回る。
+fn next_sleep(cur: u32, dir: i32) -> u32 {
+    let i = SLEEP_CHOICES.iter().position(|&s| s == cur).unwrap_or(1) as i32;
+    SLEEP_CHOICES[(i + dir).rem_euclid(SLEEP_CHOICES.len() as i32) as usize]
+}
+
+fn sleep_label(s: u32) -> String {
+    if s == 0 { "しない".into() } else { format!("{s}秒") }
+}
+/// 設定を「する」に変えた直後に立てる。読み込み済みの番組表と表を、SDに書き直す。
+static RESAVE: AtomicBool = AtomicBool::new(false);
+
+fn home_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
+}
+
+fn sd_cache_dir() -> std::path::PathBuf {
+    home_dir().join(".local/share/kyoteimania")
+}
+
+fn settings_path() -> std::path::PathBuf {
+    home_dir().join(".config/kyoteimania/settings.json")
+}
+
+fn load_settings() {
+    if let Ok(b) = std::fs::read(settings_path()) {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b) {
+            CACHE_SD.store(v.get("cache_sd").and_then(|x| x.as_bool()).unwrap_or(false), Ordering::SeqCst);
+            WIFI_RESET.store(v.get("wifi_reset").and_then(|x| x.as_bool()).unwrap_or(false), Ordering::SeqCst);
+            let s = v.get("sleep_secs").and_then(|x| x.as_u64()).map(|x| x as u32).unwrap_or(30);
+            SLEEP_SECS.store(if SLEEP_CHOICES.contains(&s) { s } else { 30 }, Ordering::SeqCst);
+        }
+    }
+    if !CACHE_SD.load(Ordering::SeqCst) {
+        // 残さない設定のとき、以前の版が SD に置いた番組表と表は消す(期別成績は残す)
+        let _ = std::fs::remove_dir_all(sd_cache_dir().join("prog"));
+        let _ = std::fs::remove_dir_all(sd_cache_dir().join("table"));
+    }
+}
+
+/// 設定を書くのは、設定の画面で変えたときだけ。
+fn save_settings() {
+    let p = settings_path();
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(p, serde_json::json!({ "cache_sd": CACHE_SD.load(Ordering::SeqCst), "wifi_reset": WIFI_RESET.load(Ordering::SeqCst), "sleep_secs": SLEEP_SECS.load(Ordering::SeqCst) }).to_string());
+}
+
+/// 番組表と、選手と場の表の置き場所。設定に従う。
+fn cache_dir() -> std::path::PathBuf {
+    if CACHE_SD.load(Ordering::SeqCst) {
+        sd_cache_dir()
+    } else {
+        std::path::PathBuf::from(SHM_DIR).join("kyoteimania")
+    }
+}
+
+/// 期別成績の置き場所。設定にかかわらず SD に置く(期ごとに 1 回だけ書く)。
+fn fan_cache_dir() -> std::path::PathBuf {
+    sd_cache_dir()
+}
+
+/// 番組表の LZH を、取得したまま(圧縮したまま)置く。開ける範囲(1 週間前から明日まで)より前の日のファイルは消す。
+fn prog_cache_path(ymd: &str) -> std::path::PathBuf {
+    cache_dir().join("prog").join(format!("b{}.lzh", &ymd[2..]))
+}
+
+fn read_prog_cache(ymd: &str) -> Option<Vec<u8>> {
+    std::fs::read(prog_cache_path(ymd)).ok()
+}
+
+fn write_prog_cache(ymd: &str, bytes: &[u8], keep_from: &str) {
+    let p = prog_cache_path(ymd);
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+        prune_dated(d, 'b', ".lzh", keep_from);
+    }
+    let _ = std::fs::write(p, bytes);
+}
+
+/// 結果(K)の LZH。終わった日(今日より前)の分は変わらないので、取得したまま置く。開ける範囲より前の日のファイルは消す。
+fn results_cache_path(ymd: &str) -> std::path::PathBuf {
+    cache_dir().join("results").join(format!("k{}.lzh", &ymd[2..]))
+}
+
+fn read_results_cache(ymd: &str) -> Option<Vec<u8>> {
+    std::fs::read(results_cache_path(ymd)).ok()
+}
+
+fn write_results_cache(ymd: &str, bytes: &[u8], keep_from: &str) {
+    let p = results_cache_path(ymd);
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+        prune_dated(d, 'k', ".lzh", keep_from);
+    }
+    let _ = std::fs::write(p, bytes);
+}
+
+/// dir の中の「<頭文字>YYMMDD<後ろ>」のファイルのうち、日が keep_from より前のものを消す。
+fn prune_dated(dir: &std::path::Path, head: char, tail: &str, keep_from: &str) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let day = name.strip_prefix(head).and_then(|x| x.strip_suffix(tail)).filter(|x| x.len() == 6).map(|x| format!("20{x}"));
+            if day.map(|dd| dd.as_str() < keep_from).unwrap_or(false) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+/// 過去の日の予想に使う、その日付までの表(日付つき)。出来上がったあとは変わらないので、取得したまま置く。
+fn dated_table_path(asof: &str) -> std::path::PathBuf {
+    Tables::dir().join(format!("d{}.json.gz", &asof[2..]))
+}
+
+fn write_dated_table(asof: &str, bytes: &[u8], keep_from: &str) {
+    let p = dated_table_path(asof);
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+        prune_dated(d, 'd', ".json.gz", keep_from);
+    }
+    let _ = std::fs::write(p, bytes);
+}
+
+/// Period stats: SD cache (written once per period), else download and keep.
+fn load_fan(name: &str) -> Result<HashMap<u32, Racer>, String> {
+    let dir = fan_cache_dir();
+    let path = dir.join(format!("{name}.lzh"));
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(_) => {
+            let b = data::fetch(&data::fan_url(name))?;
+            data::unlzh(&b)?; // check before keeping it
+            let _ = std::fs::create_dir_all(&dir);
+            // remove older periods: only the file in force is kept
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                for e in rd.flatten() {
+                    if e.path().extension().map(|x| x == "lzh").unwrap_or(false) {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+            }
+            let _ = std::fs::write(&path, &b);
+            b
+        }
+    };
+    Ok(data::parse_fan(&data::unlzh(&bytes)?))
+}
+
+fn build_day(ymd: &str, prog_lzh: &[u8], fan: &HashMap<u32, Racer>, table: Option<&data::Table>, pr: &Params, perms: &[[usize; 3]]) -> Result<Day, String> {
+    let text = data::sjis(&data::unlzh(prog_lzh)?);
+    let races = data::parse_program(&text);
+    let items = races
+        .into_iter()
+        .map(|race| {
+            let fixed = pr.rclass_fixed();
+            let b1_fixed = model::params_b1().rclass_fixed();
+            // 黄色の★の重みがレースの種類を別の読み方で学習したときは、その読み方の特徴も作る(準優勝戦だけ違う)
+            let x_b1 = (b1_fixed != fixed && model::rclass_differs(&race.name)).then(|| model::features(&race, fan, ymd, table, b1_fixed)).flatten();
+            let pred = model::features(&race, fan, ymd, table, fixed).map(|x| model::predict(pr, perms, &x, x_b1.as_ref()));
+            let grade = table.map(|t| t.grade(ymd, race.venue).to_string()).unwrap_or_else(|| "Ippan".into());
+            let avg_st = std::array::from_fn(|j| race.boats.get(j).and_then(|b| b.as_ref()).and_then(|b| fan.get(&b.toban)).and_then(|q| q.avg_st).unwrap_or(0.165));
+            Item { race, pred, grade, day_level: None, yellow_level: None, avg_st }
+        })
+        .collect();
+    let mut items: Vec<Item> = items;
+    let table_asof = table.map(|t| t.asof.clone()).unwrap_or_default();
+    let trend = table.map(|t| t.trend_on(ymd)).unwrap_or(false);
+    let day_ref = table.and_then(|t| t.day_ref.as_ref()).and_then(|r| r.for_weights(&pr.version, &model::params_b1().version));
+    // その日の的中の目安の水準を、全レースと黄色の★のレースで出して、各レースに持たせる(マクロの条件の「本日の目安」)
+    let band = model::effective_ref(day_ref);
+    let level_of = |ps: Vec<f64>, b: Option<model::Band>| model::guide(&ps, b).and_then(|g| g.level);
+    let all_ps: Vec<f64> = items.iter().filter_map(|it| it.pred.as_ref().map(|p| p.p_line)).collect();
+    let yel_ps: Vec<f64> = items.iter().filter_map(|it| it.pred.as_ref().filter(|p| p.b1).map(|p| p.p_line)).collect();
+    let (day_level, yellow_level) = (level_of(all_ps, band.map(|r| r.all)), level_of(yel_ps, band.map(|r| r.yellow)));
+    for it in items.iter_mut() {
+        it.day_level = day_level;
+        it.yellow_level = yellow_level;
+    }
+    Ok(Day { ymd: ymd.to_string(), prog: prog_lzh.to_vec(), table_asof, trend, day_ref, items, results: None })
+}
+
+/// Grades and racer x venue counts: the newest two tables, kept on the SD card (one write per day).
+struct Tables {
+    list: Vec<data::Table>, // newest first
+    raw: Vec<Vec<u8>>,      // 取得したままの gz(list と同じ並び)
+}
+
+impl Tables {
+    fn dir() -> std::path::PathBuf {
+        cache_dir().join("table")
+    }
+    fn load() -> Tables {
+        let mut both: Vec<(data::Table, Vec<u8>)> = ["new.json.gz", "old.json.gz"]
+            .iter()
+            .filter_map(|f| std::fs::read(Self::dir().join(f)).ok())
+            .filter_map(|b| data::parse_table(&b).ok().map(|t| (t, b)))
+            .collect();
+        both.sort_by(|a, b| b.0.asof.cmp(&a.0.asof));
+        let (list, raw) = both.into_iter().unzip();
+        Tables { list, raw }
+    }
+    fn newest(&self) -> &str {
+        self.list.first().map(|t| t.asof.as_str()).unwrap_or("")
+    }
+    /// The newest table with only results from before `ymd`.
+    fn pick(&self, ymd: &str) -> Option<&data::Table> {
+        self.list.iter().find(|t| t.asof.as_str() < ymd)
+    }
+    fn add(&mut self, gz: &[u8]) -> Result<bool, String> {
+        let t = data::parse_table(gz)?;
+        if t.asof.as_str() <= self.newest() {
+            return Ok(false);
+        }
+        let dir = Self::dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::rename(dir.join("new.json.gz"), dir.join("old.json.gz"));
+        let _ = std::fs::write(dir.join("new.json.gz"), gz);
+        self.list.insert(0, t);
+        self.list.truncate(2);
+        self.raw.insert(0, gz.to_vec());
+        self.raw.truncate(2);
+        Ok(true)
+    }
+    /// 置き場所が変わったとき(設定を「する」にしたとき)に、いまの表を書き直す。
+    fn resave(&self) {
+        let dir = Self::dir();
+        let _ = std::fs::create_dir_all(&dir);
+        for (i, name) in ["new.json.gz", "old.json.gz"].iter().enumerate() {
+            if let Some(b) = self.raw.get(i) {
+                let _ = std::fs::write(dir.join(name), b);
+            }
+        }
+    }
+}
+
+/// 日付つきの表で、配布の側になかったもの(この起動の間だけ覚える)。
+static TABLES_MISSING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn table_missing(asof: &str) -> bool {
+    TABLES_MISSING.lock().map(|v| v.iter().any(|x| x == asof)).unwrap_or(false)
+}
+
+fn table_missed(asof: &str) {
+    if let Ok(mut v) = TABLES_MISSING.lock() {
+        if !v.iter().any(|x| x == asof) {
+            v.push(asof.to_string());
+        }
+    }
+}
+
+/// The table for predicting `ymd`: the one whose results end the day before it. The two kept tables are used
+/// when one of them is that; otherwise the dated one is downloaded into `past` (memory only, one at a time).
+/// When it cannot be had, the newest kept table older than the day (or none) is used, as before.
+fn table_for<'a>(ymd: &str, tables: &'a Tables, past: &'a mut Option<data::Table>) -> Option<&'a data::Table> {
+    let want = add_days(ymd, -1);
+    if let Some(t) = tables.pick(ymd).filter(|t| t.asof == want) {
+        return Some(t);
+    }
+    if past.as_ref().map(|t| t.asof != want).unwrap_or(true) {
+        // 置いてあれば、それを使う。なければ取得して置く(開ける範囲より前の日のものは消す)
+        let kept = std::fs::read(dated_table_path(&want)).ok().and_then(|b| data::parse_table(&b).ok()).filter(|t| t.asof == want);
+        if let Some(t) = kept {
+            *past = Some(t);
+        } else if !table_missing(&want) {
+            match data::fetch(&data::table_url_for(&want)) {
+                // 配布の側にその日の表がないと分かったら、この起動の間は、同じ日を開くたびに取りに行かない
+                Err(e) if e == data::NOT_PUBLISHED => table_missed(&want),
+                Err(_) => {}
+                Ok(b) => {
+                    if let Some(t) = data::parse_table(&b).ok().filter(|t| t.asof == want) {
+                        write_dated_table(&want, &b, &add_days(&jst_now().0, -PAST_DAYS - 1));
+                        *past = Some(t);
+                    }
+                }
+            }
+        }
+    }
+    match past.as_ref().filter(|t| t.asof == want) {
+        Some(t) => Some(t),
+        None => tables.pick(ymd),
+    }
+}
+
+/// Day of the week of YYYYMMDD in Japanese (日 to 土), by Sakamoto's method.
+fn weekday(ymd: &str) -> &'static str {
+    const T: [i64; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let (Ok(y), Ok(m), Ok(d)) = (ymd[..4].parse::<i64>(), ymd[4..6].parse::<usize>(), ymd[6..8].parse::<i64>()) else {
+        return "";
+    };
+    if !(1..=12).contains(&m) {
+        return "";
+    }
+    let y = if m < 3 { y - 1 } else { y };
+    ["日", "月", "火", "水", "木", "金", "土"][((y + y / 4 - y / 100 + y / 400 + T[m - 1] + d) % 7) as usize]
+}
+
+/// Moves the screen to the day `ofs` from today. On the race list, it stays on the same venue when that venue
+/// races on the new day.
+fn switch_day(app: &mut App, st: &Store, today: &str, ofs: i64) {
+    let ofs = ofs.clamp(-PAST_DAYS, 1);
+    if ofs == app.day_ofs {
+        return;
+    }
+    let cur_ymd = add_days(today, app.day_ofs);
+    let cur_v = st.days.get(&cur_ymd).and_then(|d| venues_of(d).get(app.venue_sel).copied());
+    app.day_ofs = ofs;
+    app.scroll = 0;
+    app.race_sel = 0;
+    match app.screen {
+        Screen::Races if !app.by_time => {
+            let nymd = add_days(today, ofs);
+            match st.days.get(&nymd).and_then(|d| venues_of(d).iter().position(|v| Some(*v) == cur_v)) {
+                Some(i) => app.venue_sel = i,
+                None => {
+                    app.screen = Screen::Venues;
+                    app.venue_sel = 0;
+                }
+            }
+        }
+        Screen::Races => {}
+        _ => app.venue_sel = 0,
+    }
+}
+
+fn add_days(ymd: &str, n: i64) -> String {
+    // via JST epoch arithmetic
+    let y: i64 = ymd[..4].parse().unwrap();
+    let m: i64 = ymd[4..6].parse().unwrap();
+    let d: i64 = ymd[6..8].parse().unwrap();
+    let (yy, mm) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let doy = (153 * mm + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468 + n;
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let dd = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = yoe + era * 400 + if mo <= 2 { 1 } else { 0 };
+    format!("{:04}{:02}{:02}", yr, mo, dd)
+}
+
+/// Wi-Fi をつなぎ直す。NetworkManager の切断と接続を試し、許可がなければ電波の入れ直しを試す。
+/// 成功したかどうかを返す。
+/// 公式の最新の締切予定時刻を、その日のレースに当てる(番組表の時刻は前日の予定)。
+fn apply_deadlines(day: &mut Day, ymd: &str, all: &HashMap<(String, u32), Vec<String>>) {
+    for it in day.items.iter_mut() {
+        if let Some(t) = all.get(&(ymd.to_string(), it.race.venue)).and_then(|v| v.get(it.race.rno as usize - 1)) {
+            it.race.deadline = t.clone();
+        }
+    }
+}
+
+/// 公式のレース一覧から、最新の締切予定時刻を取る係。今日のレースがまだ残っている場にだけ、1 場 1 ページ。
+/// 取る間隔は 6 秒以上、同じ場は 20 分に 1 回(次のレースが 10 分以内なら 5 分に 1 回)。取れなかったら、5 分後にもう一度。
+fn deadline_worker(store: Arc<Mutex<Store>>) {
+    let mut last: HashMap<(String, u32), Instant> = HashMap::new();
+    loop {
+        for _ in 0..30 {
+            if STOP.load(Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let (today, sod) = jst_now();
+        // 取る場: その日に終わっていないレースがあり、前に取ってから間があいたもの。次のレースが近い場から
+        let pick = {
+            let st = store.lock().unwrap();
+            let Some(day) = st.days.get(&today) else { continue };
+            let mut next: HashMap<u32, i64> = HashMap::new();
+            for it in &day.items {
+                if let Some(d) = deadline_sec(&it.race) {
+                    if d >= sod - 600 {
+                        let e = next.entry(it.race.venue).or_insert(i64::MAX);
+                        *e = (*e).min(d);
+                    }
+                }
+            }
+            let mut due: Vec<(i64, u32)> = next
+                .into_iter()
+                .filter(|(v, d)| {
+                    let gap = if *d - sod <= 600 { Duration::from_secs(300) } else { Duration::from_secs(1200) };
+                    last.get(&(today.clone(), *v)).map(|t| t.elapsed() >= gap).unwrap_or(true)
+                })
+                .map(|(v, d)| (d, v))
+                .collect();
+            due.sort();
+            due.first().map(|x| x.1)
+        };
+        let Some(venue) = pick else { continue };
+        let now = Instant::now();
+        match deadline::fetch(&today, venue) {
+            Ok(times) => {
+                last.insert((today.clone(), venue), now);
+                let mut st = store.lock().unwrap();
+                // その場のレースの数と合うときだけ使う(読み違いを避ける)
+                let n = st.days.get(&today).map(|d| d.items.iter().filter(|it| it.race.venue == venue).count()).unwrap_or(0);
+                if n > 0 && times.len() == n {
+                    st.deadlines.insert((today.clone(), venue), times);
+                    let all = st.deadlines.clone();
+                    if let Some(day) = st.days.get_mut(&today) {
+                        apply_deadlines(day, &today, &all);
+                    }
+                }
+            }
+            Err(_) => {
+                last.insert((today.clone(), venue), now.checked_sub(Duration::from_secs(900)).unwrap_or(now));
+            }
+        }
+    }
+}
+
+/// 前にWi-Fiをつなぎ直した時刻(番組表の取得と、直前情報の取得で共有する)。
+static LAST_WIFI_RESET: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// 設定が「する」で、前のつなぎ直しから 10 分たっていれば、今回の分として記録して true。
+fn take_wifi_reset_turn() -> bool {
+    if !WIFI_RESET.load(Ordering::SeqCst) {
+        return false;
+    }
+    let Ok(mut last) = LAST_WIFI_RESET.lock() else { return false };
+    if last.map(|t| t.elapsed() >= Duration::from_secs(600)).unwrap_or(true) {
+        *last = Some(Instant::now());
+        true
+    } else {
+        false
+    }
+}
+
+/// 直前情報の取得の係。番組表などの取得(loader)が通信の失敗で長く待たされていても、押した分をすぐ取りに行く。
+/// 通信そのものの失敗で、設定が「する」なら、Wi-Fi をつなぎ直して、もう 1 回だけ取る。
+fn before_worker(store: Arc<Mutex<Store>>) {
+    loop {
+        if STOP.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some((ymd, venue, rno)) = BEFORE_REQ.lock().ok().and_then(|mut g| g.take()) else {
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        };
+        let key = format!("{ymd}-{venue}-{rno}");
+        {
+            let mut st = store.lock().unwrap();
+            let e = st.before.entry(key.clone()).or_default();
+            e.pending = true;
+            e.note = None;
+        }
+        let mut res = before::fetch(&ymd, venue, rno);
+        if res.is_err() && before::take_net_fail() && take_wifi_reset_turn() {
+            if let Ok(mut st) = store.lock() {
+                st.before.entry(key.clone()).or_default().note = Some("Wi-Fiをつなぎ直しています".into());
+            }
+            let ok = reset_wifi();
+            data::NET_FAILS.store(0, Ordering::SeqCst);
+            if ok {
+                res = before::fetch(&ymd, venue, rno);
+                before::take_net_fail();
+            } else {
+                res = Err("Wi-Fiをつなぎ直せませんでした".into());
+            }
+        }
+        let mut st = store.lock().unwrap();
+        let e = st.before.entry(key).or_default();
+        e.pending = false;
+        e.seq += 1;
+        if let Some(w) = before::take_wait() {
+            e.wait_until = Some(Instant::now() + w);
+        }
+        match res {
+            Ok(b) => {
+                // 展示の前に取ると、展示タイムが空。あとで再取得できるように、理由を残す
+                e.note = if b.complete() { None } else { Some("展示タイムがまだです。展示のあとに I で再取得できます".into()) };
+                e.info = Some(b);
+                e.at = Some(Instant::now());
+            }
+            Err(m) => e.note = Some(m),
+        }
+    }
+}
+
+fn reset_wifi() -> bool {
+    let run = |args: &[&str]| {
+        std::process::Command::new("nmcli")
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    let dev = std::process::Command::new("nmcli")
+        .args(["-t", "-f", "DEVICE,TYPE", "device"])
+        .output()
+        .ok()
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .find_map(|l| l.strip_suffix(":wifi").map(|d| d.to_string()))
+        });
+    let Some(dev) = dev else { return false };
+    let ok = if run(&["device", "disconnect", &dev]) {
+        std::thread::sleep(Duration::from_secs(3));
+        run(&["device", "connect", &dev])
+    } else {
+        run(&["radio", "wifi", "off"]) && {
+            std::thread::sleep(Duration::from_secs(3));
+            run(&["radio", "wifi", "on"])
+        }
+    };
+    if ok {
+        std::thread::sleep(Duration::from_secs(15)); // 接続し直して、アドレスをもらうまで
+    }
+    ok
+}
+
+/// 取得に失敗してから、次に試すまでの間。失敗が続くほど長くし、30 分を上限にする。
+fn retry_wait(failures: u32) -> Duration {
+    const STEPS: [u64; 5] = [30, 60, 180, 600, 1800];
+    Duration::from_secs(STEPS[(failures.saturating_sub(1) as usize).min(STEPS.len() - 1)])
+}
+
+/// Background loader: today's program at start and after the date changes; tomorrow's after 17:00.
+/// A failed download is tried again after 30 s, 1 min, 3 min, 10 min, then every 30 minutes. `refresh` retries now.
+fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
+    let pr = model::params();
+    let perms = model::perms();
+    let mut fans: HashMap<String, HashMap<u32, Racer>> = HashMap::new();
+    let mut tables = Tables::load();
+    // The table for one past day, in memory only (never written): the day before it is its last result day.
+    let mut past: Option<data::Table> = None;
+    let mut table_try: (String, u32, Option<Instant>) = (String::new(), 0, None); // day, tries, last
+    loop {
+        if STOP.load(Ordering::SeqCst) {
+            return;
+        }
+        let manual = refresh.swap(false, Ordering::SeqCst);
+        // 通信の失敗が 3 回続いたら(設定が「する」のときだけ)Wi-Fi をつなぎ直す。10 分に 1 回まで
+        if data::NET_FAILS.load(Ordering::SeqCst) >= 3 && take_wifi_reset_turn() {
+            store.lock().unwrap().message = "Wi-Fiをつなぎ直しています".into();
+            let ok = reset_wifi();
+            data::NET_FAILS.store(0, Ordering::SeqCst);
+            store.lock().unwrap().message = if ok { "Wi-Fiをつなぎ直しました".into() } else { "Wi-Fiをつなぎ直せませんでした".into() };
+            if ok {
+                refresh.store(true, Ordering::SeqCst);
+            }
+        }
+        let (today, sod) = jst_now();
+        let yesterday = add_days(&today, -1);
+        if RESAVE.swap(false, Ordering::SeqCst) {
+            tables.resave();
+            let st = store.lock().unwrap();
+            let window = add_days(&today, -PAST_DAYS);
+            for (ymd, day) in st.days.iter() {
+                if *ymd >= window {
+                    write_prog_cache(ymd, &day.prog, &window);
+                }
+            }
+        }
+        // table: wanted when it does not count yesterday yet; 30 minutes apart, 6 tries a day
+        if table_try.0 != today {
+            table_try = (today.clone(), 0, None);
+        }
+        if tables.newest() < yesterday.as_str()
+            && (manual || table_try.2.map(|t| t.elapsed() >= retry_wait(table_try.1)).unwrap_or(true))
+        {
+            let got = data::fetch(data::TABLE_URL).and_then(|b| tables.add(&b));
+            if !matches!(got, Ok(true)) {
+                table_try.1 += 1;
+                table_try.2 = Some(Instant::now());
+            }
+            // rebuild days whose predictions used an older table than the one now in force
+            let stale: Vec<(String, Vec<u8>)> = {
+                let st = store.lock().unwrap();
+                st.days
+                    .values()
+                    .filter(|d| d.table_asof != add_days(&d.ymd, -1) && tables.pick(&d.ymd).map(|t| t.asof.as_str()).unwrap_or("") != d.table_asof)
+                    .map(|d| (d.ymd.clone(), d.prog.clone()))
+                    .collect()
+            };
+            for (ymd, prog) in stale {
+                let fname = data::fan_for(&ymd);
+                if let Some(fan) = fans.get(&fname) {
+                    let table = table_for(&ymd, &tables, &mut past);
+                    if let Ok(mut day) = build_day(&ymd, &prog, fan, table, &pr, &perms) {
+                        let mut st = store.lock().unwrap();
+                        if let Some(old) = st.days.get_mut(&ymd) {
+                            day.results = old.results.take();
+                            *old = day;
+                        }
+                    }
+                }
+            }
+        }
+        let view = store.lock().unwrap().view.clone();
+        let oldest = add_days(&today, -PAST_DAYS);
+        let past_view = (view.as_str() < yesterday.as_str() && view >= oldest).then(|| view.clone());
+        let mut want = vec![today.clone(), yesterday.clone()];
+        if sod >= 17 * 3600 {
+            want.push(add_days(&today, 1));
+        }
+        want.extend(past_view.clone());
+        for ymd in want {
+            let due = {
+                let mut st = store.lock().unwrap();
+                // a past day stays only while it is on screen
+                st.days.retain(|k, _| *k >= yesterday || Some(k) == past_view.as_ref());
+                if st.days.contains_key(&ymd) {
+                    false
+                } else {
+                    let (n, last) = st.tries.get(&ymd).cloned().unwrap_or((0, None));
+                    manual || last.map(|t| t.elapsed() >= retry_wait(n)).unwrap_or(true)
+                }
+            };
+            if !due {
+                continue;
+            }
+            let fname = data::fan_for(&ymd);
+            let res = (|| -> Result<Day, String> {
+                if !fans.contains_key(&fname) {
+                    fans.insert(fname.clone(), load_fan(&fname)?);
+                }
+                let b = match read_prog_cache(&ymd) {
+                    Some(b) => b,
+                    None => {
+                        // 置いてあるものを読むだけなら通信しないので、取得中と出すのは、取りに行くときだけ
+                        if ymd == today || Some(&ymd) == past_view.as_ref() {
+                            store.lock().unwrap().message = format!("{}/{} の番組表を取得中", &ymd[4..6], &ymd[6..]);
+                        }
+                        let b = data::fetch(&data::program_url(&ymd))?;
+                        data::unlzh(&b)?; // 保存の前に確かめる
+                        write_prog_cache(&ymd, &b, &add_days(&today, -PAST_DAYS)); // 開ける範囲の日は置く(古い日は消す)
+                        b
+                    }
+                };
+                let table = table_for(&ymd, &tables, &mut past);
+                let built = build_day(&ymd, &b, &fans[&fname], table, &pr, &perms);
+                if built.is_err() {
+                    let _ = std::fs::remove_file(prog_cache_path(&ymd)); // 壊れた保存は使わない
+                }
+                built
+            })();
+            let mut st = store.lock().unwrap();
+            match res {
+                Ok(day) => {
+                    st.message.clear();
+                    let mut day = day;
+                    apply_deadlines(&mut day, &ymd, &st.deadlines);
+                    st.days.insert(ymd.clone(), day);
+                }
+                Err(e) => {
+                    let ent = st.tries.entry(ymd.clone()).or_insert((0, None));
+                    ent.0 += 1;
+                    ent.1 = Some(Instant::now());
+                    st.message = if ymd == today || Some(&ymd) == past_view.as_ref() { if e.is_ascii() { format!("取得できません: {}", e.chars().take(30).collect::<String>()) } else { e.chars().take(30).collect::<String>() } } else { String::new() };
+                }
+            }
+        }
+        // results (K): yesterday's, and today's after 21:30
+        let mut rwant = vec![yesterday.clone()];
+        if sod >= 21 * 3600 + 1800 {
+            rwant.push(today.clone());
+        }
+        rwant.extend(past_view.clone());
+        for ymd in rwant {
+            let key = format!("K{ymd}");
+            let due = {
+                let st = store.lock().unwrap();
+                match st.days.get(&ymd) {
+                    Some(d) if d.results.is_none() => {
+                        let (n, last) = st.tries.get(&key).cloned().unwrap_or((0, None));
+                        manual || (n < 3 && last.map(|t| t.elapsed() >= Duration::from_secs(1800)).unwrap_or(true))
+                    }
+                    _ => false,
+                }
+            };
+            if !due {
+                continue;
+            }
+            // 終わった日(今日より前)の結果は変わらないので、置いてあればそれを使い、なければ取得して置く
+            let finished = ymd < today;
+            let kept = if finished { read_results_cache(&ymd).and_then(|b| data::unlzh(&b).ok()).map(|raw| data::parse_results(&data::sjis(&raw))).filter(|r| !r.is_empty()) } else { None };
+            let res = match kept {
+                Some(r) => Ok(r),
+                None => data::fetch(&data::results_url(&ymd)).and_then(|b| {
+                    let r = data::parse_results(&data::sjis(&data::unlzh(&b)?));
+                    if finished && !r.is_empty() {
+                        write_results_cache(&ymd, &b, &add_days(&today, -PAST_DAYS));
+                    }
+                    Ok(r)
+                }),
+            };
+            let mut st = store.lock().unwrap();
+            match res {
+                Ok(r) if !r.is_empty() => {
+                    if let Some(d) = st.days.get_mut(&ymd) {
+                        d.results = Some(r);
+                    }
+                }
+                _ => {
+                    let ent = st.tries.entry(key).or_insert((0, None));
+                    ent.0 += 1;
+                    ent.1 = Some(Instant::now());
+                }
+            }
+        }
+        for _ in 0..50 {
+            if refresh.load(Ordering::SeqCst) || RESAVE.load(Ordering::SeqCst) || STOP.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+// ---------- screens ----------
+
+#[derive(PartialEq, Clone, Copy)]
+enum Screen {
+    Venues,
+    Races,
+    Detail,
+    Before,
+    Sim,
+    Help,
+    Settings,
+    Macro,
+    MacroLoad,
+    MacroShare,
+}
+
+/// 文字を打ち込んでいる欄。
+#[derive(PartialEq, Clone, Copy)]
+enum Input {
+    Code,
+}
+
+struct App {
+    screen: Screen,
+    back: Screen,
+    day_ofs: i64, // -7 (a week ago) to -1 yesterday, 0 today, 1 tomorrow
+    venue_sel: usize,
+    race_sel: usize,
+    scroll: usize,
+    show_box: bool,
+    marks: HashSet<String>,
+    alerted: HashSet<(String, u8)>,
+    banner: Option<(String, Instant)>,
+    /// 直前情報の画面に出すレース: (日付、場の番号、レース番号、場の名前)。
+    before_race: Option<(String, u32, u32, String)>,
+    /// 展開シミュレータの画面の状態。
+    sim: Option<SimCtx>,
+    /// I で直前情報を取りに行った。受け取れたら、そのまま展開の画面へ進む。
+    before_goto_sim: bool,
+    /// 展開の画面で、直前情報を再取得している(再取得前の取得回数)。終わったら、結果を知らせる。
+    sim_refetch: Option<u32>,
+    muted: bool,
+    vol: usize,
+    status: Status,
+    help_page: usize,
+    scratched: HashMap<String, Vec<usize>>,
+    by_time: bool,  // true: 全場のレースを時間順に並べた一覧
+    upcoming: bool, // by_time のとき true: 今の時刻以降のレースだけ
+    only_b1: bool,  // by_time のとき true: 黄色の★のレースだけ(全日)
+    settings_sel: usize, // 設定の画面で選んでいる項目
+    mac: macros::Macro,      // 画面で組んでいるマクロ
+    mac_stem: Option<String>, // SD に保存した・読み込んだときのファイル名
+    mac_on: bool,            // マクロを使っている(絞り込み・印・通知・集計が働く)
+    mac_sel: usize,          // マクロの画面で選んでいる行
+    mac_part: u8,            // 条件の行で変える所: 0 項目、1 比べ方、2 値
+    mac_scroll: usize,
+    only_mac: bool, // by_time のとき true: マクロに当てはまるレースだけ(全日)
+    input: Option<(Input, String)>,
+    name_in: Option<name_input::NameInput>, // マクロの名前の入力(日本語も)
+    anthy: Option<anthy::AnthyEngine>,      // かな漢字変換(初めて変換するときに作る)
+    load_names: Vec<(String, String)>,      // (ファイル名, 表示する名前)
+    load_sel: usize,
+    del_armed: Option<String>, // 読み込みの一覧で D を 1 度押したマクロ(もう 1 度で消す)
+}
+
+const KEY_W: u16 = 17;
+/// 展開ボードの水面と、その上の文字の色(明るい水色の上に、濃い紺)。
+const WATER: u16 = rgb(185, 240, 255);
+const WATER_LINE: u16 = rgb(150, 205, 225);
+const INK: u16 = rgb(20, 35, 60);
+const INK_DIM: u16 = rgb(70, 100, 135);
+const INK_HI: u16 = rgb(200, 90, 0);
+const KEY_I: u16 = 23;
+const KEY_D: u16 = 32;
+const KEY_G: u16 = 34;
+const KEY_K: u16 = 37;
+const KEY_L: u16 = 38;
+const KEY_N: u16 = 49;
+const KEY_E: u16 = 18;
+const KEY_O: u16 = 24;
+const KEY_9: u16 = 10;
+const KEY_0: u16 = 11;
+const KEY_SPACE: u16 = 57;
+
+/// 打ち込みの欄で、キーの番号を文字にする(英数字と記号)。
+fn key_char(k: u16) -> Option<char> {
+    const ROW1: &str = "1234567890-";
+    const QW: &str = "qwertyuiop";
+    const AS: &str = "asdfghjkl";
+    const ZX: &str = "zxcvbnm";
+    match k {
+        2..=12 => ROW1.chars().nth((k - 2) as usize),
+        16..=25 => QW.chars().nth((k - 16) as usize),
+        30..=38 => AS.chars().nth((k - 30) as usize),
+        44..=50 => ZX.chars().nth((k - 44) as usize),
+        51 => Some(','), // かなでは「、」
+        52 => Some('.'), // 「。」
+        53 => Some('/'), // 「・」
+        _ => None,
+    }
+}
+
+/// 使っているマクロのファイル名を残す場所(起動したときに読み込む)。
+fn active_macro_path() -> std::path::PathBuf {
+    home_dir().join(".config/kyoteimania/macro.txt")
+}
+
+fn save_active_macro(stem: Option<&str>) {
+    let p = active_macro_path();
+    match stem {
+        Some(s) => {
+            if let Some(d) = p.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let _ = std::fs::write(p, s);
+        }
+        None => {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// マクロの行の数: 条件の数と、動きの 4 行。
+fn macro_rows(app: &App) -> usize {
+    app.mac.conds.len() + 4
+}
+
+/// 一覧の絞り込みに使うマクロ(マクロの一覧のときだけ)。
+fn mac_filter<'a>(app: &'a App, perms: &'a [[usize; 3]]) -> Option<(&'a macros::Macro, &'a [[usize; 3]])> {
+    if app.only_mac && app.mac_on { Some((&app.mac, perms)) } else { None }
+}
+
+/// その日のマクロの成績(当てはまるレースで、本線とボックスを 100 円ずつ)。
+fn macro_day_result(app: &App, day: &Day, perms: &[[usize; 3]]) -> macros::DayResult {
+    let its: Vec<&Item> = day.items.iter().filter(|it| mac_match(&app.mac, it, perms)).collect();
+    let tl = tally_items(day, perms, &its);
+    macros::DayResult { races: tl.races, line_hits: tl.line_hits, line_ret: tl.line_ret, box_hits: tl.box_hits, box_ret: tl.box_ret, p_sum: tl.p_sum }
+}
+
+/// 的中の目安を、何と比べるか。
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum GuideKind {
+    /// 全レース(1 日分)。同梱の線と比べる。
+    All,
+    /// 黄色の★のレース(1 日分)。同梱の線と比べる。
+    Yellow,
+    /// マクロに当てはまるレース(1 日分)。自分の記録の線と比べる(28 日分たまるまでは平均だけ)。
+    Mac,
+    /// 場ごと・これからのレースなど、一部だけの一覧。平均だけ(比べる線がない)。
+    Mean,
+}
+
+/// マクロの日ごとの平均の線(記録から作る)。SD を読むので、60 秒ごとと、マクロが変わったときだけ作り直す。
+fn mac_band(stem: &str) -> Option<model::Band> {
+    static C: Mutex<Option<(String, Option<model::Band>, Instant)>> = Mutex::new(None);
+    let mut c = C.lock().ok()?;
+    if c.as_ref().map(|(s, _, at)| s != stem || at.elapsed() > Duration::from_secs(60)).unwrap_or(true) {
+        let means: Vec<f64> = macros::history(stem)
+            .values()
+            .filter(|r| r.races as usize >= model::GUIDE_MIN_RACES && r.p_sum > 0.0)
+            .map(|r| r.p_sum / r.races as f64)
+            .collect();
+        *c = Some((stem.to_string(), model::band_from_means(&means), Instant::now()));
+    }
+    c.as_ref().and_then(|(_, b, _)| *b)
+}
+
+/// 下の行の文字: 「本日の的中の目安 34% 高め」。比べる線がなければ平均だけ。day_ofs は開いている日(0 今日、1 明日)。
+fn guide_text(g: &model::Guide, day_ofs: i64) -> String {
+    let day = match day_ofs {
+        0 => "本日",
+        1 => "明日",
+        _ => "この日",
+    };
+    let w = match g.level {
+        Some(model::Level::High) => " 高め",
+        Some(model::Level::Low) => " 低め",
+        Some(model::Level::Normal) => " 普段並み",
+        None => "",
+    };
+    format!("{day}の的中の目安 {:.0}%{w}", g.mean * 100.0)
+}
+
+/// 一覧のレースの的中の目安(本線の的中確率の平均)。レースが少なければ None。
+fn list_guide(app: &App, its: &[&Item], kind: GuideKind, day_ref: Option<model::DayRef>) -> Option<model::Guide> {
+    let ps: Vec<f64> = its.iter().filter_map(|it| it.pred.as_ref().map(|p| p.p_line)).collect();
+    let band = match kind {
+        GuideKind::All => model::effective_ref(day_ref).map(|r| r.all),
+        GuideKind::Yellow => model::effective_ref(day_ref).map(|r| r.yellow),
+        GuideKind::Mac => app.mac_stem.as_deref().and_then(mac_band),
+        GuideKind::Mean => None,
+    };
+    model::guide(&ps, band)
+}
+
+/// 的中の目安の文字の色。高めは緑、低めは橙、普段並みと平均だけのときは水色。
+fn guide_color(g: &model::Guide) -> u16 {
+    match g.level {
+        Some(model::Level::High) => GREEN,
+        Some(model::Level::Low) => ORANGE,
+        _ => GUIDE_BLUE,
+    }
+}
+
+/// 結果がまだない一覧の下の行: 的中の目安(色つき)のあとに、短い操作の案内。目安が出せないときは、ふだんの案内。
+#[allow(clippy::too_many_arguments)]
+fn draw_guide_footer(fb: &mut Fb, t: &Text, app: &App, its: &[&Item], kind: GuideKind, day_ref: Option<model::DayRef>, help: &str, plain: &str) {
+    let Some(g) = list_guide(app, its, kind, day_ref) else {
+        footer(fb, t, plain);
+        return;
+    };
+    let head = guide_text(&g, app.day_ofs);
+    let rest = format!("  {help}");
+    footer_runs(fb, t, &[(&head, guide_color(&g)), (&rest, FOOT)]);
+}
+
+const VOLUMES: [f32; 3] = [0.3, 0.6, 1.0];
+
+
+fn deadline_sec(r: &Race) -> Option<i64> {
+    let (h, m) = r.deadline.split_once(':')?;
+    Some(h.parse::<i64>().ok()? * 3600 + m.parse::<i64>().ok()? * 60)
+}
+
+fn race_key(ymd: &str, r: &Race) -> String {
+    format!("{ymd}-{}-{}", r.venue, r.rno)
+}
+
+fn stars(n: u8) -> String {
+    (0..5).map(|i| if i < n { '★' } else { '☆' }).collect()
+}
+
+fn combo_text(perms: &[[usize; 3]], i: usize) -> String {
+    let c = perms[i];
+    format!("{}-{}-{}", c[0] + 1, c[1] + 1, c[2] + 1)
+}
+
+fn fmt_left(sec: i64) -> String {
+    if sec < 0 {
+        "締切".into()
+    } else if sec < 3600 {
+        format!("{}:{:02}", sec / 60, sec % 60)
+    } else {
+        format!("{}時間", sec / 3600)
+    }
+}
+
+/// 一覧に出すレース。by_time のときは、全場のレースを締切の時刻順(同じ時刻は場の番号順)に並べる。
+/// b1_only なら、黄色の★(ボックス向きの目安)のレースだけにする。
+/// from が Some(今の時刻の秒)なら、締切が 1 分前より後のレースだけにする(今日の「これから」の一覧)。
+fn race_list(day: &Day, by_time: bool, from: Option<i64>, b1_only: bool, venue: Option<u32>) -> Vec<&Item> {
+    race_list_m(day, by_time, from, b1_only, venue, None)
+}
+
+/// race_list に、マクロに当てはまるレースだけに絞る指定を足したもの(mac が Some のとき)。
+fn race_list_m<'a>(day: &'a Day, by_time: bool, from: Option<i64>, b1_only: bool, venue: Option<u32>, mac: Option<(&macros::Macro, &[[usize; 3]])>) -> Vec<&'a Item> {
+    let mut v: Vec<&Item> = day
+        .items
+        .iter()
+        .filter(|it| by_time || Some(it.race.venue) == venue)
+        .filter(|it| !b1_only || it.pred.as_ref().map(|p| p.b1).unwrap_or(false))
+        .filter(|it| mac.map(|(m, perms)| mac_match(m, it, perms)).unwrap_or(true))
+        .filter(|it| from.map(|sod| deadline_sec(&it.race).map(|d| d - sod > -60).unwrap_or(true)).unwrap_or(true))
+        .collect();
+    if by_time {
+        v.sort_by_key(|it| (deadline_sec(&it.race).unwrap_or(i64::MAX), it.race.venue, it.race.rno));
+    }
+    v
+}
+
+/// レースがマクロの条件をすべて満たすか。
+fn mac_match(m: &macros::Macro, it: &Item, perms: &[[usize; 3]]) -> bool {
+    macros::RaceView { race: &it.race, pred: it.pred.as_ref(), grade: &it.grade, perms, day_level: it.day_level, yellow_level: it.yellow_level }.matches(m)
+}
+
+/// 時間順の一覧が「これから」だけのとき、今の時刻を返す(今日だけ)。
+fn from_now(app: &App, sod: i64) -> Option<i64> {
+    if app.by_time && app.upcoming && !app.only_b1 && !app.only_mac && app.day_ofs == 0 {
+        Some(sod)
+    } else {
+        None
+    }
+}
+
+fn venue_name(v: u32) -> &'static str {
+    data::VENUES[(v as usize).saturating_sub(1).min(23)]
+}
+
+fn venues_of(day: &Day) -> Vec<u32> {
+    let mut v: Vec<u32> = vec![];
+    for it in &day.items {
+        if !v.contains(&it.race.venue) {
+            v.push(it.race.venue);
+        }
+    }
+    v.sort();
+    v
+}
+
+fn header(fb: &mut Fb, t: &Text, app: &App, title: &str) {
+    header_mark(fb, t, app, title, false);
+}
+
+/// 日付の横の印。黄色の★のレースの本線の回収率が、直近 7 日で直近 28 日を上回る日(検証中)。
+const TREND_MARK: &str = "↑";
+
+fn trend_mark(on: bool) -> &'static str {
+    if on {
+        TREND_MARK
+    } else {
+        ""
+    }
+}
+
+/// header に、日付の横の印(trend)を足したもの。音の表示にかかる幅なら描かない。
+fn header_mark(fb: &mut Fb, t: &Text, app: &App, title: &str, trend: bool) {
+    let (_, sod) = jst_now();
+    fb.rect(0, 0, fb.w as i32, 16, rgb(20, 20, 30));
+    t.draw(fb, 2.0, 0.0, &format!("{:02}:{:02}", sod / 3600, sod / 60 % 60), 13.0, FG);
+    let tw = t.draw(fb, 42.0, 0.0, title, 13.0, FG);
+    let x = draw_status(fb, t, &app.status);
+    let snd = if app.muted { "音×".to_string() } else { format!("音{}", app.vol + 1) };
+    let m = trend_mark(trend);
+    if !m.is_empty() {
+        let mx = tw + 4.0;
+        if mx + t.width(m, 13.0) < x - 6.0 - t.width(&snd, 12.0) - 2.0 {
+            t.draw(fb, mx, 0.0, m, 13.0, TREND);
+        }
+    }
+    t.draw_right(fb, x - 6.0, 1.0, &snd, 12.0, DIM);
+}
+
+/// 下の行が画面の幅を超えて、横にスクロールしているか(スクロール中は、メインの繰り返しが細かく描き直す)。
+static FOOT_SCROLL: AtomicBool = AtomicBool::new(false);
+
+/// ティッカーの、文字の終わりと次の始まりの間の空き(px)。
+const TICKER_GAP: f32 = 40.0;
+
+/// 下の行の文字のずれ(px)。止まらずに左へ流し、一周(文字の幅 + 空き)で最初に戻る。
+fn ticker_offset(w: f32, elapsed_ms: u128) -> f32 {
+    const SPEED: f32 = 45.0; // px/秒
+    (elapsed_ms as f32 / 1000.0 * SPEED) % (w + TICKER_GAP)
+}
+
+/// 画面下の操作の案内(色の違う文字をつなげたもの)。13 px で描き、幅に収まらないときは縮めず、ティッカーのように流す。
+fn footer_runs(fb: &mut Fb, t: &Text, runs: &[(&str, u16)]) {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let size = 13.0_f32;
+    let avail = fb.w as f32 - 4.0;
+    let w: f32 = runs.iter().map(|(s, _)| t.width(s, size)).sum();
+    let scroll = w > avail;
+    FOOT_SCROLL.store(scroll, Ordering::Relaxed);
+    let y = fb.h as f32 - (size + 3.0);
+    let x0 = 2.0 - if scroll { ticker_offset(w, START.get_or_init(Instant::now).elapsed().as_millis()) } else { 0.0 };
+    // 流すときは、末尾の右に先頭をもう一度つなげて描く(継ぎ目なく一周する)
+    for k in 0..if scroll { 2 } else { 1 } {
+        let mut x = x0 + k as f32 * (w + TICKER_GAP);
+        for (s, c) in runs {
+            x = t.draw(fb, x, y, s, size, *c);
+        }
+    }
+}
+
+fn footer(fb: &mut Fb, t: &Text, s: &str) {
+    footer_runs(fb, t, &[(s, FOOT)]);
+}
+
+fn star_stat(pr: &Params, star: u8) -> Option<&model::StarStat> {
+    pr.stars.get("train").and_then(|m| m.get(&star.to_string()))
+}
+
+fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms: &[[usize; 3]]) {
+    fb.clear(BG);
+    let (today, sod) = jst_now();
+    let ymd = add_days(&today, app.day_ofs);
+    let dname = match app.day_ofs {
+        -1 => "昨日 ",
+        0 => "今日 ",
+        1 => "明日 ",
+        _ => "",
+    };
+    let dlabel = format!("{}{}/{}({})", dname, ymd[4..6].trim_start_matches('0'), &ymd[6..], weekday(&ymd));
+    if app.screen == Screen::Help {
+        draw_help(fb, t, app, pr);
+        return;
+    }
+    if app.screen == Screen::Settings {
+        draw_settings(fb, t, app);
+        return;
+    }
+    if matches!(app.screen, Screen::Macro | Screen::MacroLoad | Screen::MacroShare) {
+        draw_macro(fb, t, app, store, perms, &ymd);
+        return;
+    }
+    if app.screen == Screen::Before {
+        draw_before(fb, t, app, store);
+        return;
+    }
+    if app.screen == Screen::Sim {
+        draw_sim(fb, t, app, store);
+        // 再取得の待ちのカウントダウン(待っている間は、知らせの代わりにこれを出す)
+        let left = app.sim.as_ref().and_then(|cx| wait_left(store.before.get(&cx.key)));
+        match left {
+            Some(n) => {
+                let y = fb.h as i32 - 32;
+                fb.rect(0, y, fb.w as i32, 32, HI);
+                t.draw(fb, 4.0, y as f32 + 6.0, &format!("再取得まで、あと{n}秒"), 16.0, BG);
+            }
+            None => draw_banner(fb, t, app),
+        }
+        return;
+    }
+    let Some(day) = store.days.get(&ymd) else {
+        header(fb, t, app, &format!("KyoteiMania {dlabel}"));
+        let msg = if !store.message.is_empty() {
+            store.message.clone()
+        } else if app.day_ofs == 1 {
+            "明日の番組表はまだ出ていません".to_string()
+        } else if app.day_ofs < 0 {
+            format!("{}/{} の番組表を取得中", ymd[4..6].trim_start_matches('0'), &ymd[6..])
+        } else {
+            "番組表を待っています".to_string()
+        };
+        t.draw(fb, 8.0, 60.0, &msg, 14.0, FG);
+        footer(fb, t, "Z←C→ 日付  T 今日  A 明日  R 再取得  Q 終了");
+        return;
+    };
+    let vs = venues_of(day);
+    if vs.is_empty() {
+        app.screen = Screen::Venues;
+    }
+    app.venue_sel = app.venue_sel.min(vs.len().saturating_sub(1));
+    match app.screen {
+        Screen::Venues => {
+            // 印が付く日は、見出しが長くて印が入らないので、アプリ名を省く
+            let title = if day.trend { dlabel.clone() } else { format!("KyoteiMania {dlabel}") };
+            header_mark(fb, t, app, &title, day.trend);
+            const ROW: i32 = 17;
+            let rows = 8usize;
+            if app.venue_sel < app.scroll {
+                app.scroll = app.venue_sel;
+            }
+            if app.venue_sel >= app.scroll + rows {
+                app.scroll = app.venue_sel + 1 - rows;
+            }
+            for (i, v) in vs.iter().enumerate().skip(app.scroll).take(rows) {
+                let y = 18 + (i - app.scroll) as i32 * ROW;
+                if i == app.venue_sel {
+                    fb.rect(0, y, fb.w as i32, ROW, SEL);
+                }
+                let its: Vec<&Item> = day.items.iter().filter(|it| it.race.venue == *v).collect();
+                let next = its.iter().find(|it| app.day_ofs != 0 || deadline_sec(&it.race).map(|d| d - sod > -60).unwrap_or(false));
+                let n5 = its.iter().filter(|it| it.pred.as_ref().map(|p| p.star == 5).unwrap_or(false)).count();
+                let yf = y as f32;
+                t.draw(fb, 4.0, yf, data::VENUES[(*v as usize).saturating_sub(1).min(23)], 13.0, FG);
+                let vt = day.results.as_ref().map(|_| tally(day, perms, Some(*v)));
+                match (vt, next) {
+                    (Some(tl), _) if tl.races > 0 => {
+                        t.draw(fb, 70.0, yf, &format!("本線 的中 {}/{}", tl.line_hits, tl.races), 13.0, FG);
+                    }
+                    (_, Some(it)) => {
+                        t.draw(fb, 70.0, yf, &format!("次 {}R {}", it.race.rno, it.race.deadline), 13.0, FG);
+                    }
+                    _ => {
+                        t.draw(fb, 70.0, yf, "終了", 13.0, DIM);
+                    }
+                }
+                let s5 = format!("★×{n5}"); // number of ★5 races at this venue
+                // 黄色の★のレースが 1 つでもある場は黄色、ほかは灰色(★5 がなければ暗い灰色)
+                let any_b1 = its.iter().any(|it| it.pred.as_ref().map(|p| p.b1).unwrap_or(false));
+                t.draw(fb, 180.0, yf, &s5, 13.0, if any_b1 { HI } else if n5 > 0 { STAR } else { DIM });
+                let marked = its.iter().filter(|it| app.marks.contains(&race_key(&ymd, &it.race))).count();
+                if marked > 0 {
+                    t.draw_right(fb, fb.w as f32 - 4.0, yf, &format!("通知{marked}"), 13.0, HI);
+                }
+            }
+            match day.results.as_ref().map(|_| tally(day, perms, None)) {
+                Some(tl) if tl.races > 0 => {
+                    let line = format!(
+                        "本線 的中{}/{} 回収{:.0}%  ボックス 的中{}/{} 回収{:.0}%",
+                        tl.line_hits, tl.races, tl.line_ret / (6.0 * tl.races as f64) * 100.0,
+                        tl.box_hits, tl.races, tl.box_ret / (24.0 * tl.races as f64) * 100.0
+                    );
+                    footer(fb, t, &line);
+                }
+                _ => {
+                    let all: Vec<&Item> = day.items.iter().collect();
+                    let plain = "F↑X↓ Enter選択 Tab時間順 Z←C→日付 T今日 A明日";
+                    draw_guide_footer(fb, t, app, &all, GuideKind::All, day.day_ref, "Enter Tab Z←C→ T A", plain);
+                }
+            }
+        }
+        Screen::Races | Screen::Detail => {
+            let v = vs[app.venue_sel];
+            let its = race_list_m(day, app.by_time, from_now(app, sod), app.only_b1, Some(v), mac_filter(app, perms));
+            app.race_sel = app.race_sel.min(its.len().saturating_sub(1));
+            let vname = venue_name(v);
+            if app.screen == Screen::Races {
+                let title = if app.by_time && app.only_mac {
+                    format!("マクロ {dlabel}")
+                } else if app.by_time && app.only_b1 {
+                    format!("黄色の★ {dlabel}")
+                } else if app.by_time && app.upcoming && app.day_ofs == 0 {
+                    format!("これから {dlabel}")
+                } else if app.by_time {
+                    format!("時間順 {dlabel}")
+                } else {
+                    format!("{vname} {dlabel}")
+                };
+                header_mark(fb, t, app, &title, day.trend);
+                const ROW: i32 = 17;
+                let rows = 8usize;
+                if app.race_sel < app.scroll {
+                    app.scroll = app.race_sel;
+                }
+                if app.race_sel >= app.scroll + rows {
+                    app.scroll = app.race_sel + 1 - rows;
+                }
+                for (i, it) in its.iter().enumerate().skip(app.scroll).take(rows) {
+                    let y = 18 + (i - app.scroll) as i32 * ROW;
+                    if i == app.race_sel {
+                        fb.rect(0, y, fb.w as i32, ROW, SEL);
+                    } else if app.mac_on && app.mac.actions.mark && mac_match(&app.mac, it, perms) {
+                        // マクロに当てはまるレースの印: 行の地の色
+                        fb.rect(0, y, fb.w as i32, ROW, MAC_BG);
+                    }
+                    let yf = y as f32;
+                    // 場ごとの一覧は R・時刻・★・4艇、時間順の一覧は 時刻・場・R・★・4艇 の並び
+                    let (x_star, x_boat, x_mark) = if app.by_time { (112.0, 180.0, 246.0) } else { (72.0, 140.0, 210.0) };
+                    if app.by_time {
+                        t.draw(fb, 2.0, yf, &it.race.deadline, 13.0, FG);
+                        t.draw(fb, 42.0, yf, venue_name(it.race.venue), 13.0, FG);
+                        t.draw_right(fb, 106.0, yf, &format!("{}R", it.race.rno), 13.0, FG);
+                    } else {
+                        t.draw_right(fb, 26.0, yf, &format!("{}R", it.race.rno), 13.0, FG);
+                        t.draw(fb, 32.0, yf, &it.race.deadline, 13.0, FG);
+                    }
+                    match &it.pred {
+                        Some(p) => {
+                            t.draw(fb, x_star, yf, &stars(p.star), 12.0, if p.b1 { HI } else { STAR });
+                            for (k, &b) in p.four.iter().enumerate() {
+                                boat_badge(fb, t, x_boat as i32 + k as i32 * 16, y + 2, b as u32 + 1, 13);
+                            }
+                        }
+                        None => {
+                            t.draw(fb, x_star, yf, "予想なし", 12.0, DIM);
+                        }
+                    }
+                    if app.marks.contains(&race_key(&ymd, &it.race)) {
+                        t.draw(fb, x_mark, yf, "通知", 13.0, HI);
+                    }
+                    let res = day.results.as_ref().and_then(|m| m.get(&(it.race.venue, it.race.rno)));
+                    if let Some(r) = res {
+                        let (txt, c) = result_mark(perms, it.pred.as_ref(), r);
+                        t.draw_right(fb, fb.w as f32 - 4.0, yf, &txt, 13.0, c);
+                    } else if app.day_ofs == 0 {
+                        let left = deadline_sec(&it.race).unwrap_or(0) - sod;
+                        let c = if left < 180 { RED } else if left < 300 { HI } else { FG };
+                        t.draw_right(fb, fb.w as f32 - 4.0, yf, &fmt_left(left), 13.0, c);
+                    }
+                }
+                if its.is_empty() {
+                    let msg = if app.only_mac {
+                        "マクロに当てはまるレースはありません"
+                    } else if app.only_b1 {
+                        "黄色の★のレースはありません"
+                    } else {
+                        "これから出るレースはありません"
+                    };
+                    t.draw(fb, 8.0, 60.0, msg, 14.0, FG);
+                }
+                // 結果のある日は、この一覧のレースの成績(会場一覧と同じ形)
+                let tl = tally_items(day, perms, &its);
+                if tl.races > 0 {
+                    let line = format!(
+                        "本線 的中{}/{} 回収{:.0}%  ボックス 的中{}/{} 回収{:.0}%",
+                        tl.line_hits, tl.races, tl.line_ret / (6.0 * tl.races as f64) * 100.0,
+                        tl.box_hits, tl.races, tl.box_ret / (24.0 * tl.races as f64) * 100.0
+                    );
+                    footer(fb, t, &line);
+                } else {
+                    // 「これから」の一覧の「本日の」目安は、その日の全レース(一部だけの平均では、普段と比べられない)
+                    let whole_day: Vec<&Item> = day.items.iter().collect();
+                    let upcoming = from_now(app, sod).is_some();
+                    let kind = if upcoming {
+                        GuideKind::All
+                    } else if !app.by_time {
+                        GuideKind::Mean
+                    } else if app.only_mac && app.mac_on {
+                        GuideKind::Mac
+                    } else if app.only_b1 {
+                        GuideKind::Yellow
+                    } else {
+                        GuideKind::All
+                    };
+                    let plain = if app.by_time {
+                        "F↑X↓ Enter詳細 Tab切替 S締切 G マクロ Z←C→日付 T今日"
+                    } else {
+                        "F↑X↓ Enter詳細 Tab時間順 S締切 G マクロ Z←C→日付 T今日"
+                    };
+                    draw_guide_footer(fb, t, app, if upcoming { &whole_day } else { &its }, kind, day.day_ref, "Enter Tab Z←C→ T", plain);
+                }
+            } else if let Some(it) = its.get(app.race_sel) {
+                let res = day.results.as_ref().and_then(|m| m.get(&(it.race.venue, it.race.rno)));
+                draw_detail(fb, t, app, &ymd, it, res, sod, pr, perms, venue_name(it.race.venue));
+            }
+        }
+        Screen::Help | Screen::Settings | Screen::Macro | Screen::MacroLoad | Screen::MacroShare | Screen::Before | Screen::Sim => {}
+    }
+    draw_banner(fb, t, app);
+}
+
+/// 下に出す知らせ(10 秒)。
+fn draw_banner(fb: &mut Fb, t: &Text, app: &App) {
+    if let Some((msg, at)) = &app.banner {
+        if at.elapsed() < Duration::from_secs(10) {
+            let y = fb.h as i32 - 32;
+            fb.rect(0, y, fb.w as i32, 32, HI);
+            t.draw(fb, 4.0, y as f32 + 6.0, msg, 16.0, BG);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Tally {
+    races: u32,
+    line_hits: u32,
+    line_ret: f64,
+    box_hits: u32,
+    box_ret: f64,
+    /// 結果のあるレースの、本線の的中確率の合計(的中の目安の記録用)。
+    p_sum: f64,
+}
+
+/// Day (or one venue) results of the main line and the box, 100 yen per combo.
+fn tally(day: &Day, perms: &[[usize; 3]], venue: Option<u32>) -> Tally {
+    let its: Vec<&Item> = day.items.iter().filter(|it| venue.map(|v| it.race.venue == v).unwrap_or(true)).collect();
+    tally_items(day, perms, &its)
+}
+
+/// The same for the races of a list (a venue, the races by time, the yellow stars, a macro).
+fn tally_items(day: &Day, perms: &[[usize; 3]], its: &[&Item]) -> Tally {
+    let mut tl = Tally::default();
+    let Some(res) = &day.results else { return tl };
+    for it in its.iter().copied() {
+        let (Some(p), Some(r)) = (&it.pred, res.get(&(it.race.venue, it.race.rno))) else { continue };
+        let bx = model::box_combos(perms, &p.four);
+        tl.races += 1;
+        tl.p_sum += p.p_line;
+        tl.line_ret += model::settle(perms, &p.line, r);
+        tl.box_ret += model::settle(perms, &bx, r);
+        if !r.void {
+            if let Some(c) = r.combo {
+                tl.line_hits += p.line.iter().any(|&i| perms[i] == c) as u32;
+                tl.box_hits += bx.iter().any(|&i| perms[i] == c) as u32;
+            }
+        }
+    }
+    tl
+}
+
+/// "1-2-4 ◎" style text: ◎ main line hit, ○ box hit, × miss.
+fn result_mark(perms: &[[usize; 3]], p: Option<&Prediction>, r: &data::RaceResult) -> (String, u16) {
+    if r.void {
+        return ("返還".into(), DIM);
+    }
+    let Some(c) = r.combo else { return ("結果なし".into(), DIM) };
+    let txt = format!("{}-{}-{}", c[0] + 1, c[1] + 1, c[2] + 1);
+    let Some(p) = p else { return (txt, FG) };
+    if p.line.iter().any(|&i| perms[i] == c) {
+        (format!("{txt} ◎{}円", r.yen), HI)
+    } else if p.four.iter().filter(|j| c.contains(j)).count() == 3 {
+        (format!("{txt} ○{}円", r.yen), GREEN)
+    } else {
+        (format!("{txt} ×"), DIM)
+    }
+}
+
+/// 直前情報の画面: 艇ごとの 展示タイム・チルト・体重・スタート展示(並びと ST)・部品交換と、水面気象。
+/// 再取得まで、あと何秒か(待ちがなければ None)。画面を描くたびに数え直すので、カウントダウンになる。
+fn wait_left(st: Option<&BeforeState>) -> Option<u64> {
+    let until = st?.wait_until?;
+    let left = until.checked_duration_since(Instant::now())?;
+    Some(left.as_secs() + 1)
+}
+
+fn draw_before(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
+    let Some((ymd, venue, rno, vname)) = app.before_race.as_ref() else { return };
+    header(fb, t, app, &format!("直前情報 {vname} {rno}R"));
+    let key = format!("{ymd}-{venue}-{rno}");
+    let st = store.before.get(&key);
+    let Some(info) = st.and_then(|s| s.info.as_ref()) else {
+        let msg = match (st, wait_left(st)) {
+            (_, Some(n)) => format!("あと{n}秒で再取得できます"),
+            (Some(s), _) if s.pending => s.note.clone().unwrap_or_else(|| "取得中…".to_string()),
+            (Some(s), _) => s.note.clone().unwrap_or_else(|| "取得できませんでした".into()),
+            (None, _) => "取得を待っています".to_string(),
+        };
+        t.draw(fb, 8.0, 56.0, &msg, 14.0, FG);
+        footer(fb, t, "R 再取得  E 展開  Esc 戻る");
+        return;
+    };
+    // 見出し
+    let h = 12.0;
+    for (x, s) in [(24.0, "展示"), (62.0, "チルト"), (104.0, "体重"), (146.0, "進入"), (186.0, "ST"), (222.0, "部品交換")] {
+        t.draw(fb, x, 17.0, s, h, DIM);
+    }
+    for (i, b) in info.boats.iter().enumerate().take(6) {
+        let y = 30 + i as i32 * 15;
+        boat_badge(fb, t, 2, y, b.frame as u32, 13);
+        let yf = y as f32 - 1.0;
+        let f1 = |v: Option<f64>, d: usize| v.map(|x| format!("{x:.d$}")).unwrap_or_else(|| "-".into());
+        t.draw(fb, 24.0, yf, &f1(b.et, 2), 12.0, FG);
+        t.draw(fb, 62.0, yf, &f1(b.tilt, 1), 12.0, FG);
+        t.draw(fb, 104.0, yf, &f1(b.weight, 1), 12.0, FG);
+        // スタート展示: この艇が、展示で何番目に並んだか(コース)と、ST
+        if let Some(se) = info.start_exh.iter().find(|x| x.boat == b.frame) {
+            t.draw(fb, 150.0, yf, &se.course.to_string(), 12.0, if se.course == b.frame { FG } else { HI });
+            let st = match (se.flag, se.st) {
+                (Some(f), Some(v)) => format!("{f}.{:02.0}", v.abs() * 100.0),
+                (None, Some(v)) => format!(".{:02.0}", v * 100.0),
+                _ => "-".into(),
+            };
+            t.draw(fb, 186.0, yf, &st, 12.0, if se.flag.is_some() { RED } else { FG });
+        }
+        let parts = b.parts.join(",");
+        t.draw(fb, 222.0, yf, &parts.chars().take(8).collect::<String>(), 11.0, if parts.is_empty() { DIM } else { HI });
+    }
+    // 水面気象
+    let w = &info.weather;
+    let f = |v: Option<f64>, u: &str| v.map(|x| format!("{x:.0}{u}")).unwrap_or_else(|| "-".into());
+    let wline = format!("{} 風{} 波{} 気温{}", w.weather.as_deref().unwrap_or("-"), f(w.wind, "m"), f(w.wave, "cm"), f(w.air_temp, "℃"));
+    t.draw(fb, 4.0, 124.0, &wline, 12.0, FG);
+    let age = st.and_then(|s| s.at).map(|a| a.elapsed().as_secs() / 60);
+    let note = match wait_left(st) {
+        Some(n) => Some(format!("あと{n}秒で再取得できます  E 展開  Esc 戻る")),
+        None => st.and_then(|s| s.note.clone()),
+    };
+    let foot = match (note, age) {
+        (Some(n), _) => n,
+        (None, Some(m)) => format!("{}分前に取得  R 再取得  E 展開  Esc 戻る", m),
+        _ => "R 再取得  E 展開  Esc 戻る".into(),
+    };
+    footer(fb, t, &foot);
+}
+
+/// 展開シミュレータの画面の状態を、レースの番組表と期別成績から作る(艇が 6 艇そろわないときは None)。
+fn sim_ctx_for(it: &Item, ymd: &str) -> Option<SimCtx> {
+    if !it.race.complete() {
+        return None;
+    }
+    let b: Vec<&data::Boat> = it.race.boats.iter().flatten().collect();
+    let arr = |f: &dyn Fn(&data::Boat) -> f64| -> [f64; 6] { std::array::from_fn(|j| f(b[j])) };
+    let base = sim::Input::pre_day(arr(&|x| x.nw), arr(&|x| x.lw), arr(&|x| x.motor2), arr(&|x| x.boat2), it.avg_st);
+    Some(SimCtx {
+        key: format!("{ymd}-{}-{}", it.race.venue, it.race.rno),
+        ymd: ymd.to_string(),
+        venue: it.race.venue,
+        rno: it.race.rno,
+        vname: venue_name(it.race.venue).to_string(),
+        pred: it.pred.clone(),
+        sess: sim::Session::new(base),
+        from_stage: 0,
+        moved_at: Instant::now() - Duration::from_secs(5),
+    })
+}
+
+/// 取れている直前情報から、シミュレータの入力にする分を作る。
+fn direct_of(store: &Store, key: &str) -> Option<sim::Direct> {
+    let info = store.before.get(key)?.info.as_ref()?;
+    let mut d = sim::Direct { wind: info.weather.wind, wave: info.weather.wave, ..Default::default() };
+    for b in info.boats.iter().filter(|b| (1..=6).contains(&b.frame)) {
+        d.et[b.frame as usize - 1] = b.et;
+        d.tilt[b.frame as usize - 1] = b.tilt;
+    }
+    let mut c = [0usize; 6];
+    for x in &info.start_exh {
+        if (1..=6).contains(&x.boat) && (1..=6).contains(&x.course) {
+            c[x.boat as usize - 1] = x.course as usize;
+        }
+    }
+    let mut sorted = c;
+    sorted.sort();
+    if sorted == [1, 2, 3, 4, 5, 6] {
+        d.course = Some(c);
+    }
+    Some(d)
+}
+
+#[allow(clippy::needless_range_loop)]
+/// 展開シミュレータ。スタート(STの棒)→ 1M → 2M → ゴールの 4 つの場面を、水面の上に並べる。
+fn draw_sim(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
+    let Some(cx) = app.sim.as_ref() else { return };
+    header(fb, t, app, &format!("展開ボード {} {}R", cx.vname, cx.rno));
+    let sess = &cx.sess;
+    let d = direct_of(store, &cx.key);
+    let inp = sess.input(d.as_ref());
+    let o = sim::simulate(&inp);
+    // 何を元にした予想か(直前情報は、取ってから何分たったかも)
+    let mode = if o.direct {
+        match store.before.get(&cx.key).and_then(|b| b.at) {
+            Some(at) => format!("直前情報{}分前", at.elapsed().as_secs() / 60),
+            None => "直前情報".to_string(),
+        }
+    } else {
+        "前日の予想".to_string()
+    };
+    // 場面の見出し(いまの場面を黄色)
+    let tabs = ["スタート", "1M", "2M", "ゴール", "予想"];
+    let mut x = 3.0;
+    for (i, name) in tabs.iter().enumerate() {
+        x = t.draw(fb, x, 15.0, name, 12.0, if i == sess.stage { HI } else { DIM }) + 8.0;
+    }
+    let what = ["STの棒(線は10〜90%の幅)", "最も多い展開(王冠は先頭)", "向正面の伸び足の順(伸1が最も伸びる)", "1着の確率(線は順位の幅)", "最終6点(モデル×展開)"][sess.stage];
+    t.draw_right(fb, 318.0, 15.0, what, 11.0, DIM);
+    if sess.stage == 4 {
+        let ns = draw_final_six(fb, t, cx.pred.as_ref(), &o);
+        sim_bottom(fb, t, sess, &o, false, Some(ns), &mode);
+        return;
+    }
+    if matches!(sess.stage, 1 | 2) {
+        draw_scene(fb, t, &inp, &o, sess);
+        sim_bottom(fb, t, sess, &o, false, None, &mode);
+        return;
+    }
+    // 水面(スタートとゴールの場面。艇はコースの順に上から並ぶ)
+    let (top, lane) = (30, 17);
+    fb.rect(0, top, 320, lane * 6, WATER);
+    for l in 1..6 {
+        fb.rect(0, top + lane * l, 320, 1, WATER_LINE);
+    }
+    let line_x = 236.0_f32;
+    if sess.stage == 0 {
+        for st in [0.05_f32, 0.10, 0.15, 0.20, 0.25] {
+            let gx = (line_x - 340.0 * st) as i32;
+            for yy in (top..top + lane * 6).step_by(4) {
+                fb.rect(gx, yy, 1, 2, rgb(120, 175, 205));
+            }
+        }
+        fb.rect(line_x as i32, top, 2, lane * 6, INK);
+    } else {
+        // ゴールのライン(白黒の市松)
+        for yy in (top..top + lane * 6).step_by(4) {
+            fb.rect(312, yy, 3, 4, if (yy - top) / 4 % 2 == 0 { INK } else { WATER });
+        }
+    }
+    let rank_x = |r: f64| -> f32 { 262.0 - (r as f32 - 1.0) * 42.0 };
+    let x_at = |stage: usize, i: usize| -> f32 {
+        if stage == 0 {
+            (line_x - 340.0 * o.st[i] as f32).clamp(16.0, 300.0) - 7.0
+        } else {
+            rank_x(o.rank[2][i])
+        }
+    };
+    let moving = sess.stage != cx.from_stage && matches!(cx.from_stage, 0 | 3) && cx.moved_at.elapsed() < Duration::from_millis(600);
+    let k = if moving { cx.moved_at.elapsed().as_secs_f32() / 0.6 } else { 1.0 };
+    let ease = k * k * (3.0 - 2.0 * k);
+    let from_stage = if matches!(cx.from_stage, 0 | 3) { cx.from_stage } else { sess.stage };
+    for i in 0..6 {
+        let c = inp.course[i];
+        let y = top + lane * (c as i32 - 1);
+        let typed = inp.st[i].is_some();
+        let target = x_at(sess.stage, i);
+        let px = if moving { x_at(from_stage, i) + (target - x_at(from_stage, i)) * ease } else { target };
+        let mut label = String::new();
+        let mut lcol = INK;
+        if !moving {
+            if sess.stage == 0 {
+                let st = o.st[i];
+                let bx0 = px + 7.0;
+                let bar = if i == 0 { rgb(120, 150, 175) } else { BOAT[i].0 };
+                if st >= 0.0 {
+                    fb.rect(bx0 as i32, y + 7, (line_x - bx0) as i32, 3, bar);
+                } else {
+                    fb.rect(line_x as i32, y + 7, (bx0 - line_x) as i32, 3, RED);
+                }
+                if !typed {
+                    let (lo, hi) = ((line_x - 340.0 * o.st_hi[i] as f32).clamp(16.0, 300.0), (line_x - 340.0 * o.st_lo[i] as f32).clamp(16.0, 300.0));
+                    fb.rect(lo as i32, y + 14, (hi - lo).max(1.0) as i32, 1, INK_DIM);
+                }
+                label = if st < 0.0 { format!("F.{:02.0}", -st * 100.0) } else { format!(".{:02.0}", st * 100.0) };
+                lcol = if st < 0.0 { RED } else if typed { INK_HI } else { INK_DIM };
+            } else {
+                let (lo, hi) = (rank_x(o.rank_hi[2][i]), rank_x(o.rank_lo[2][i]));
+                fb.rect(lo as i32 + 6, y + 15, ((hi - lo).max(1.0)) as i32, 1, INK_DIM);
+                label = format!("{:.0}%", o.win[i] * 100.0);
+                lcol = if o.order(2)[0] == i { INK_HI } else { INK };
+            }
+        }
+        let bx = px as i32;
+        draw_piece(fb, t, bx as f32 + 9.0, y as f32 + 8.5, 0.0, 19.0, 13.0, i);
+        if i == sess.sel {
+            for (rx, ry, rw, rh) in [(bx - 2, y + 1, 21, 1), (bx - 2, y + 16, 21, 1), (bx - 2, y + 1, 1, 16), (bx + 18, y + 1, 1, 16)] {
+                fb.rect(rx, ry, rw, rh, INK_HI);
+            }
+        }
+        if !label.is_empty() {
+            let lx = if sess.stage == 0 { line_x + 6.0 } else { px + 22.0 };
+            t.draw(fb, lx, y as f32 + 2.0, &label, 11.0, lcol);
+        }
+        if sess.stage == 0 && !moving && c != i + 1 {
+            t.draw(fb, 1.0, y as f32 + 2.0, &format!("{c}C"), 10.0, INK_HI);
+        }
+    }
+    sim_bottom(fb, t, sess, &o, moving, None, &mode);
+}
+
+/// 紅白のブイ(円すい)。(x, y) は底の中心。
+fn draw_buoy(fb: &mut Fb, x: i32, y: i32) {
+    for r in 0..14 {
+        let half = (r as f32 * 0.45) as i32 + 1; // 先が細い
+        let yy = y - 13 + r;
+        fb.rect(x - half, yy, half * 2 + 1, 1, RED);
+        if half >= 3 {
+            fb.rect(x - half / 3, yy, (half / 3) * 2 + 1, 1, rgb(250, 250, 250));
+        }
+    }
+    fb.rect(x - 8, y + 1, 17, 3, rgb(250, 250, 250));
+    fb.rect(x - 8, y + 2, 17, 1, RED);
+    fb.rect(x - 8, y + 4, 17, 1, INK_DIM);
+}
+
+/// 1M・2M の場面: 展開ボード。ブイを回る周回コースの上に、想定の展開の艇を置く。
+/// 艇はコースごとの道すじ(ブイを中心にした円弧と直線)の上にいて、向きは道すじの接線。
+/// 距離は、円弧の長さを内の艇と同じ角度の進み方にそろえて測る(同じ距離なら、並んで回っている)。
+/// 先頭の艇がブイに入る手前(1M は円弧に入って少し回ったところ)の瞬間で、後ろの艇は同じ時間だけ遅れた位置にいる。
+#[allow(clippy::needless_range_loop)]
+fn draw_scene(fb: &mut Fb, t: &Text, inp: &sim::Input, o: &sim::Output, sess: &sim::Session) {
+    use std::f32::consts::PI;
+    fb.rect(0, 30, 320, 102, WATER);
+    let sc = &o.scene;
+    let stage = sess.stage;
+    let order = if stage == 1 { &sc.order1m } else { &sc.order2m };
+    let (bx1, bx2, by) = (250.0_f32, 72.0_f32, 81.0_f32);
+    let r_ref = 12.0_f32; // 一番内のコースの半径(距離をそろえる基準)
+    // 半径 r の艇の道すじ: 下の直線(右へ)→ 1M の円弧 → 上の直線(左へ)→ 2M の円弧 → 下の直線
+    let path = |r: f32| -> Vec<(f32, f32)> {
+        let mut v = vec![(36.0, by + r), (bx1, by + r)];
+        for j in 1..=12 {
+            let f = PI * j as f32 / 12.0;
+            v.push((bx1 + r * f.sin(), by + r * f.cos()));
+        }
+        v.push((bx2, by - r));
+        for j in 1..=12 {
+            let f = PI * j as f32 / 12.0;
+            v.push((bx2 - r * f.sin(), by - r * f.cos()));
+        }
+        v.push((bx1 - 40.0, by + r));
+        v
+    };
+    let seg = |a: (f32, f32), b: (f32, f32)| ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+    // 線分 k の、そろえた長さ(円弧は r_ref / r 倍)
+    let eff = |pts: &[(f32, f32)], r: f32, k: usize| -> f32 {
+        let l = seg(pts[k], pts[k + 1]);
+        if (1..=12).contains(&k) || (14..=25).contains(&k) {
+            l * r_ref / r
+        } else {
+            l
+        }
+    };
+    let along = |pts: &[(f32, f32)], r: f32, d: f32| -> (f32, f32) {
+        let mut left = d.max(0.0);
+        for k in 0..pts.len() - 1 {
+            let l = eff(pts, r, k);
+            if left <= l || l == 0.0 {
+                let u = if l == 0.0 { 0.0 } else { left / l };
+                return (pts[k].0 + (pts[k + 1].0 - pts[k].0) * u, pts[k].1 + (pts[k + 1].1 - pts[k].1) * u);
+            }
+            left -= l;
+        }
+        *pts.last().unwrap_or(&(0.0, 0.0))
+    };
+    let len_to = |pts: &[(f32, f32)], r: f32, idx: usize| -> f32 { (0..idx).map(|k| eff(pts, r, k)).sum() };
+    // 艇ごとの回る半径。基本はコースの順(内ほど小さい)で、1M は決まり手によって変わる
+    //   逃げ: 先頭の 1 コースが小さく回る / 差し: 先頭が内側に切れ込み、すぐ内の艇は外へふくらむ
+    //   まくり: 先頭が外を大きく回って前に出る / まくり差し: 先頭が内に切れ込み、内の艇は外へふくらむ
+    let base_r = |c: usize| r_ref + 6.5 * (c as f32 - 1.0);
+    let lead = sc.leader;
+    let c_lead = inp.course[lead];
+    let rr: [f32; 6] = std::array::from_fn(|i| {
+        let c = inp.course[i];
+        let r = base_r(c);
+        let r = if stage != 1 {
+            r
+        } else {
+            match (sc.kim, i == lead) {
+                (1, true) | (3, true) => base_r(1),
+                (1, false) if c + 1 == c_lead => r + 9.0,
+                (3, false) if c < c_lead => r + 9.0,
+                (2, true) => r + 5.0,
+                _ => r,
+            }
+        };
+        r.min(45.0)
+    });
+    // スタートで遅れた艇は、その分(0.01 秒で約 1.5px)だけ後ろになる
+    let st_lag = |i: usize| -> f32 { (154.0 * (o.st[i] - o.st[lead]).max(0.0) as f32).min(40.0) };
+    let lead_path = path(rr[lead]);
+    // 先頭の艇の位置: 1M は円弧に入って少し回ったところ(決まり手の違いが見える)、2M は上の直線の終わり
+    let mut d_lead = if stage == 1 { len_to(&lead_path, rr[lead], 1) + 0.4 * PI * r_ref } else { len_to(&lead_path, rr[lead], 14) - 16.0 };
+    if stage == 1 && sc.kim == 2 {
+        d_lead += 10.0; // まくりは、内の艇より前に出る
+    }
+    let gap = 19.0; // 1 つ後ろの艇との距離(艇の長さより少し長く)
+    // ブイ(1M は右、2M は左)
+    let bb = if stage == 1 { bx1 } else { bx2 };
+    draw_buoy(fb, bb as i32, by as i32 + 3);
+    // 艇: 道すじの上の位置と、道すじの向き
+    let mut crown: Option<(f32, f32)> = None;
+    for i in 0..6 {
+        let pos = order.iter().position(|&b| b == i).unwrap_or(0) as f32;
+        let pts = path(rr[i]);
+        let d = (d_lead - gap * pos - if i == lead { 0.0 } else { st_lag(i) }).max(0.0);
+        let (x, y) = along(&pts, rr[i], d);
+        let (a, b) = (along(&pts, rr[i], d - 3.0), along(&pts, rr[i], d + 3.0));
+        draw_piece(fb, t, x, y, (b.1 - a.1).atan2(b.0 - a.0), 16.0, 10.0, i);
+        if i == sess.sel {
+            for (rx, ry, rw, rh) in [(-9.0, -7.0, 19, 1), (-9.0, 7.0, 19, 1), (-9.0, -7.0, 1, 15), (9.0, -7.0, 1, 15)] {
+                fb.rect((x + rx) as i32, (y + ry) as i32, rw, rh, INK_HI);
+            }
+        }
+        if stage == 2 {
+            // 向正面の伸び足の順(展示タイム、なければモーター)
+            let rank = 1 + (0..6).filter(|&j| o.straight[j] > o.straight[i]).count();
+            t.draw(fb, x - 8.0, y + 5.0, &format!("伸{rank}"), 9.0, INK_DIM);
+        }
+        if (stage == 1 && i == sc.leader) || (stage == 2 && i == sc.winner) {
+            crown = Some((x, y));
+        }
+    }
+    // 王冠(1M は先頭の艇、2M は 1着になる艇)
+    if let Some((x, y)) = crown {
+        let (x, y) = (x as i32, y as i32 - 14);
+        fb.rect(x - 4, y, 9, 2, INK_HI);
+        for dx in [-4, 0, 3] {
+            fb.rect(x + dx, y - 2, 2, 2, INK_HI);
+        }
+    }
+    // 決まり手(白い札)
+    let label = format!("{} {:.0}%", sim::KIM[sc.kim], sc.prob * 100.0);
+    let w = t.width(&label, 12.0) + 10.0;
+    fb.rect(3, 32, w as i32, 16, rgb(250, 250, 250));
+    t.draw(fb, 8.0, 32.0, &label, 12.0, INK);
+}
+
+/// 展開ボードの駒: 進む向き(ang、ラジアン。右が 0)を向いた、先の尖った艇の形。艇の色で塗って、濃い縁取りと艇番。
+#[allow(clippy::too_many_arguments)]
+fn draw_piece(fb: &mut Fb, t: &Text, cx: f32, cy: f32, ang: f32, len: f32, wid: f32, boat: usize) {
+    let (sn, cs) = ang.sin_cos();
+    let tip = (wid / 2.0).max(4.0);
+    let inside = |u: f32, v: f32, shrink: f32| -> bool {
+        let (l, w) = (len / 2.0 - shrink, wid / 2.0 - shrink);
+        if u < -l || u > l || v.abs() > w {
+            return false;
+        }
+        u <= l - tip || v.abs() <= (l - u) * w / tip
+    };
+    let r = (len / 2.0 + 2.0) as i32;
+    let (bg, fg) = BOAT[boat];
+    for dy in -r..=r {
+        for dx in -r..=r {
+            let (u, v) = (dx as f32 * cs + dy as f32 * sn, -(dx as f32) * sn + dy as f32 * cs);
+            if inside(u, v, 0.0) {
+                let c = if inside(u, v, 1.1) { bg } else { INK };
+                fb.rect(cx as i32 + dx, cy as i32 + dy, 1, 1, c);
+            }
+        }
+    }
+    let n = (boat + 1).to_string();
+    let w = t.width(&n, 10.0);
+    t.draw(fb, cx - w / 2.0 - 1.0, cy - 7.0, &n, 10.0, fg);
+}
+
+/// 一致で評価した最終予想の 6 点。モデルの 4 艇の中から、モデルの確率と展開の確率がどちらも高い買い目を選ぶ。
+fn draw_final_six(fb: &mut Fb, t: &Text, pred: Option<&model::Prediction>, o: &sim::Output) -> (usize, u8, bool) {
+    let Some(p) = pred else {
+        t.draw(fb, 8.0, 60.0, "このレースは番組表を読めなかったため予想がありません", 12.0, FG);
+        return (0, 0, false);
+    };
+    let six = sim::final_six(&p.four, &p.p, &o.tri);
+    t.draw(fb, 70.0, 30.0, "モデル", 10.0, DIM);
+    t.draw(fb, 128.0, 30.0, "展開", 10.0, DIM);
+    t.draw(fb, 186.0, 30.0, "一致率", 10.0, DIM);
+    // 黄色★のレース: 一覧と同じ基準(モデルの 4 艇が新旧 2 つの重みで同じで、順位の入れ替わりが大きい)。展開との一致は条件にしない
+    if p.b1 {
+        t.draw(fb, 240.0, 29.0, "黄色★のレース", 11.0, HI);
+    }
+    for (r, (i, mp, sp)) in six.iter().enumerate() {
+        let y = 41 + r as i32 * 15;
+        let c = sim::perms()[*i];
+        for (k, &b) in c.iter().enumerate() {
+            boat_badge(fb, t, 4 + k as i32 * 17, y, b as u32 + 1, 13);
+        }
+        t.draw(fb, 70.0, y as f32 - 1.0, &format!("{:.1}%", mp * 100.0), 12.0, FG);
+        t.draw(fb, 128.0, y as f32 - 1.0, &format!("{:.1}%", sp * 100.0), 12.0, FG);
+        // 一致: 2 つの確率の小さいほう ÷ 大きいほう(1 に近いほど、2 つが同じ見方)
+        let agree = mp.min(*sp) / mp.max(*sp).max(1e-9);
+        let col = if agree >= 0.8 { GREEN } else if agree >= 0.6 { FG } else { ORANGE };
+        t.draw(fb, 186.0, y as f32 - 1.0, &format!("{:.0}%", agree * 100.0), 12.0, col);
+        if p.line.contains(i) {
+            t.draw(fb, 236.0, y as f32 - 1.0, "本線", 11.0, DIM);
+        }
+    }
+    // 総合評価: 6 点が当たる見込みを、モデルと展開の平均で見て、本線の★と同じ区切りで 5 段階にする
+    let avg = six.iter().map(|x| x.1 + x.2).sum::<f64>() / 2.0;
+    let star = 1 + model::params().cuts.iter().filter(|&&c| c <= avg).count() as u8;
+    (six.iter().filter(|x| p.line.contains(&x.0)).count(), star, p.b1)
+}
+
+/// 総合評価の★ごとの、過去 1 年の的中率(%)。検証: 54,467 レース、モデルの 4 艇の中から選んだ 6 点。
+const FINAL_STAR_HIT: [u32; 5] = [24, 34, 41, 47, 56];
+
+/// 展開シミュレータの下の 1 行と、キーの案内。
+fn sim_bottom(fb: &mut Fb, t: &Text, sess: &sim::Session, o: &sim::Output, moving: bool, final6: Option<(usize, u8, bool)>, mode: &str) {
+    let edit = if sess.edited() { "・入力あり" } else { "" };
+    let line = if sess.stage == 4 {
+        let (_, star, _) = final6.unwrap_or((0, 0, false));
+        if star == 0 {
+            String::new()
+        } else {
+            format!("総合評価 {}{}  過去1年の的中 約{}%", "★".repeat(star as usize), "☆".repeat(5 - star as usize), FINAL_STAR_HIT[star as usize - 1])
+        }
+    } else if matches!(sess.stage, 1 | 2) {
+        let mut ks: Vec<usize> = (0..6).filter(|&k| o.kim_p[k] >= 0.005).collect();
+        ks.sort_by(|&a, &b| o.kim_p[b].partial_cmp(&o.kim_p[a]).unwrap_or(std::cmp::Ordering::Equal));
+        let list: Vec<String> = ks.iter().take(3).map(|&k| format!("{}{:.0}%", sim::KIM[k], o.kim_p[k] * 100.0)).collect();
+        format!("想定 {mode}{edit}  決まり手 {}", list.join(" "))
+    } else {
+        let mut idx = [0usize, 1, 2, 3, 4, 5];
+        idx.sort_by(|&a, &b| o.win[b].partial_cmp(&o.win[a]).unwrap_or(std::cmp::Ordering::Equal));
+        format!("想定 {mode}{edit}  1着 {}号艇{:.0}% {}号艇{:.0}% {}号艇{:.0}%", idx[0] + 1, o.win[idx[0]] * 100.0, idx[1] + 1, o.win[idx[1]] * 100.0, idx[2] + 1, o.win[idx[2]] * 100.0)
+    };
+    t.draw(fb, 2.0, if sess.stage == 4 { 131.0 } else { 135.0 }, &line, 11.0, FG);
+    if sess.stage == 4 {
+        let (n, _, yellow) = final6.unwrap_or((0, 0, false));
+        let note = if yellow { "黄色★: 過去1年の6点は的中33%・回収85%(検証中)".to_string() } else { format!("本線と同じ{n}点。回収率79%は本線と同程度") };
+        t.draw(fb, 2.0, 142.0, &note, 11.0, if yellow { HI } else { DIM });
+    }
+    if let Some(ty) = &sess.typing {
+        footer(fb, t, &format!("{}号艇のST {}  0〜9で打つ F=フライング Enter確定(空なら消す) Esc取消", sess.sel + 1, ty.label()));
+    } else {
+        footer(fb, t, "1-6艇 F↑X↓進入 S ST入力 Tab場面 D直前情報 I再取得 R戻す Esc戻る");
+    }
+    if moving {
+        FOOT_SCROLL.store(true, Ordering::Relaxed); // 舟が動いている間は、細かく描き直す
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_detail(fb: &mut Fb, t: &Text, app: &App, ymd: &str, it: &Item, res: Option<&data::RaceResult>, sod: i64, pr: &Params, perms: &[[usize; 3]], vname: &str) {
+    let r = &it.race;
+    header(fb, t, app, &format!("{vname} {}R {}", r.rno, r.deadline));
+    let mark = app.marks.contains(&race_key(ymd, r));
+    if app.day_ofs == 0 {
+        let left = deadline_sec(r).unwrap_or(0) - sod;
+        t.draw_right(fb, 200.0, 0.0, &fmt_left(left), 13.0, if left < 300 { HI } else { FG });
+    }
+    let scr = app.scratched.get(&race_key(ymd, r)).cloned().unwrap_or_default();
+    let adjusted = it.pred.as_ref().map(|p| if scr.is_empty() { p.clone() } else { model::select(pr, perms, p.p.clone(), &scr) });
+    let Some(p) = &adjusted else {
+        t.draw(fb, 8.0, 60.0, "このレースは番組表を読めなかったため予想がありません", 12.0, FG);
+        footer(fb, t, "Esc戻る Z←C→前後");
+        return;
+    };
+    // left: six boats
+    t.draw(fb, 22.0, 17.0, "級", 11.0, DIM);
+    t.draw_right(fb, 74.0, 17.0, "勝率", 11.0, DIM);
+    t.draw_right(fb, 112.0, 17.0, "3着内%", 11.0, DIM);
+    for j in 0..6 {
+        let y = 31 + j as i32 * 15;
+        let yf = y as f32 - 1.0;
+        let inset = p.four.contains(&j);
+        if inset {
+            fb.rect(0, y - 1, 116, 15, rgb(28, 36, 52));
+        }
+        boat_badge(fb, t, 3, y, j as u32 + 1, 13);
+        if scr.contains(&j) {
+            t.draw(fb, 22.0, yf, "欠場", 12.0, RED);
+            continue;
+        }
+        if let Some(b) = &r.boats[j] {
+            t.draw(fb, 22.0, yf, &b.grade, 12.0, FG);
+            t.draw_right(fb, 74.0, yf, &format!("{:.2}", b.nw), 12.0, FG);
+        }
+        t.draw_right(fb, 112.0, yf, &format!("{:.0}", p.top3[j] * 100.0), 12.0, if inset { HI } else { FG });
+    }
+    // right: star, line or box
+    let x0 = 124.0;
+    t.draw(fb, x0, 17.0, &stars(p.star), 14.0, if p.b1 { HI } else { STAR });
+    if mark {
+        t.draw_right(fb, fb.w as f32 - 4.0, 17.0, "通知", 13.0, HI);
+    }
+    let ss = star_stat(pr, p.star);
+    if !app.show_box {
+        let hit = ss.map(|s| format!("本線6点 的中 約{:.0}%", s.line_hit * 100.0)).unwrap_or_default();
+        t.draw(fb, x0, 34.0, &hit, 12.0, FG);
+        for (k, &i) in p.line.iter().enumerate() {
+            let x = x0 + (k / 3) as f32 * 98.0;
+            let y = 52.0 + (k % 3) as f32 * 17.0;
+            t.draw(fb, x, y, &combo_text(perms, i), 14.0, FG);
+            t.draw(fb, x + 50.0, y + 2.0, &format!("{:.1}%", p.p[i] * 100.0), 11.0, DIM);
+        }
+        let roi = ss.map(|s| format!("過去の回収率 約{:.0}%", s.line_roi * 100.0)).unwrap_or_default();
+        t.draw(fb, x0, 106.0, &roi, 11.0, DIM);
+    } else {
+        let hit = ss.map(|s| format!("ボックス24点 的中 約{:.0}%", s.box_hit * 100.0)).unwrap_or_default();
+        t.draw(fb, x0, 34.0, &hit, 12.0, FG);
+        let mut four = p.four.clone();
+        four.sort();
+        let s: Vec<String> = four.iter().map(|b| (b + 1).to_string()).collect();
+        t.draw(fb, x0, 54.0, &format!("{} ボックス", s.join("・")), 16.0, FG);
+        let roi = ss.map(|s| format!("過去の回収率 約{:.0}%", s.box_roi * 100.0)).unwrap_or_default();
+        t.draw(fb, x0, 80.0, &roi, 11.0, DIM);
+    }
+    let note = if let Some(r) = res {
+        let (txt, _) = result_mark(perms, Some(p), r);
+        let line_ret = model::settle(perms, &p.line, r);
+        let box_ret = model::settle(perms, &model::box_combos(perms, &p.four), r);
+        format!("結果 {txt}  本線{:.0}円/600円 ボックス{:.0}円/2400円", line_ret * 100.0, box_ret * 100.0)
+    } else if scr.is_empty() {
+        "1〜6: 欠場の艇を入れて予想し直す".to_string()
+    } else {
+        "欠場の艇を除いて予想し直しました(★は目安)".to_string()
+    };
+    t.draw(fb, 2.0, 124.0, &format!("{}  {}", r.name, note), 11.0, DIM);
+    footer(fb, t, "B本線/ボックス E展開 I直前情報 S締切通知 Z←C→前後 Esc戻る H説明");
+}
+
+fn draw_settings(fb: &mut Fb, t: &Text, app: &App) {
+    header(fb, t, app, "設定");
+    let cache = CACHE_SD.load(Ordering::SeqCst);
+    let wifi = WIFI_RESET.load(Ordering::SeqCst);
+    let sleep = SLEEP_SECS.load(Ordering::SeqCst);
+    let onoff = |b: bool| if b { "する".to_string() } else { "しない".to_string() };
+    let rows = [("キャッシュをSDに残す", onoff(cache)), ("通信が続けて失敗したらWi-Fiをつなぎ直す", onoff(wifi)), ("画面を暗くするまで", sleep_label(sleep))];
+    for (i, (name, val)) in rows.iter().enumerate() {
+        let y = 18 + i as i32 * 17;
+        if i == app.settings_sel {
+            fb.rect(0, y, fb.w as i32, 17, SEL);
+        }
+        t.draw(fb, 4.0, y as f32, name, if i == 1 { 11.0 } else { 13.0 }, FG);
+        t.draw_right(fb, fb.w as f32 - 4.0, y as f32, val, 13.0, HI);
+    }
+    let sleep_text = if sleep == 0 {
+        "キーを押さなくても、画面を暗くしません。".to_string()
+    } else {
+        format!("キーを{sleep}秒押さないと、画面を暗くします。")
+    };
+    let lines: [&str; 5] = match (app.settings_sel, cache, wifi) {
+        (2, _, _) => [
+            sleep_text.as_str(),
+            "Z←C→ で 15秒・30秒・60秒・90秒・120秒・",
+            "しない から選びます(既定は30秒)。",
+            "暗い間も、締切の通知は鳴ります。",
+            "長くすると、電池の減りが早くなります。",
+        ],
+        (0, true, _) => [
+            "取得したファイルを、圧縮したままSDに残します。",
+            "再起動のあとも使います。1週間より前の日は消します。",
+            "SDカードは書き込める回数に限りがあり、",
+            "この設定は書き込みを増やして寿命を縮めます。",
+            "期別成績は、設定にかかわらず期ごとに1回残します。",
+        ],
+        (0, false, _) => [
+            "番組表と選手と場の表は、メモリ上に置き、",
+            "再起動すると消えます。SDには書きません。",
+            "期別成績だけは、期ごとに1回SDに残します。",
+            "「する」にすると、番組表と表も残せますが、",
+            "SDカードへの書き込みが増え、寿命を縮めます。",
+        ],
+        (_, _, true) => [
+            "通信の失敗が3回続いたら、Wi-Fiを切って、",
+            "つなぎ直します(10分に1回まで)。",
+            "つなぎ直している間は、ほかのアプリの通信も",
+            "途切れます。端末のnmcliを使い、許可がなければ",
+            "何もしません。",
+        ],
+        (_, _, false) => [
+            "通信の失敗が続いても、Wi-Fiには触りません。",
+            "「する」にすると、3回続けて通信に失敗したとき、",
+            "Wi-Fiを切って、つなぎ直します(10分に1回まで)。",
+            "つなぎ直している間は、ほかのアプリの通信も",
+            "途切れます。",
+        ],
+    };
+    for (i, l) in lines.iter().enumerate() {
+        t.draw(fb, 6.0, 74.0 + i as f32 * 16.0, l, 12.0, FG);
+    }
+    footer(fb, t, "F↑X↓ 選ぶ  Enter Z←C→ 切替  Esc戻る");
+}
+
+/// マクロに当てはまるレースの行の地の色。
+const MAC_BG: u16 = rgb(16, 56, 34);
+
+const ACTION_NAMES: [&str; 4] = ["当てはまるレースの一覧(Tab)", "締切の通知を自動で付ける", "一覧で印を付ける", "成績を集計してSDに残す"];
+
+fn action_value(a: &macros::Actions, i: usize) -> bool {
+    [a.list, a.notify, a.mark, a.tally][i]
+}
+
+fn toggle_action(a: &mut macros::Actions, i: usize) {
+    match i {
+        0 => a.list = !a.list,
+        1 => a.notify = !a.notify,
+        2 => a.mark = !a.mark,
+        _ => a.tally = !a.tally,
+    }
+}
+
+fn draw_macro(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, perms: &[[usize; 3]], ymd: &str) {
+    match app.screen {
+        Screen::MacroLoad => {
+            header(fb, t, app, "マクロを読み込む(SD)");
+            if app.load_names.is_empty() {
+                t.draw(fb, 8.0, 40.0, "SDに保存したマクロはありません", 13.0, FG);
+            }
+            let top = app.load_sel.saturating_sub(7);
+            for (i, (stem, n)) in app.load_names.iter().enumerate().skip(top).take(8) {
+                let y = 18 + (i - top) as i32 * 17;
+                if i == app.load_sel {
+                    fb.rect(0, y, fb.w as i32, 17, SEL);
+                }
+                t.draw(fb, 6.0, y as f32, n, 13.0, FG);
+                if macros::is_sample(stem) {
+                    let w = t.width("サンプル", 11.0);
+                    t.draw(fb, fb.w as f32 - w - 6.0, y as f32 + 2.0, "サンプル", 11.0, DIM);
+                }
+            }
+            match &app.del_armed {
+                Some(_) => footer(fb, t, "もう一度 D で消します(元に戻せません)  ほかのキーでやめる"),
+                None => footer(fb, t, "F↑X↓ 選ぶ  Enter 読み込んで編集  C コピー  D 消す  Esc 戻る"),
+            }
+            return;
+        }
+        Screen::MacroShare => {
+            let code = macros::share_code(&app.mac);
+            header(fb, t, app, "マクロを共有");
+            // ファイルで渡す方法(端末どうし)と、共有コード(文字列で渡すとき)
+            let fname = app.mac_stem.clone().or_else(|| macros::file_stem(&app.mac.name)).map(|s| format!("{s}.json")).unwrap_or_else(|| "(先に W で保存してください)".into());
+            let mut lines: Vec<(String, u16)> = vec![
+                ("ファイルで渡す".into(), HI),
+                (format!("ファイル: {fname}"), FG),
+                ("置き場所(SD): ~/.local/share/kyoteimania/macros/".into(), FG),
+                ("受け取った人は同じ場所に置くと、L の一覧に出ます".into(), DIM),
+                ("共有コードで渡す(受け取った人は I で打ち込む)".into(), HI),
+            ];
+            let groups: Vec<&str> = code.split('-').collect();
+            for line in groups.chunks(6) {
+                lines.push((line.join("-"), FG));
+            }
+            for (i, (l, c)) in lines.iter().enumerate() {
+                t.draw(fb, 6.0, 20.0 + i as f32 * 15.0, l, 12.0, *c);
+            }
+            footer(fb, t, "Esc 戻る");
+            return;
+        }
+        _ => {}
+    }
+    let name = if app.mac.name.is_empty() { "(名前なし)".to_string() } else { app.mac.name.clone() };
+    let title = format!("マクロ {name}{}", if app.mac_on { " 使用中" } else { "" });
+    header(fb, t, app, &title);
+    let n = macro_rows(app);
+    app.mac_sel = app.mac_sel.min(n.saturating_sub(1));
+    let rows = 5usize;
+    if app.mac_sel < app.mac_scroll {
+        app.mac_scroll = app.mac_sel;
+    }
+    if app.mac_sel >= app.mac_scroll + rows {
+        app.mac_scroll = app.mac_sel + 1 - rows;
+    }
+    let nc = app.mac.conds.len();
+    for i in app.mac_scroll..(app.mac_scroll + rows).min(n) {
+        let y = 18 + (i - app.mac_scroll) as i32 * 17;
+        let sel = i == app.mac_sel;
+        if sel {
+            fb.rect(0, y, fb.w as i32, 17, SEL);
+        }
+        let yf = y as f32;
+        if i < nc {
+            let c = &app.mac.conds[i];
+            // 並びは 項目・値・比べ方(「★の数 3 以上」)。選んでいる所(0 項目、1 比べ方、2 値)を黄色に
+            let op = if sel && app.mac_part == 1 { c.op.name() } else { c.op.text() };
+            let parts = [(macros::field_name(c.field), 0u8), (c.value_text(), 2), (op.to_string(), 1)];
+            let mut x = 6.0;
+            let (join, col) = match (i, c.or) {
+                (0, _) => ("IF", DIM),
+                (_, false) => ("AND", DIM),
+                (_, true) => ("OR", HI),
+            };
+            t.draw(fb, x, yf, join, 12.0, col);
+            x += 34.0;
+            if c.open > 0 {
+                let o = "(".repeat(c.open as usize);
+                t.draw(fb, x, yf, &o, 13.0, HI);
+                x += t.width(&o, 13.0) + 2.0;
+            }
+            for (p, k) in parts.iter() {
+                if p.is_empty() {
+                    continue;
+                }
+                let col = if sel && app.mac_part == *k { HI } else { FG };
+                t.draw(fb, x, yf, p, 13.0, col);
+                x += t.width(p, 13.0) + 6.0;
+            }
+            if c.close > 0 {
+                t.draw(fb, x - 4.0, yf, &")".repeat(c.close as usize), 13.0, HI);
+            }
+        } else {
+            let a = i - nc;
+            t.draw(fb, 6.0, yf, ACTION_NAMES[a], 12.0, FG);
+            t.draw_right(fb, fb.w as f32 - 4.0, yf, if action_value(&app.mac.actions, a) { "する" } else { "しない" }, 13.0, HI);
+        }
+    }
+    // 成績: 表示中の日(結果があれば)と、SD の記録の累計
+    let mut lines: Vec<String> = vec![];
+    if !macros::parens_ok(&app.mac.conds) {
+        lines.push("かっこが合っていません(何にも当てはまりません)".into());
+    }
+    if let Some(day) = store.days.get(ymd) {
+        let its: Vec<&Item> = day.items.iter().filter(|it| mac_match(&app.mac, it, perms)).collect();
+        let r = macro_day_result(app, day, perms);
+        if r.races > 0 {
+            lines.push(format!("この日 {}R中{}R 本線 的中{}/{} 回収{:.0}% ボックス回収{:.0}%", day.items.len(), its.len(), r.line_hits, r.races, r.line_roi(), r.box_roi()));
+            // 予想(目安)と、実際の的中率: 補正した確率が合っているかを、条件ごとに見られる
+            lines.push(format!("本線の的中率 {:.0}%(目安 {:.0}%)  ボックスの的中率 {:.0}%", r.line_hits as f64 / r.races as f64 * 100.0, r.p_sum / r.races as f64 * 100.0, r.box_hits as f64 / r.races as f64 * 100.0));
+        } else {
+            lines.push(format!("この日 当てはまるレース {}R / {}R", its.len(), day.items.len()));
+        }
+    }
+    if let Some(stem) = &app.mac_stem {
+        let mut sum = macros::DayResult::default();
+        let h = macros::history(stem);
+        for r in h.values() {
+            sum.add(r);
+        }
+        if sum.races > 0 {
+            lines.push(format!("記録 {}日 {}R 本線 的中{} 回収{:.0}% ボックス回収{:.0}%", h.len(), sum.races, sum.line_hits, sum.line_roi(), sum.box_roi()));
+        }
+    }
+    if lines.len() < 3 {
+        lines.push("過去に高く見えても偶然のことが多く、今後も同じとは限りません。".into());
+    }
+    for (i, l) in lines.iter().enumerate() {
+        let col = if l.starts_with("かっこ") { HI } else if l.starts_with("過去") { DIM } else { FG };
+        t.draw(fb, 4.0, 106.0 + i as f32 * 14.0, l, 11.0, col);
+    }
+    if let Some(ni) = &app.name_in {
+        draw_name_input(fb, t, ni);
+        return;
+    }
+    match &app.input {
+        Some((Input::Code, s)) => footer(fb, t, &format!("共有コード: {s}_  Enter 読む  Esc やめる")),
+        None if app.mac_stem.as_deref().is_some_and(macros::is_sample) => {
+            footer(fb, t, "サンプル(編集不可) L→C でコピー  G使う K共有 E新規")
+        }
+        None => footer(fb, t, "Enter 切替 ZC 変更 A足す D消す W保存 L読込 E新規 G使う H 他"),
+    }
+}
+
+/// 名前の入力の欄(画面の下)。確定した文字・打っているかな(下線)・変換中の文節(今の文節は色を変える)。
+fn draw_name_input(fb: &mut Fb, t: &Text, ni: &name_input::NameInput) {
+    let (y, size) = (fb.h as i32 - 40, 13.0_f32);
+    fb.rect(0, y - 2, fb.w as i32, 40, BG);
+    fb.rect(0, y - 2, fb.w as i32, 1, DIM);
+    let badge = if ni.kana_on { "あ" } else { "A" };
+    let mut x = 4.0;
+    t.draw(fb, x, y as f32, &format!("名前[{badge}]"), size, HI);
+    x += t.width(&format!("名前[{badge}]"), size) + 6.0;
+    t.draw(fb, x, y as f32, &ni.text, size, FG);
+    x += t.width(&ni.text, size);
+    let (kana, segs, cur) = ni.preedit();
+    if !kana.is_empty() {
+        let w = t.width(&kana, size);
+        t.draw(fb, x, y as f32, &kana, size, FG);
+        fb.rect(x as i32, y + size as i32 + 2, w as i32, 1, FG);
+        x += w;
+    }
+    for (i, s) in segs.iter().enumerate() {
+        let w = t.width(s, size);
+        if i == cur {
+            fb.rect(x as i32, y - 1, w as i32 + 1, size as i32 + 4, SEL);
+        }
+        t.draw(fb, x, y as f32, s, size, FG);
+        fb.rect(x as i32, y + size as i32 + 2, (w as i32 - 1).max(1), 1, FG);
+        x += w + 1.0;
+    }
+    if segs.is_empty() {
+        t.draw(fb, x, y as f32, "_", size, FG);
+    }
+    let hint = match ni.candidate() {
+        Some((i, n)) => format!("候補 {i}/{n}  Space次 ↑前 ←→文節 ZC文節の長さ Enter確定 Esc戻す"),
+        None => "Tab あ/A  Space 変換  Enter 決定  BS 消す  Esc やめる".into(),
+    };
+    footer(fb, t, &hint);
+}
+
+/// 説明の画面のページ数(draw_help の pages と同じ数にする)。
+const HELP_PAGES: usize = 10;
+
+fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
+    header(fb, t, app, "説明");
+    let pages: Vec<Vec<String>> = vec![
+        vec![
+            "前日までの情報で3連単を予想します。".into(),
+            "番組表・期別成績・グレード・前日までの成績".into(),
+            "当日の展示・気象・オッズは使いません。".into(),
+            "4艇: 3着以内に入る確率の高い4艇".into(),
+            "本線: 4艇の中で確率の高い6点".into(),
+            "★: 本線が当たる見込みの5段階".into(),
+            "場の一覧の★×N: その場の★5のレースの数".into(),
+            "Z← C→: 1週間前から明日まで。過去は結果と的中".into(),
+        ],
+        {
+            let mut v = vec![format!("過去の成績(学習 {})", pr.train), "★  本線的中 回収率 ボックス的中 回収率".into()];
+            for s in 1..=5u8 {
+                if let Some(x) = star_stat(pr, s) {
+                    v.push(format!("{}  {:>4.0}%  {:>4.0}%   {:>4.0}%  {:>4.0}%", s, x.line_hit * 100.0, x.line_roi * 100.0, x.box_hit * 100.0, x.box_roi * 100.0));
+                }
+            }
+            v
+        },
+        vec![
+            "投票の機能はありません。購入は20歳以上。".into(),
+            "どの買い方も回収率は100%に届きません。".into(),
+            "続けて買うと、平均では損をします。".into(),
+            "予想は参考です。無理のない範囲で。".into(),
+            "のめり込みの相談は、公的な相談窓口へ。".into(),
+            "中止・欠場は公式の発表をご覧ください。".into(),
+            "欠場の艇を含む買い目と中止のレースは返還。".into(),
+        ],
+        vec![
+            "黄色の★の見方".into(),
+            "3着以内に入りやすい4艇と、1着になりやすい".into(),
+            "上位4艇が同じで、順位の差が大きいレースです。".into(),
+            "新旧2つの重みの両方で当てはまるものだけです。".into(),
+            "学習に使っていない1年のボックスの回収率は、".into(),
+            "黄色が約79%、それ以外が約73%でした。".into(),
+            "どちらも100%には届かず、検証中です。".into(),
+            "展開ボードの「予想」にも、同じ基準で出します。".into(),
+        ],
+        vec![
+            "日付の横の ↑".into(),
+            "黄色の★のレースの本線で、直近7日の回収率が".into(),
+            "直近28日を上回っている日です。".into(),
+            "検証中の印で、おすすめではありません。".into(),
+            "回収率は100%に届かない見込みです。".into(),
+            "印がない日は、上回っていない日か、".into(),
+            "データがない日です。".into(),
+        ],
+        vec![
+            "下の行の「本日の的中の目安」".into(),
+            "その一覧のレースの、本線が当たる確率の平均です。".into(),
+            "高め・低めは、過去1年の普段と比べた上位・下位2割".into(),
+            "です。学習に使っていない1年では、高めの日は低め".into(),
+            "の日より的中率が、全レースで約2ポイント、黄色の".into(),
+            "★で約12ポイント高く、回収率の差は見えません。".into(),
+            "マクロは、28日分の記録がたまると比べます。".into(),
+            "5本に満たない一覧は、高め・低めを付けません。".into(),
+        ],
+        vec![
+            "キー操作".into(),
+            "F↑ X↓: 選ぶ  Enter: 開く  Esc: 戻る".into(),
+            "Z← C→: 一覧で日付、詳細で前後のレース".into(),
+            "Tab: 場→これから→時間順→黄色の★のみ".into(),
+            "T: 今日  A: 明日  B: 本線とボックス".into(),
+            "S: 締切の5分前と3分前に、音と表示で知らせる".into(),
+            "1〜6: 欠場の艇を入れて、予想し直す".into(),
+            "M: 音  V: 音量  R: 再取得  P: 設定".into(),
+        ],
+        vec![
+            "展開ボード(詳細で E。I は直前情報→展開へ)".into(),
+            "予想のモデルとは別の式で、スタート→1M→2M→".into(),
+            "ゴールの並びを出します。進入(F↑X↓)や ST(S)を".into(),
+            "入力すると出し直し、なければ平均STから引きます。".into(),
+            "D: 直前情報(展示タイム・チルト・風・波)を反映。".into(),
+            "「予想」: 両方が高い6点と、総合評価の★です。".into(),
+            "過去1年は本線と同程度で、上回りません。".into(),
+            "1M・2Mの展開は推定です。".into(),
+        ],
+        vec![
+            "マクロ(G): 条件でレースを絞り込みます".into(),
+            "Enter: 項目→値→比べ方  Z C: 変える".into(),
+            "A: 足す D: 消す O: AND/OR 9: ( 0: ) G: 使う".into(),
+            "N: 名前(Tab かな/英数  Space 漢字に変換)".into(),
+            "W: 保存(上書き) E: 新規 L: 読込・コピー・消す".into(),
+            "K: 共有  I: コードを打込".into(),
+            "動き: 一覧・締切の通知・印・成績の集計".into(),
+            "Lの一覧に例が7つ(編集・消去はできません)".into(),
+        ],
+        vec![
+            "マクロの新しい項目(当たりやすさの目安)".into(),
+            "軸: 4艇で1着の確率が最大の艇".into(),
+            "上位3艇: 4艇のうち3着内の上位3艇".into(),
+            "4位と5位の差: 大きいほど4艇に絞れる".into(),
+            "(3着内の確率を補正前で、大きい順に)".into(),
+            "軸1着流し: 軸1着、2・3着は残り3艇".into(),
+            "本日の目安: 低め・普段並み・高め".into(),
+            "回収率が上がる条件ではありません。".into(),
+        ],
+    ];
+    debug_assert_eq!(pages.len(), HELP_PAGES);
+    let page = &pages[app.help_page.min(pages.len() - 1)];
+    for (i, l) in page.iter().enumerate() {
+        t.draw(fb, 6.0, 20.0 + i as f32 * 17.0, l, 13.0, FG);
+    }
+    footer(fb, t, &format!("Z←C→ ページ {}/{}  Esc戻る", app.help_page + 1, pages.len()));
+}
+
+fn check_alerts(app: &mut App, store: &Store, perms: &[[usize; 3]]) {
+    let (today, sod) = jst_now();
+    let Some(day) = store.days.get(&today) else { return };
+    for it in &day.items {
+        let key = race_key(&today, &it.race);
+        // 手で付けた通知と、マクロの「締切の通知を自動で付ける」に当てはまるレース
+        let by_macro = app.mac_on && app.mac.actions.notify && mac_match(&app.mac, it, perms);
+        if !app.marks.contains(&key) && !by_macro {
+            continue;
+        }
+        let Some(d) = deadline_sec(&it.race) else { continue };
+        let left = d - sod;
+        let stage = if (241..=300).contains(&left) {
+            5
+        } else if (121..=180).contains(&left) {
+            3
+        } else {
+            continue;
+        };
+        if !app.alerted.insert((key, stage)) {
+            continue;
+        }
+        let vname = data::VENUES[(it.race.venue as usize).saturating_sub(1).min(23)];
+        let four = it.pred.as_ref().map(|p| p.four.iter().map(|b| (b + 1).to_string()).collect::<Vec<_>>().join("")).unwrap_or_default();
+        app.banner = Some((format!("{stage}分前 {vname} {}R  4艇 {four}", it.race.rno), Instant::now()));
+        if !app.muted {
+            play(stage, VOLUMES[app.vol]);
+        }
+    }
+}
+
+
+fn main() {
+    load_settings();
+    unsafe {
+        let h = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        libc::signal(libc::SIGTERM, h);
+        libc::signal(libc::SIGINT, h);
+        libc::signal(libc::SIGHUP, h);
+    }
+    let mut fb = match Fb::open() {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("kyoteimania: /dev/fb0: {e}");
+            std::process::exit(1);
+        }
+    };
+    let Some(text) = Text::load() else {
+        eprintln!("kyoteimania: font not found: {FONT_PATH}");
+        std::process::exit(1);
+    };
+    let pr = model::params();
+    let perms = model::perms();
+    let mut keys = Keys::open();
+    let store = Arc::new(Mutex::new(Store::default()));
+    let refresh = Arc::new(AtomicBool::new(false));
+    {
+        let (s, r) = (store.clone(), refresh.clone());
+        std::thread::spawn(move || loader(s, r));
+        let s = store.clone();
+        std::thread::spawn(move || before_worker(s));
+        let s = store.clone();
+        std::thread::spawn(move || deadline_worker(s));
+    }
+    let mut app = App {
+        screen: Screen::Venues,
+        back: Screen::Venues,
+        day_ofs: 0,
+        venue_sel: 0,
+        race_sel: 0,
+        scroll: 0,
+        show_box: false,
+        marks: HashSet::new(),
+        alerted: HashSet::new(),
+        banner: None,
+        before_race: None, sim: None, before_goto_sim: false, sim_refetch: None,
+        muted: false,
+        vol: 1,
+        status: read_status(),
+        help_page: 0,
+        scratched: HashMap::new(),
+        by_time: false,
+        upcoming: false,
+        only_b1: false,
+        settings_sel: 0,
+        mac: macros::Macro::default(),
+        mac_stem: None,
+        mac_on: false,
+        mac_sel: 0,
+        mac_part: 0,
+        mac_scroll: 0,
+        only_mac: false,
+        input: None,
+        name_in: None,
+        anthy: None,
+        load_names: vec![],
+        del_armed: None,
+        load_sel: 0,
+    };
+    macros::install_samples();
+    // 前に使っていたマクロ(SD に保存したもの)を読み込んで使う
+    if let Ok(stem) = std::fs::read_to_string(active_macro_path()) {
+        if let Ok(m) = macros::load(stem.trim()) {
+            app.mac = m;
+            app.mac_stem = Some(stem.trim().to_string());
+            app.mac_on = true;
+        }
+    }
+    let mut history_at = Instant::now() - Duration::from_secs(3600);
+    let mut backlight = Backlight::new();
+    let mut last_input = Instant::now();
+    let mut asleep = false;
+    let mut status_at = Instant::now();
+    let mut last_draw = Instant::now() - Duration::from_secs(10);
+    while !STOP.load(Ordering::SeqCst) {
+        let mut dirty = false;
+        let mut pressed = keys.poll();
+        if !pressed.is_empty() {
+            last_input = Instant::now();
+            if asleep {
+                asleep = false;
+                backlight.on();
+                pressed.clear();
+                dirty = true;
+            }
+        }
+        let (today, _) = jst_now();
+        for k in pressed {
+            if !(app.screen == Screen::MacroLoad && k == KEY_D) {
+                app.del_armed = None;
+            }
+            // サンプルは編集できない(見る・使う・共有はできる)。直すときはコピーしてから
+            if app.screen == Screen::Macro
+                && app.input.is_none()
+                && app.name_in.is_none()
+                && app.mac_stem.as_deref().is_some_and(macros::is_sample)
+                && matches!(k, KEY_A | KEY_D | KEY_N | KEY_O | KEY_9 | KEY_0 | KEY_W | KEY_Z | KEY_C | KEY_LEFT | KEY_RIGHT | KEY_ENTER)
+            {
+                app.banner = Some(("サンプルは編集できません。L の一覧で C でコピーしてから直します".into(), Instant::now()));
+                continue;
+            }
+            dirty = true;
+            let ymd = add_days(&today, app.day_ofs);
+            // 名前の入力(英数字とかな漢字): ほかのキー操作より先に受ける
+            if let Some(ni) = app.name_in.as_mut() {
+                use name_input::Key as NK;
+                let conv = ni.converting();
+                let nk = match k {
+                    KEY_ESC => Some(NK::Esc),
+                    KEY_BACKSPACE => Some(NK::Back),
+                    KEY_ENTER => Some(NK::Enter),
+                    KEY_TAB => Some(NK::Tab),
+                    KEY_SPACE => Some(NK::Space),
+                    KEY_LEFT => Some(NK::Left),
+                    KEY_RIGHT => Some(NK::Right),
+                    KEY_UP => Some(NK::Up),
+                    KEY_DOWN => Some(NK::Down),
+                    KEY_Z if conv => Some(NK::Shrink),
+                    KEY_C if conv => Some(NK::Grow),
+                    _ => key_char(k).map(NK::Char),
+                };
+                if let Some(nk) = nk {
+                    match ni.key(nk, &mut app.anthy) {
+                        name_input::Done::Continue => {}
+                        name_input::Done::Cancel => app.name_in = None,
+                        name_input::Done::Accept(name) => {
+                            app.name_in = None;
+                            if !name.is_empty() {
+                                app.mac.name = name;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            // 打ち込みの欄: ほかのキー操作より先に受ける
+            if let Some((kind, text)) = app.input.as_mut() {
+                match k {
+                    KEY_ESC => app.input = None,
+                    KEY_BACKSPACE => {
+                        text.pop();
+                    }
+                    KEY_ENTER => {
+                        let (kind, text) = (*kind, text.clone());
+                        app.input = None;
+                        match kind {
+                            Input::Code => match macros::from_share_code(&text) {
+                                Ok(m) => {
+                                    app.mac = m;
+                                    app.mac_stem = None;
+                                    app.mac_sel = 0;
+                                    app.banner = Some(("共有コードを読み込みました(W で SD に保存)".into(), Instant::now()));
+                                }
+                                Err(e) => app.banner = Some((e.into(), Instant::now())),
+                            },
+                        }
+                    }
+                    _ => {
+                        if let Some(c) = key_char(k) {
+                            if text.chars().count() < 90 {
+                                text.push(c);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if app.screen == Screen::Sim && app.sim.as_ref().is_some_and(|c| c.sess.typing.is_some()) {
+                // スタートのタイミングを数字で打ち込んでいる間
+                if let Some(cx) = app.sim.as_mut() {
+                    match k {
+                        2..=10 => cx.sess.type_digit(k as u32 - 1),
+                        KEY_0 => cx.sess.type_digit(0),
+                        KEY_F => cx.sess.toggle_flying(),
+                        KEY_ENTER => cx.sess.confirm_typing(),
+                        KEY_ESC => cx.sess.typing = None,
+                        KEY_BACKSPACE => {
+                            if let Some(t) = cx.sess.typing.as_mut() {
+                                if t.digits.pop().is_none() {
+                                    cx.sess.typing = None;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if cx.sess.typing.as_ref().is_some_and(|t| t.digits.len() >= 2) {
+                        cx.sess.confirm_typing();
+                    }
+                }
+                continue;
+            }
+            match (app.screen, k) {
+                (_, KEY_Q) => STOP.store(true, Ordering::SeqCst),
+                (_, KEY_M) => app.muted = !app.muted,
+                (_, KEY_V) => {
+                    app.vol = (app.vol + 1) % VOLUMES.len();
+                    if !app.muted {
+                        play(5, VOLUMES[app.vol]);
+                    }
+                }
+                (sc, KEY_R) if sc != Screen::Before && sc != Screen::Sim => refresh.store(true, Ordering::SeqCst),
+                (Screen::Help, KEY_ESC | KEY_BACKSPACE | KEY_H) => app.screen = app.back,
+                (Screen::Help, KEY_LEFT | KEY_Z) => app.help_page = app.help_page.saturating_sub(1),
+                (Screen::Help, KEY_RIGHT | KEY_C) => app.help_page = (app.help_page + 1).min(HELP_PAGES - 1),
+                (Screen::Settings, KEY_ESC | KEY_BACKSPACE | KEY_P) => app.screen = app.back,
+                (Screen::Settings, KEY_UP | KEY_F) => app.settings_sel = app.settings_sel.saturating_sub(1),
+                (Screen::Settings, KEY_DOWN | KEY_X) => app.settings_sel = (app.settings_sel + 1).min(2),
+                (Screen::Settings, KEY_ENTER | KEY_LEFT | KEY_RIGHT | KEY_Z | KEY_C) if app.settings_sel == 2 => {
+                    let dir = if matches!(k, KEY_LEFT | KEY_Z) { -1 } else { 1 };
+                    SLEEP_SECS.store(next_sleep(SLEEP_SECS.load(Ordering::SeqCst), dir), Ordering::SeqCst);
+                    save_settings();
+                }
+                (Screen::Settings, KEY_ENTER | KEY_LEFT | KEY_RIGHT | KEY_Z | KEY_C) if app.settings_sel == 1 => {
+                    WIFI_RESET.fetch_xor(true, Ordering::SeqCst);
+                    save_settings();
+                }
+                (Screen::Settings, KEY_ENTER | KEY_LEFT | KEY_RIGHT | KEY_Z | KEY_C) => {
+                    let on = !CACHE_SD.load(Ordering::SeqCst);
+                    CACHE_SD.store(on, Ordering::SeqCst);
+                    save_settings();
+                    if !on {
+                        // しないに戻したら、SDに残っていた番組表と表を消す(期別成績は残す)
+                        let _ = std::fs::remove_dir_all(sd_cache_dir().join("prog"));
+                        let _ = std::fs::remove_dir_all(sd_cache_dir().join("table"));
+                    }
+                    // 置き場所が変わるので、読み込み済みのファイルを書き直す
+                    if on {
+                        RESAVE.store(true, Ordering::SeqCst);
+                    }
+                }
+                (Screen::MacroShare, KEY_ESC | KEY_BACKSPACE) => app.screen = Screen::Macro,
+                (Screen::MacroLoad, KEY_ESC | KEY_BACKSPACE) => app.screen = Screen::Macro,
+                (Screen::MacroLoad, KEY_UP | KEY_F) => app.load_sel = app.load_sel.saturating_sub(1),
+                (Screen::MacroLoad, KEY_DOWN | KEY_X) => app.load_sel = (app.load_sel + 1).min(app.load_names.len().saturating_sub(1)),
+                (Screen::MacroLoad, KEY_ENTER) => {
+                    if let Some((stem, _)) = app.load_names.get(app.load_sel).cloned() {
+                        match macros::load(&stem) {
+                            Ok(m) => {
+                                app.mac = m;
+                                app.mac_stem = Some(stem.clone());
+                                app.mac_on = true;
+                                app.mac_sel = 0;
+                                save_active_macro(Some(&stem));
+                                app.screen = Screen::Macro;
+                            }
+                            Err(e) => app.banner = Some((format!("読み込めません: {e}"), Instant::now())),
+                        }
+                    }
+                }
+                (Screen::MacroLoad, KEY_C) => {
+                    if let Some((stem, _)) = app.load_names.get(app.load_sel).cloned() {
+                        match macros::copy(&stem) {
+                            Ok(new) => {
+                                app.load_names = macros::list_named();
+                                app.load_sel = app.load_names.iter().position(|(s, _)| *s == new).unwrap_or(0);
+                                app.banner = Some(("コピーしました(Enter で読み込んで編集)".into(), Instant::now()));
+                            }
+                            Err(e) => app.banner = Some((format!("コピーできません: {e}"), Instant::now())),
+                        }
+                    }
+                }
+                (Screen::MacroLoad, KEY_D) => {
+                    if let Some((stem, _)) = app.load_names.get(app.load_sel).cloned() {
+                        if macros::is_sample(&stem) {
+                            app.banner = Some(("サンプルは消せません".into(), Instant::now()));
+                            continue;
+                        }
+                        if app.del_armed.as_deref() != Some(stem.as_str()) {
+                            app.del_armed = Some(stem);
+                            continue;
+                        }
+                        app.del_armed = None;
+                        macros::remove(&stem);
+                        if app.mac_stem.as_deref() == Some(stem.as_str()) {
+                            app.mac_stem = None;
+                            save_active_macro(None);
+                        }
+                        app.load_names = macros::list_named();
+                        app.load_sel = app.load_sel.min(app.load_names.len().saturating_sub(1));
+                    }
+                }
+                (Screen::Macro, KEY_ESC | KEY_BACKSPACE) => app.screen = app.back,
+                (Screen::Macro, KEY_UP | KEY_F) => {
+                    app.mac_sel = app.mac_sel.saturating_sub(1);
+                    app.mac_part = 0;
+                }
+                (Screen::Macro, KEY_DOWN | KEY_X) => {
+                    app.mac_sel = (app.mac_sel + 1).min(macro_rows(&app).saturating_sub(1));
+                    app.mac_part = 0;
+                }
+                (Screen::Macro, KEY_ENTER) => {
+                    let nc = app.mac.conds.len();
+                    if app.mac_sel < nc {
+                        app.mac_part = match app.mac_part { 0 => 2, 2 => 1, _ => 0 }; // 項目 → 値 → 比べ方(画面の並び)
+                    } else {
+                        toggle_action(&mut app.mac.actions, app.mac_sel - nc);
+                    }
+                }
+                (Screen::Macro, KEY_LEFT | KEY_Z | KEY_RIGHT | KEY_C) => {
+                    let dir = if matches!(k, KEY_RIGHT | KEY_C) { 1 } else { -1 };
+                    let nc = app.mac.conds.len();
+                    let part = app.mac_part;
+                    if let Some(c) = app.mac.conds.get_mut(app.mac_sel) {
+                        match part {
+                            0 => c.next_field(dir),
+                            1 => c.next_op(dir),
+                            _ => c.step(dir),
+                        }
+                    } else if app.mac_sel >= nc {
+                        toggle_action(&mut app.mac.actions, app.mac_sel - nc);
+                    }
+                }
+                (Screen::Macro, KEY_A) => {
+                    let at = (app.mac_sel + 1).min(app.mac.conds.len());
+                    app.mac.conds.insert(at, macros::Cond::new(macros::Field::Star));
+                    app.mac_sel = at;
+                    app.mac_part = 0;
+                }
+                (Screen::Macro, KEY_D) => {
+                    if app.mac_sel < app.mac.conds.len() {
+                        app.mac.conds.remove(app.mac_sel);
+                    }
+                }
+                (Screen::Macro, KEY_N) => app.name_in = Some(name_input::NameInput::new(&app.mac.name)),
+                (Screen::Macro, KEY_I) => app.input = Some((Input::Code, String::new())),
+                (Screen::Macro, KEY_K) => app.screen = Screen::MacroShare,
+                (Screen::Macro, KEY_W) => {
+                    // 読み込んだマクロ(サンプル以外)は同じファイルに上書き。新しいマクロとサンプルを直したものは、名前から新しいファイルにする
+                    let own = app.mac_stem.clone().filter(|s| !macros::is_sample(s));
+                    let target = own.clone().or_else(|| macros::file_stem(&app.mac.name));
+                    if app.mac.name.trim().is_empty() || target.is_none() {
+                        app.name_in = Some(name_input::NameInput::new(""));
+                        app.banner = Some(("名前を付けてから保存します".into(), Instant::now()));
+                    } else if own.is_none() && target.as_deref().is_some_and(macros::is_sample) {
+                        app.name_in = Some(name_input::NameInput::new(&app.mac.name));
+                        app.banner = Some(("サンプルは書き換えません。別の名前を付けて保存します".into(), Instant::now()));
+                    } else if own.is_none() && target.as_deref().is_some_and(macros::exists) {
+                        app.name_in = Some(name_input::NameInput::new(&app.mac.name));
+                        app.banner = Some(("同じ名前のマクロがあります。別の名前を付けてください".into(), Instant::now()));
+                    } else {
+                        let stem = target.unwrap_or_default();
+                        match macros::save_as(&app.mac, &stem) {
+                            Ok(_) => {
+                                let stem = Some(stem);
+                                app.mac_stem = stem.clone();
+                                if app.mac_on {
+                                    save_active_macro(stem.as_deref());
+                                }
+                                app.banner = Some((format!("SDに保存しました: {}", app.mac.name), Instant::now()));
+                            }
+                            Err(e) => app.banner = Some((format!("保存できません: {e}"), Instant::now())),
+                        }
+                    }
+                }
+                (Screen::Macro, KEY_O) => {
+                    // 2 つ目からの条件: 前の条件と AND / OR のどちらでつなぐか
+                    if app.mac_sel > 0 && app.mac_sel < app.mac.conds.len() {
+                        let c = &mut app.mac.conds[app.mac_sel];
+                        c.or = !c.or;
+                    }
+                }
+                (Screen::Macro, KEY_9 | KEY_0) => {
+                    // 選んでいる条件の前の「(」・後ろの「)」の数を 0〜3 で回す
+                    if let Some(c) = app.mac.conds.get_mut(app.mac_sel) {
+                        let n = if k == KEY_9 { &mut c.open } else { &mut c.close };
+                        *n = (*n + 1) % 4;
+                    }
+                }
+                (Screen::Macro, KEY_E) => {
+                    // 新しいマクロを作る(今のマクロは使うのをやめる)
+                    app.mac = macros::Macro::default();
+                    app.mac_stem = None;
+                    app.mac_sel = 0;
+                    app.mac_part = 0;
+                    if app.mac_on {
+                        app.mac_on = false;
+                        save_active_macro(None);
+                    }
+                    app.banner = Some(("新しいマクロ: 条件を組み、N で名前、W で保存".into(), Instant::now()));
+                }
+                (Screen::Macro, KEY_L) => {
+                    app.load_names = macros::list_named();
+                    app.load_sel = 0;
+                    app.screen = Screen::MacroLoad;
+                }
+                (Screen::Macro, KEY_G) => {
+                    app.mac_on = !app.mac_on;
+                    if !app.mac_on {
+                        app.only_mac = false;
+                    }
+                    save_active_macro(if app.mac_on { app.mac_stem.as_deref() } else { None });
+                }
+                (s @ (Screen::Venues | Screen::Races | Screen::Detail), KEY_G) => {
+                    app.back = s;
+                    app.screen = Screen::Macro;
+                }
+                (s, KEY_P) => {
+                    app.back = s;
+                    app.screen = Screen::Settings;
+                }
+                (s, KEY_H) => {
+                    app.back = s;
+                    app.screen = Screen::Help;
+                    app.help_page = 0;
+                }
+                (Screen::Venues, KEY_ESC | KEY_BACKSPACE) => STOP.store(true, Ordering::SeqCst),
+                (Screen::Venues, KEY_UP | KEY_F) => app.venue_sel = app.venue_sel.saturating_sub(1),
+                (Screen::Venues, KEY_DOWN | KEY_X) => app.venue_sel += 1,
+                (Screen::Venues, KEY_TAB) => {
+                    // 全場のレースを時間順に並べた一覧へ。今日は、今の時刻以降のレースだけから始める
+                    app.by_time = true;
+                    app.only_b1 = false;
+                    app.upcoming = app.day_ofs == 0;
+                    app.screen = Screen::Races;
+                    app.scroll = 0;
+                    app.race_sel = 0;
+                }
+                (Screen::Races, KEY_TAB) => {
+                    let (_, sod) = jst_now();
+                    let st = store.lock().unwrap();
+                    if app.by_time && app.only_mac {
+                        // マクロの一覧から、場の一覧へ
+                        app.by_time = false;
+                        app.only_mac = false;
+                        app.screen = Screen::Venues;
+                        app.scroll = 0;
+                    } else if app.by_time && app.only_b1 && app.mac_on && app.mac.actions.list {
+                        // 黄色の★だけから、マクロに当てはまるレースの一覧へ
+                        app.only_b1 = false;
+                        app.only_mac = true;
+                        app.race_sel = 0;
+                        app.scroll = 0;
+                    } else if app.by_time && app.only_b1 {
+                        // 黄色の★だけから、場の一覧へ
+                        app.by_time = false;
+                        app.only_b1 = false;
+                        app.screen = Screen::Venues;
+                        app.scroll = 0;
+                    } else if app.by_time && !app.upcoming {
+                        // 全レースの時間順から、黄色の★だけの時間順へ(今日は、これからのレースから始める)
+                        let mut sel = 0;
+                        if app.day_ofs == 0 {
+                            if let Some(day) = st.days.get(&ymd) {
+                                sel = race_list(day, true, None, true, None).iter().position(|it| deadline_sec(&it.race).map(|d| d - sod > -60).unwrap_or(false)).unwrap_or(0);
+                            }
+                        }
+                        app.only_b1 = true;
+                        app.race_sel = sel;
+                        app.scroll = 0;
+                    } else if app.by_time {
+                        // 「これから」から、全レースの時間順へ(今のレースの近くを選ぶ)
+                        let mut sel = 0;
+                        if let Some(day) = st.days.get(&ymd) {
+                            let now = race_list(day, true, Some(sod), false, None).first().map(|it| (it.race.venue, it.race.rno));
+                            if let Some(c) = now {
+                                sel = race_list(day, true, None, false, None).iter().position(|it| (it.race.venue, it.race.rno) == c).unwrap_or(0);
+                            }
+                        }
+                        app.upcoming = false;
+                        app.race_sel = sel;
+                        app.scroll = 0;
+                    } else {
+                        // 場ごとの一覧から、全レースの時間順の一覧へ(同じレースを選んだまま)
+                        let mut sel = 0;
+                        if let Some(day) = st.days.get(&ymd) {
+                            let vs = venues_of(day);
+                            if let Some(v) = vs.get(app.venue_sel) {
+                                let cur = race_list(day, false, None, false, Some(*v)).get(app.race_sel).map(|it| (it.race.venue, it.race.rno));
+                                if let Some(c) = cur {
+                                    sel = race_list(day, true, None, false, None).iter().position(|it| (it.race.venue, it.race.rno) == c).unwrap_or(0);
+                                }
+                            }
+                        }
+                        app.by_time = true;
+                        app.upcoming = false;
+                        app.only_b1 = false;
+                        app.race_sel = sel;
+                        app.scroll = 0;
+                    }
+                }
+                (Screen::Venues, KEY_ENTER) => {
+                    app.by_time = false;
+                    app.only_b1 = false;
+                    app.screen = Screen::Races;
+                    app.scroll = 0;
+                    // start at the next race of the day
+                    let st = store.lock().unwrap();
+                    if let Some(day) = st.days.get(&ymd) {
+                        let vs = venues_of(day);
+                        if let Some(v) = vs.get(app.venue_sel) {
+                            let (_, sod) = jst_now();
+                            let its: Vec<&Item> = day.items.iter().filter(|it| it.race.venue == *v).collect();
+                            app.race_sel = if app.day_ofs == 0 {
+                                its.iter().position(|it| deadline_sec(&it.race).map(|d| d > sod).unwrap_or(false)).unwrap_or(0)
+                            } else {
+                                0
+                            };
+                        }
+                    }
+                }
+                (Screen::Venues | Screen::Races, KEY_T | KEY_A | KEY_LEFT | KEY_Z | KEY_RIGHT | KEY_C) => {
+                    let ofs = match k {
+                        KEY_T => 0,
+                        KEY_A => 1,
+                        KEY_LEFT | KEY_Z => app.day_ofs - 1,
+                        _ => app.day_ofs + 1,
+                    };
+                    let st = store.lock().unwrap();
+                    switch_day(&mut app, &st, &today, ofs);
+                }
+                (Screen::Races, KEY_ESC | KEY_BACKSPACE) => {
+                    app.by_time = false;
+                    app.only_b1 = false;
+                    app.only_mac = false;
+                    app.screen = Screen::Venues;
+                    app.scroll = 0;
+                }
+                (Screen::Races, KEY_UP | KEY_F) => app.race_sel = app.race_sel.saturating_sub(1),
+                (Screen::Races, KEY_DOWN | KEY_X) => app.race_sel += 1,
+                (Screen::Races, KEY_ENTER) => app.screen = Screen::Detail,
+                (Screen::Detail, KEY_ESC | KEY_BACKSPACE) => app.screen = Screen::Races,
+                (Screen::Detail, KEY_LEFT | KEY_Z | KEY_UP | KEY_F) => app.race_sel = app.race_sel.saturating_sub(1),
+                (Screen::Detail, KEY_RIGHT | KEY_C | KEY_DOWN | KEY_X) => app.race_sel += 1,
+                (Screen::Detail, KEY_B) => app.show_box = !app.show_box,
+                (Screen::Detail, KEY_I) => {
+                    // 直前情報(展示のあとのページ)。今日のレースだけ。取るのは、押したレースの 1 ページ
+                    if app.day_ofs != 0 {
+                        app.banner = Some(("直前情報は、今日のレースだけ取れます".into(), Instant::now()));
+                    } else {
+                        let st = store.lock().unwrap();
+                        if let Some(day) = st.days.get(&ymd) {
+                            let vs = venues_of(day);
+                            if let Some(v) = vs.get(app.venue_sel) {
+                                let its = race_list_m(day, app.by_time, from_now(&app, jst_now().1), app.only_b1, Some(*v), mac_filter(&app, &perms));
+                                if let Some(it) = its.get(app.race_sel) {
+                                    let key = format!("{ymd}-{}-{}", it.race.venue, it.race.rno);
+                                    // 展示のあとの直前情報が、60 秒以内に取れていればそれを使う。展示の前に取ったもの(展示タイムが空)や、古いものは、再取得する
+                                    let again = st.before.get(&key).is_some_and(|s| s.pending || (s.info.as_ref().is_some_and(|i| i.complete()) && s.at.is_some_and(|t| t.elapsed() < Duration::from_secs(60))));
+                                    app.before_race = Some((ymd.clone(), it.race.venue, it.race.rno, venue_name(it.race.venue).to_string()));
+                                    app.screen = Screen::Before;
+                                    app.before_goto_sim = true;
+                                    if !again {
+                                        if let Ok(mut g) = BEFORE_REQ.lock() {
+                                            *g = Some((ymd.clone(), it.race.venue, it.race.rno));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                (Screen::Detail, KEY_E) => {
+                    // 展開シミュレータ(前日の予想の入力は、番組表と期別成績だけ。直前情報は、取れていれば使う)
+                    let st = store.lock().unwrap();
+                    if let Some(day) = st.days.get(&ymd) {
+                        let vs = venues_of(day);
+                        if let Some(v) = vs.get(app.venue_sel) {
+                            let its = race_list_m(day, app.by_time, from_now(&app, jst_now().1), app.only_b1, Some(*v), mac_filter(&app, &perms));
+                            if let Some(it) = its.get(app.race_sel) {
+                                match sim_ctx_for(it, &ymd) {
+                                    Some(cx) => {
+                                        app.sim = Some(cx);
+                                        app.screen = Screen::Sim;
+                                    }
+                                    None => app.banner = Some(("このレースは番組表を読めなかったため、展開を出せません".into(), Instant::now())),
+                                }
+                            }
+                        }
+                    }
+                }
+                (Screen::Before, KEY_E) => {
+                    // 直前情報を受け取ったあと、そのまま展開へ(受け取った直前情報を使う)
+                    let st = store.lock().unwrap();
+                    if let Some((d, v, r, _)) = app.before_race.clone() {
+                        let it = st.days.get(&d).and_then(|day| day.items.iter().find(|it| it.race.venue == v && it.race.rno == r));
+                        match it.and_then(|it| sim_ctx_for(it, &d)) {
+                            Some(cx) => {
+                                app.sim = Some(cx);
+                                app.screen = Screen::Sim;
+                            }
+                            None => app.banner = Some(("このレースは番組表を読めなかったため、展開を出せません".into(), Instant::now())),
+                        }
+                    }
+                }
+                (Screen::Sim, KEY_ESC | KEY_BACKSPACE) => app.screen = Screen::Detail,
+                (Screen::Sim, 2..=7) => {
+                    if let Some(cx) = app.sim.as_mut() {
+                        cx.sess.sel = (k - 2) as usize;
+                    }
+                }
+                (Screen::Sim, KEY_UP | KEY_F | KEY_DOWN | KEY_X) => {
+                    let delta = if matches!(k, KEY_UP | KEY_F) { -1 } else { 1 };
+                    let st = store.lock().unwrap();
+                    if let Some(cx) = app.sim.as_mut() {
+                        let d = direct_of(&st, &cx.key);
+                        cx.sess.move_course(delta, d.as_ref());
+                    }
+                }
+                (Screen::Sim, KEY_LEFT | KEY_Z) => {
+                    if let Some(cx) = app.sim.as_mut() {
+                        let n = (cx.sess.stage + 4) % 5;
+                        cx.go(n);
+                    }
+                }
+                (Screen::Sim, KEY_RIGHT | KEY_C | KEY_TAB) => {
+                    if let Some(cx) = app.sim.as_mut() {
+                        let n = (cx.sess.stage + 1) % 5;
+                        cx.go(n);
+                    }
+                }
+                (Screen::Sim, KEY_S | KEY_ENTER) => {
+                    if let Some(cx) = app.sim.as_mut() {
+                        cx.sess.start_typing();
+                    }
+                }
+                (Screen::Sim, KEY_R) => {
+                    if let Some(cx) = app.sim.as_mut() {
+                        cx.sess.reset();
+                    }
+                }
+                (Screen::Sim, KEY_D) => {
+                    // 直前情報を使う/使わない。まだ取っていなければ、取る(今日のレースだけ)
+                    let st = store.lock().unwrap();
+                    if let Some(cx) = app.sim.as_mut() {
+                        let have = st.before.get(&cx.key).is_some_and(|b| b.info.is_some());
+                        if have {
+                            cx.sess.use_direct = !cx.sess.use_direct;
+                        } else if app.day_ofs != 0 {
+                            app.banner = Some(("直前情報は、今日のレースだけ取れます".into(), Instant::now()));
+                        } else {
+                            cx.sess.use_direct = true;
+                            let pending = st.before.get(&cx.key).is_some_and(|b| b.pending);
+                            if !pending {
+                                if let Ok(mut g) = BEFORE_REQ.lock() {
+                                    *g = Some((cx.ymd.clone(), cx.venue, cx.rno));
+                                }
+                            }
+                            app.banner = Some(("直前情報を取っています".into(), Instant::now()));
+                        }
+                    }
+                }
+                (Screen::Sim, KEY_I) => {
+                    // 直前情報を再取得する(展示の前に取ったあとや、時間がたったあとに。再取得の間隔は取得の側で守る)
+                    let st = store.lock().unwrap();
+                    if let Some(cx) = app.sim.as_ref() {
+                        if app.day_ofs != 0 {
+                            app.banner = Some(("直前情報は、今日のレースだけ取れます".into(), Instant::now()));
+                        } else if st.before.get(&cx.key).is_some_and(|b| b.pending) {
+                            app.banner = Some(("直前情報を取っています".into(), Instant::now()));
+                        } else {
+                            if let Ok(mut g) = BEFORE_REQ.lock() {
+                                *g = Some((cx.ymd.clone(), cx.venue, cx.rno));
+                            }
+                            app.sim_refetch = Some(st.before.get(&cx.key).map(|b| b.seq).unwrap_or(0));
+                            app.banner = Some(("直前情報を再取得しています".into(), Instant::now()));
+                        }
+                    }
+                }
+                (Screen::Before, KEY_ESC | KEY_BACKSPACE) => app.screen = Screen::Detail,
+                (Screen::Before, KEY_R) => {
+                    if let Some((d, v, r, _)) = &app.before_race {
+                        if let Ok(mut g) = BEFORE_REQ.lock() {
+                            *g = Some((d.clone(), *v, *r));
+                        }
+                    }
+                }
+                (Screen::Detail, 2..=7) => {
+                    let j = (k - 2) as usize; // KEY_1 = 2 .. KEY_6 = 7
+                    let st = store.lock().unwrap();
+                    if let Some(day) = st.days.get(&ymd) {
+                        let vs = venues_of(day);
+                        if let Some(v) = vs.get(app.venue_sel) {
+                            let its = race_list_m(day, app.by_time, from_now(&app, jst_now().1), app.only_b1, Some(*v), mac_filter(&app, &perms));
+                            if let Some(it) = its.get(app.race_sel) {
+                                let e = app.scratched.entry(race_key(&ymd, &it.race)).or_default();
+                                if let Some(pos) = e.iter().position(|x| *x == j) {
+                                    e.remove(pos);
+                                } else if e.len() < 2 {
+                                    e.push(j);
+                                }
+                            }
+                        }
+                    }
+                }
+                (Screen::Races | Screen::Detail, KEY_S) => {
+                    let st = store.lock().unwrap();
+                    if let Some(day) = st.days.get(&ymd) {
+                        let vs = venues_of(day);
+                        if let Some(v) = vs.get(app.venue_sel) {
+                            let its = race_list_m(day, app.by_time, from_now(&app, jst_now().1), app.only_b1, Some(*v), mac_filter(&app, &perms));
+                            if let Some(it) = its.get(app.race_sel) {
+                                let key = race_key(&ymd, &it.race);
+                                if !app.marks.remove(&key) {
+                                    app.marks.insert(key);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut st = store.lock().unwrap();
+        // the day on screen, after this round's keys: the loader fetches a past day only while it is shown
+        st.view = add_days(&jst_now().0, app.day_ofs);
+        let before = app.banner.as_ref().map(|b| b.1);
+        check_alerts(&mut app, &st, &perms);
+        // マクロの成績を、結果がそろった昨日の分だけ SD に残す(変わったときだけ書く)
+        if app.mac_on && app.mac.actions.tally && history_at.elapsed() >= Duration::from_secs(60) {
+            history_at = Instant::now();
+            if let Some(stem) = app.mac_stem.clone() {
+                // yesterday only: the past days opened by hand are not written to the SD card
+                let yesterday = add_days(&today, -1);
+                for (d, day) in st.days.iter().filter(|(d, day)| d.as_str() < today.as_str() && **d >= yesterday && day.results.is_some()) {
+                    let r = macro_day_result(&app, day, &perms);
+                    if r.races > 0 {
+                        macros::record(&stem, d, &r);
+                    }
+                }
+            }
+        }
+        if app.banner.as_ref().map(|b| b.1) != before {
+            // an alert wakes the screen and restarts the 30 s timer
+            last_input = Instant::now();
+            if asleep {
+                asleep = false;
+                backlight.on();
+            }
+        }
+        if status_at.elapsed() >= Duration::from_secs(10) {
+            app.status = read_status();
+            status_at = Instant::now();
+        }
+        if !asleep && sleep_after().is_some_and(|d| last_input.elapsed() >= d) {
+            asleep = true;
+            backlight.off();
+        }
+        // I で直前情報を取りに行ったときは、受け取れたら、そのまま展開の画面へ進む(取れなかったら、画面にとどまって理由を見せる)
+        // 展開の画面での再取得が終わったら、結果を知らせる(新しい直前情報が取れたか、取れなかった理由)
+        if let Some(seq0) = app.sim_refetch {
+            match (app.screen, app.sim.as_ref().and_then(|cx| st.before.get(&cx.key))) {
+                (Screen::Sim, Some(b)) if b.seq > seq0 && !b.pending => {
+                    app.sim_refetch = None;
+                    // 間隔の待ちで断られたときは、カウントダウンを出すので、知らせは出さない
+                    if wait_left(Some(b)).is_none() {
+                        let msg = b.note.clone().unwrap_or_else(|| "直前情報を再取得しました".into());
+                        app.banner = Some((msg, Instant::now()));
+                    }
+                }
+                (Screen::Sim, _) => {}
+                _ => app.sim_refetch = None,
+            }
+        }
+        let mut went = false;
+        if app.before_goto_sim && app.screen == Screen::Before {
+            if let Some((d, v, r, _)) = app.before_race.clone() {
+                match st.before.get(&format!("{d}-{v}-{r}")) {
+                    Some(b) if b.info.as_ref().is_some_and(|i| i.complete()) && !b.pending => {
+                        app.before_goto_sim = false;
+                        let it = st.days.get(&d).and_then(|day| day.items.iter().find(|it| it.race.venue == v && it.race.rno == r));
+                        if let Some(cx) = it.and_then(|it| sim_ctx_for(it, &d)) {
+                            app.sim = Some(cx);
+                            app.screen = Screen::Sim;
+                            went = true;
+                        }
+                    }
+                    Some(b) if !b.pending && b.note.is_some() => app.before_goto_sim = false,
+                    _ => {}
+                }
+            }
+        } else if app.screen != Screen::Before {
+            app.before_goto_sim = false;
+        }
+        if !asleep && (dirty || went || last_draw.elapsed() >= Duration::from_millis(500) || (FOOT_SCROLL.load(Ordering::Relaxed) && last_draw.elapsed() >= Duration::from_millis(100))) {
+            draw(&mut fb, &text, &mut app, &st, &pr, &perms);
+            drop(st);
+            fb.flush();
+            last_draw = Instant::now();
+        } else {
+            drop(st);
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    // ランチャーの画面が戻るまで数秒かかるので、黒い画面のままにせず、終了していることを出しておく
+    backlight.on();
+    fb.clear(BG);
+    let msg = "終了しています…";
+    let (x, y) = ((fb.w as f32 - text.width(msg, 16.0)) / 2.0, fb.h as f32 / 2.0 - 10.0);
+    text.draw(&mut fb, x, y, msg, 16.0, DIM);
+    fb.flush();
+}
+
+/// Screen previews (not run by default): renders the macro screens and a macro list into PNG files without a device.
+/// KYOTEI_FONT=<a Japanese font> KYOTEI_PREVIEW_DIR=<folder> cargo test -- --ignored preview
+#[cfg(test)]
+mod day_tests {
+    use super::*;
+
+    #[test]
+    fn sleep_choices_go_round() {
+        assert_eq!(next_sleep(30, 1), 60);
+        assert_eq!(next_sleep(120, 1), 0);
+        assert_eq!(next_sleep(0, 1), 15);
+        assert_eq!(next_sleep(15, -1), 0);
+        assert_eq!(next_sleep(77, 1), 60); // an unknown value counts as the default 30
+        assert_eq!(sleep_label(0), "しない");
+        assert_eq!(sleep_label(90), "90秒");
+    }
+
+    #[test]
+    fn long_footer_flows_like_a_ticker() {
+        let w = 360.0; // 一周は 360 + 空き 40 = 400 px、45 px/秒
+        assert_eq!(ticker_offset(w, 0), 0.0);
+        assert!((ticker_offset(w, 1000) - 45.0).abs() < 0.01); // 止まらずに流れる
+        assert!((ticker_offset(w, 4000) - 180.0).abs() < 0.01);
+        let lap_ms = ((w + TICKER_GAP) / 45.0 * 1000.0) as u128;
+        assert!(ticker_offset(w, lap_ms + 1) < 1.0); // 一周で最初に戻る
+        assert!(ticker_offset(w, lap_ms - 1) > w + TICKER_GAP - 1.0);
+    }
+
+    #[test]
+    fn guide_text_words() {
+        let g = |mean, level| model::Guide { mean, level };
+        assert_eq!(guide_text(&g(0.341, Some(model::Level::High)), 0), "本日の的中の目安 34% 高め");
+        assert_eq!(guide_text(&g(0.3, Some(model::Level::Low)), 0), "本日の的中の目安 30% 低め");
+        assert_eq!(guide_text(&g(0.33, Some(model::Level::Normal)), 0), "本日の的中の目安 33% 普段並み");
+        assert_eq!(guide_text(&g(0.33, None), 0), "本日の的中の目安 33%");
+        assert_eq!(guide_text(&g(0.33, None), 1), "明日の的中の目安 33%");
+    }
+
+    #[test]
+    fn old_cache_files_go_and_the_window_stays() {
+        let d = std::env::temp_dir().join(format!("km-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for n in ["b261208.lzh", "b261209.lzh", "b261216.lzh", "d261208.json.gz", "d261215.json.gz", "k261209.lzh", "new.json.gz", "old.json.gz", "b26120.lzh"] {
+            std::fs::write(d.join(n), b"x").unwrap();
+        }
+        prune_dated(&d, 'b', ".lzh", "20261209"); // 12/09 から先は残す
+        prune_dated(&d, 'd', ".json.gz", "20261209");
+        let mut left: Vec<String> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        left.sort();
+        // b261208 と d261208 だけが消える。k(結果)、new/old の表、日の形でないファイルには触らない
+        assert_eq!(left, ["b26120.lzh", "b261209.lzh", "b261216.lzh", "d261215.json.gz", "k261209.lzh", "new.json.gz", "old.json.gz"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn guide_colors_follow_the_level() {
+        let g = |level| model::Guide { mean: 0.33, level };
+        assert_eq!(guide_color(&g(Some(model::Level::High))), GREEN);
+        assert_eq!(guide_color(&g(Some(model::Level::Low))), ORANGE);
+        assert_eq!(guide_color(&g(Some(model::Level::Normal))), GUIDE_BLUE);
+        assert_eq!(guide_color(&g(None)), GUIDE_BLUE);
+    }
+
+    #[test]
+    fn trend_mark_next_to_the_date() {
+        assert_eq!(trend_mark(true), "↑");
+        assert_eq!(trend_mark(false), "");
+        // 見出しの例(日付の文字列はそのまま。印は日付の後ろに別の色で描く)
+        for (on, want) in [(true, "KyoteiMania 今日 12/16(水) ↑"), (false, "KyoteiMania 今日 12/16(水) ")] {
+            assert_eq!(format!("KyoteiMania 今日 12/16(水) {}", trend_mark(on)), want);
+        }
+    }
+
+    #[test]
+    fn weekdays() {
+        assert_eq!(weekday("20261215"), "火");
+        assert_eq!(weekday("20240229"), "木");
+        assert_eq!(weekday("20000101"), "土");
+        let _ = weekday("20261399"); // a bad month does not panic
+        assert_eq!(weekday("20261399"), "");
+    }
+
+    #[test]
+    fn days_go_from_a_week_ago_to_tomorrow() {
+        let st = Store::default();
+        let mut app = App {
+            screen: Screen::Venues, back: Screen::Venues, day_ofs: 0, venue_sel: 3, race_sel: 2, scroll: 1, show_box: false,
+            marks: HashSet::new(), alerted: HashSet::new(), banner: None, before_race: None, sim: None, before_goto_sim: false, sim_refetch: None, muted: false, vol: 1, status: Status::default(), help_page: 0,
+            scratched: HashMap::new(), by_time: false, upcoming: false, only_b1: false, settings_sel: 0,
+            mac: macros::Macro::default(), mac_stem: None, mac_on: false, mac_sel: 0, mac_part: 0, mac_scroll: 0, only_mac: false,
+            input: None, name_in: None, anthy: None, load_names: vec![], load_sel: 0, del_armed: None,
+        };
+        for _ in 0..10 {
+            let o = app.day_ofs - 1;
+            switch_day(&mut app, &st, "20261215", o);
+        }
+        assert_eq!(app.day_ofs, -PAST_DAYS);
+        assert_eq!((app.venue_sel, app.race_sel, app.scroll), (0, 0, 0));
+        switch_day(&mut app, &st, "20261215", 5);
+        assert_eq!(app.day_ofs, 1);
+        switch_day(&mut app, &st, "20261215", 0);
+        assert_eq!(app.day_ofs, 0);
+    }
+}
+
+#[cfg(test)]
+mod preview {
+    use super::*;
+
+    fn png(fb: &Fb, path: &std::path::Path) {
+        use std::io::Write;
+        let mut raw = vec![];
+        for y in 0..fb.h {
+            raw.push(0u8);
+            for x in 0..fb.w {
+                let p = fb.buf[y * fb.stride + x];
+                raw.extend([((p >> 11) & 31) as u8 * 8, ((p >> 5) & 63) as u8 * 4, (p & 31) as u8 * 8]);
+            }
+        }
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&raw).unwrap();
+        let idat = z.finish().unwrap();
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut chunk = |k: &[u8; 4], d: &[u8]| {
+            out.extend((d.len() as u32).to_be_bytes());
+            let mut c = flate2::Crc::new();
+            c.update(k);
+            c.update(d);
+            out.extend(k);
+            out.extend(d);
+            out.extend(c.sum().to_be_bytes());
+        };
+        let mut ihdr = vec![];
+        ihdr.extend((fb.w as u32).to_be_bytes());
+        ihdr.extend((fb.h as u32).to_be_bytes());
+        ihdr.extend([8u8, 2, 0, 0, 0]);
+        chunk(b"IHDR", &ihdr);
+        chunk(b"IDAT", &idat);
+        chunk(b"IEND", &[]);
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    #[ignore = "writes PNG previews: set KYOTEI_FONT and KYOTEI_PREVIEW_DIR"]
+    fn preview() {
+        let font = std::env::var("KYOTEI_FONT").expect("KYOTEI_FONT");
+        let out = std::path::PathBuf::from(std::env::var("KYOTEI_PREVIEW_DIR").expect("KYOTEI_PREVIEW_DIR"));
+        let t = Text::load_from(&font).expect("font");
+        let mut fb = Fb { file: std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap(), w: 320, h: 170, stride: 320, buf: vec![0; 320 * 170] };
+        let perms = model::perms();
+        // a day of 12 races at one venue, with results
+        let (today, _) = jst_now();
+        let ymd = add_days(&today, -1);
+        let mut items = vec![];
+        let mut results = HashMap::new();
+        for r in 1..=12u32 {
+            let boat = |g: &str| Some(data::Boat { grade: g.into(), nw: 6.0, lw: 5.0, motor2: 40.0, boat2: 30.0, age: 30.0, weight: 52.0, ..Default::default() });
+            let race = Race { venue: 24, rno: r, name: if r == 12 { "優勝戦".into() } else { "予選".into() }, deadline: format!("{}:{:02}", 10 + r / 2, (r % 2) * 30), day: 3, venue_zero: 0.0,
+                boats: vec![boat(if r % 3 == 0 { "B1" } else { "A1" }), boat("B1"), boat("A2"), boat("B1"), boat("B2"), boat("B1")] };
+            let p: Vec<f64> = perms.iter().map(|c| if c[0] == 0 { 0.6 / 20.0 } else { 0.4 / 100.0 }).collect();
+            let pred = Prediction { p, top3: [0.9, 0.5, 0.5, 0.4, 0.4, 0.3], four: vec![0, 1, 2, 3], line: vec![0, 1, 2, 3, 4, 5], p_line: 0.3, p_box: 0.6, star: (r % 5 + 1) as u8, b1: r % 4 == 0, ..Default::default() };
+            items.push(Item { race, pred: Some(pred), grade: "G1".into(), day_level: None, yellow_level: None, avg_st: [0.165; 6] });
+            results.insert((24, r), data::RaceResult { combo: Some(perms[(r as usize * 7) % 6]), yen: 1230, refund: vec![], void: false });
+        }
+        let mut store = Store::default();
+        store.days.insert(ymd.clone(), Day { ymd: ymd.clone(), prog: vec![], table_asof: String::new(), trend: false, day_ref: None, items, results: Some(results) });
+        let mut app = App {
+            screen: Screen::Macro, back: Screen::Venues, day_ofs: -1, venue_sel: 0, race_sel: 0, scroll: 0, show_box: false,
+            marks: HashSet::new(), alerted: HashSet::new(), banner: None, before_race: None, sim: None, before_goto_sim: false, sim_refetch: None, muted: false, vol: 1, status: Status::default(), help_page: 7 - 1,
+            scratched: HashMap::new(), by_time: false, upcoming: false, only_b1: false, settings_sel: 0,
+            mac: macros::Macro { name: "A1in1".into(), conds: vec![
+                macros::Cond { field: macros::Field::Star, op: macros::Op::Ge, value: 3.0, or: false, open: 0, close: 0 },
+                macros::Cond { field: macros::Field::BoatGrade(0), op: macros::Op::Eq, value: 0.0, or: false, open: 1, close: 0 },
+                macros::Cond { field: macros::Field::NatWin(2), op: macros::Op::Le, value: 6.5, or: true, open: 0, close: 1 },
+            ], actions: macros::Actions::default() },
+            mac_stem: Some("A1in1".into()), mac_on: true, mac_sel: 1, mac_part: 2, mac_scroll: 0, only_mac: false, input: None,
+            name_in: None, anthy: None,
+            load_names: vec![("A1in1".into(), "A1in1".into()), ("m1a2b3c4d".into(), "本命狙い".into())], load_sel: 1,
+            del_armed: None,
+        };
+        let pr = model::params();
+        std::fs::create_dir_all(&out).unwrap();
+        for (name, screen) in [("macro", Screen::Macro), ("macro_load", Screen::MacroLoad), ("macro_share", Screen::MacroShare), ("help_macro", Screen::Help)] {
+            app.screen = screen;
+            draw(&mut fb, &t, &mut app, &store, &pr, &perms);
+            png(&fb, &out.join(format!("{name}.png")));
+        }
+        app.input = Some((Input::Code, "KM1-0G1".into()));
+        app.screen = Screen::Macro;
+        draw(&mut fb, &t, &mut app, &store, &pr, &perms);
+        png(&fb, &out.join("macro_input.png"));
+        app.input = None;
+        // 名前の入力: かなを打っている所と、変換している所
+        let mut ni = name_input::NameInput::new("1号艇");
+        for c in "honmei".chars() {
+            ni.key(name_input::Key::Char(c), &mut app.anthy);
+        }
+        app.name_in = Some(ni);
+        draw(&mut fb, &t, &mut app, &store, &pr, &perms);
+        png(&fb, &out.join("macro_name_kana.png"));
+        if let Some(ni) = app.name_in.as_mut() {
+            ni.key(name_input::Key::Space, &mut app.anthy);
+        }
+        draw(&mut fb, &t, &mut app, &store, &pr, &perms);
+        png(&fb, &out.join("macro_name_conv.png"));
+        app.name_in = None;
+        for sel in 0..3 {
+            app.screen = Screen::Settings;
+            app.settings_sel = sel;
+            draw(&mut fb, &t, &mut app, &store, &pr, &perms);
+            png(&fb, &out.join(format!("settings_{sel}.png")));
+        }
+        app.screen = Screen::Races;
+        app.by_time = false;
+        draw(&mut fb, &t, &mut app, &store, &pr, &perms);
+        png(&fb, &out.join("races_marked.png"));
+        app.by_time = true;
+        app.only_mac = true;
+        draw(&mut fb, &t, &mut app, &store, &pr, &perms);
+        png(&fb, &out.join("races_macro_only.png"));
+    }
+}
