@@ -1786,7 +1786,7 @@ fn draw_final_six(fb: &mut Fb, t: &Text, pred: Option<&model::Prediction>, o: &s
     let six = sim::final_six(&p.four, &p.p, &o.tri);
     t.draw(fb, 70.0, 30.0, "モデル", 10.0, DIM);
     t.draw(fb, 128.0, 30.0, "展開", 10.0, DIM);
-    t.draw(fb, 186.0, 30.0, "一致", 10.0, DIM);
+    t.draw(fb, 186.0, 30.0, "一致率", 10.0, DIM);
     for (r, (i, mp, sp)) in six.iter().enumerate() {
         let y = 41 + r as i32 * 15;
         let c = sim::perms()[*i];
