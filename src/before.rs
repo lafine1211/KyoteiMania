@@ -52,6 +52,13 @@ pub struct BeforeInfo {
     pub weather: Weather,
 }
 
+impl BeforeInfo {
+    /// 6 艇とも展示タイムが出ているか(展示の前に取ると、展示タイムが空のまま)。
+    pub fn complete(&self) -> bool {
+        self.boats.len() == 6 && self.boats.iter().all(|b| b.et.is_some())
+    }
+}
+
 fn re(p: &'static str, cell: &'static OnceLock<Regex>) -> &'static Regex {
     cell.get_or_init(|| Regex::new(p).expect("regex"))
 }
@@ -173,7 +180,7 @@ pub fn browser_headers(ymd: &str, venue: u32, rno: u32) -> Vec<String> {
     ]
 }
 
-/// 取得の制限。間隔(どのレースも、続けて取らない)、同じレースの取り直し、1 時間あたりの回数。
+/// 取得の制限。間隔(どのレースも、続けて取らない)、同じレースの再取得、1 時間あたりの回数。
 pub struct Limiter {
     last: Option<Instant>,
     per_race: HashMap<String, Instant>,
@@ -197,7 +204,7 @@ impl Limiter {
         if let Some(t) = self.per_race.get(key) {
             let since = now.duration_since(*t);
             if since < RACE_COOLDOWN {
-                return Err(format!("このレースは、あと{}秒たってから取り直せます", (RACE_COOLDOWN - since).as_secs() + 1));
+                return Err(format!("このレースは、あと{}秒たってから再取得できます", (RACE_COOLDOWN - since).as_secs() + 1));
             }
         }
         if let Some(t) = self.last {
@@ -215,7 +222,7 @@ impl Limiter {
         Ok(())
     }
 
-    /// 相手に届かなかった取得(通信の失敗)は、取り直しの待ちに数えない。
+    /// 相手に届かなかった取得(通信の失敗)は、再取得の待ちに数えない。
     pub fn forget_race(&mut self, key: &str) {
         self.per_race.remove(key);
     }
@@ -244,7 +251,7 @@ pub fn fetch(ymd: &str, venue: u32, rno: u32) -> Result<BeforeInfo, String> {
     let out = std::process::Command::new("curl").args(&args).output().map_err(|e| format!("curl: {e}"))?;
     if !out.status.success() {
         if crate::data::is_net_code(out.status.code()) {
-            // 通信そのものの失敗。サイトには届いていないので、取り直しの待ちは付けない。Wi-Fi のつなぎ直しの数え方にも足す
+            // 通信そのものの失敗。サイトには届いていないので、再取得の待ちは付けない。Wi-Fi のつなぎ直しの数え方にも足す
             crate::data::NET_FAILS.fetch_add(1, Ordering::SeqCst);
             LAST_NET_FAIL.store(true, Ordering::SeqCst);
             if let Some(l) = LIMITER.get() {
@@ -369,7 +376,7 @@ mod tests {
         assert!(l.allow(t0 + Duration::from_secs(2), "b").unwrap_err().contains("待って"));
         assert!(l.allow(t0 + Duration::from_secs(6), "b").is_ok());
         // 同じレースは 60 秒あける
-        assert!(l.allow(t0 + Duration::from_secs(20), "a").unwrap_err().contains("取り直せます"));
+        assert!(l.allow(t0 + Duration::from_secs(20), "a").unwrap_err().contains("再取得できます"));
         assert!(l.allow(t0 + Duration::from_secs(70), "a").is_ok());
         // 1 時間に 30 回まで(間隔と同じレースの制限は守ったうえで)
         let mut l = Limiter::new();
@@ -389,10 +396,18 @@ mod tests {
         let mut l = Limiter::new();
         let t0 = Instant::now();
         assert!(l.allow(t0, "a").is_ok());
-        // 通信そのものの失敗は、同じレースの取り直しの待ちに数えない(間隔の 5 秒だけは守る)
+        // 通信そのものの失敗は、同じレースの再取得の待ちに数えない(間隔の 5 秒だけは守る)
         l.forget_race("a");
         assert!(l.allow(t0 + MIN_GAP, "a").is_ok());
         // 成功した取得は、待ちが付く
         assert!(l.allow(t0 + MIN_GAP * 2, "a").is_err());
+    }
+
+    #[test]
+    fn a_page_before_the_exhibition_is_not_complete() {
+        let mut info = parse(&page(true, false)).expect("page");
+        assert!(info.complete());
+        info.boats[2].et = None; // 展示の前は、展示タイムが空
+        assert!(!info.complete());
     }
 }
