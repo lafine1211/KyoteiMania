@@ -33,10 +33,26 @@ pub enum Field {
     Age(Lane),
     Weight(Lane),
     WinProb(Lane),
+    /// 軸の艇番: 4艇の中で、1着の確率が最も高い艇。
+    Axis,
+    /// 上位3艇に入る艇番(4艇のうち、3着以内の確率の高い 3 艇)。
+    InTop3,
+    /// 4艇の絞れ具合: 3着以内の確率(補正前)を大きい順に並べたときの、4位と5位の差。
+    Spread45,
+    /// 4位と、下位2艇(5・6位)の平均との差。
+    Spread4B,
+    /// 下位2艇(5・6位)の3着以内の確率の平均。
+    Bottom2,
+    /// 軸が1着で、2・3着が4艇の残りの 3 艇、の 6 通りの確率の合計。
+    AxisLine,
+    /// 本日の的中の目安の水準(全レースの 1 日分を、普段と比べたもの)。
+    DayGuide,
+    /// 本日の的中の目安の水準(黄色の★のレースの 1 日分。5 本に満たない日は、どれにも当てはまらない)。
+    YellowGuide,
 }
 
-/// 項目の順(画面で Z・C で切り替える順)。艇ごとの項目は 1〜6 号艇の分を並べる。
-pub fn all_fields() -> Vec<Field> {
+/// 今までの項目の順(共有コードの項目の番号は、この並びの位置)。
+fn legacy_fields() -> Vec<Field> {
     let mut v = vec![
         Field::Star, Field::Yellow, Field::Venue, Field::RaceNo, Field::Hour, Field::Grade, Field::Class, Field::Day,
         Field::PLine, Field::PBox, Field::TopWin, Field::TopBoat, Field::InFour,
@@ -48,6 +64,41 @@ pub fn all_fields() -> Vec<Field> {
         ]);
     }
     v
+}
+
+/// 版 1 の共有コード以降に足した項目。
+const NEW_FIELDS: [Field; 8] = [
+    Field::Axis, Field::InTop3, Field::Spread45, Field::Spread4B, Field::Bottom2, Field::AxisLine, Field::DayGuide,
+    Field::YellowGuide,
+];
+
+/// 共有コードの項目の番号の表。今までの項目の番号は変えず、新しい項目は後ろに足す(前に出した共有コードが読めなくなるため)。
+fn code_fields() -> Vec<Field> {
+    let mut v = legacy_fields();
+    v.extend(NEW_FIELDS);
+    v
+}
+
+/// 項目の順(画面で Z・C で切り替える順)。新しい項目は、4艇に入る艇番の次に並べる。艇ごとの項目は 1〜6 号艇の分を並べる。
+pub fn all_fields() -> Vec<Field> {
+    let mut v = legacy_fields();
+    let at = v.iter().position(|f| *f == Field::InFour).map(|i| i + 1).unwrap_or(v.len());
+    for (k, f) in NEW_FIELDS.iter().enumerate() {
+        v.insert(at + k, *f);
+    }
+    v
+}
+
+/// 本日の的中の目安の水準(画面では「低め・普段並み・高め」)。
+pub const LEVELS: [&str; 3] = ["低め", "普段並み", "高め"];
+
+/// 水準を、選ぶ値の番号にする。
+pub fn level_index(l: crate::model::Level) -> f64 {
+    match l {
+        crate::model::Level::Low => 0.0,
+        crate::model::Level::Normal => 1.0,
+        crate::model::Level::High => 2.0,
+    }
 }
 
 pub const GRADES: [&str; 8] = ["SG", "G1", "G2", "G3", "女子戦", "ルーキー", "マスターズ", "一般"];
@@ -76,7 +127,9 @@ fn kind(f: Field) -> Kind {
         Class => Kind::Choice(&CLASSES),
         Day => Kind::Num(1.0, 7.0, 1.0),
         PLine | PBox | TopWin | WinProb(_) => Kind::Num(0.0, 100.0, 5.0),
-        TopBoat | InFour => Kind::Num(1.0, 6.0, 1.0),
+        TopBoat | InFour | Axis | InTop3 => Kind::Num(1.0, 6.0, 1.0),
+        Spread45 | Spread4B | Bottom2 | AxisLine => Kind::Num(0.0, 100.0, 2.0),
+        DayGuide | YellowGuide => Kind::Choice(&LEVELS),
         BoatGrade(_) => Kind::Choice(&BOAT_GRADES),
         NatWin(_) | LocalWin(_) => Kind::Num(0.0, 10.0, 0.5),
         Motor2(_) | Boat2(_) => Kind::Num(0.0, 100.0, 5.0),
@@ -103,6 +156,14 @@ pub fn field_name(f: Field) -> String {
         TopWin => "本命の1着確率(%)".into(),
         TopBoat => "本命の艇番".into(),
         InFour => "4艇に入る艇番".into(),
+        Axis => "軸の艇番".into(),
+        InTop3 => "上位3艇に入る艇番".into(),
+        Spread45 => "4位と5位の差(%)".into(),
+        Spread4B => "4位と5・6位の差(%)".into(),
+        Bottom2 => "5・6位の3着内平均(%)".into(),
+        AxisLine => "軸1着流しの確率(%)".into(),
+        DayGuide => "本日の目安(全レース)".into(),
+        YellowGuide => "本日の目安(黄色の★)".into(),
         BoatGrade(l) => format!("{}級", lane(l)),
         NatWin(l) => format!("{}全国勝率", lane(l)),
         LocalWin(l) => format!("{}当地勝率", lane(l)),
@@ -228,6 +289,8 @@ impl Cond {
             Kind::Num(lo, hi, _) => match field {
                 Field::Star => 4.0,
                 Field::PLine | Field::PBox | Field::TopWin | Field::WinProb(_) => 50.0,
+                Field::Spread45 => 20.0,
+                Field::Spread4B | Field::Bottom2 | Field::AxisLine => 24.0,
                 Field::NatWin(_) | Field::LocalWin(_) => 6.0,
                 Field::Motor2(_) | Field::Boat2(_) => 40.0,
                 _ => lo.max(hi.min(lo)),
@@ -319,6 +382,9 @@ pub struct RaceView<'a> {
     /// 節のグレード(表の値: SG、G1、G2、G3、Lady、Venus、Rookie、Takumi、Ippan)。
     pub grade: &'a str,
     pub perms: &'a [[usize; 3]],
+    /// その日の的中の目安の水準(全レース、黄色の★のレース)。分からない・本数が足りないときは None。
+    pub day_level: Option<crate::model::Level>,
+    pub yellow_level: Option<crate::model::Level>,
 }
 
 fn grade_index(g: &str) -> usize {
@@ -374,7 +440,18 @@ impl RaceView<'_> {
                 let w = win_probs(self.pred?, self.perms);
                 (0..6).max_by(|a, b| w[*a].partial_cmp(&w[*b]).unwrap().then(b.cmp(a)))? as f64 + 1.0
             }
-            InFour => return None, // matches() handles it (a set, not one value)
+            InFour | InTop3 => return None, // matches_cond() handles them (a set, not one value)
+            Axis => self.pred?.axis()? as f64 + 1.0,
+            Spread45 => pct(self.pred?.spread()?.0),
+            Spread4B => pct(self.pred?.spread()?.1),
+            Bottom2 => pct(self.pred?.spread()?.2),
+            AxisLine => {
+                let p = self.pred?;
+                let ax = p.axis()?;
+                pct(self.perms.iter().enumerate().filter(|(_, c)| c[0] == ax && c.iter().all(|j| p.four.contains(j))).map(|(i, _)| p.p[i]).sum())
+            }
+            DayGuide => level_index(self.day_level?),
+            YellowGuide => level_index(self.yellow_level?),
             BoatGrade(l) => {
                 let g = boat(l)?.grade.clone();
                 BOAT_GRADES.iter().position(|x| *x == g)? as f64
@@ -390,9 +467,10 @@ impl RaceView<'_> {
     }
 
     pub fn matches_cond(&self, c: &Cond) -> bool {
-        if c.field == Field::InFour {
+        if c.field == Field::InFour || c.field == Field::InTop3 {
             let Some(p) = self.pred else { return false };
-            let has = p.four.contains(&((c.value as usize).saturating_sub(1)));
+            let boat = (c.value as usize).saturating_sub(1);
+            let has = if c.field == Field::InFour { p.four.contains(&boat) } else { p.four.iter().take(3).any(|&b| b == boat) };
             return match c.op {
                 Op::Ne => !has,
                 _ => has,
@@ -565,8 +643,32 @@ pub fn samples() -> Vec<Macro> {
             conds: vec![c(Field::Hour, Op::Ge, 17.0), c(Field::Star, Op::Ge, 4.0)],
             actions: Actions { list: true, notify: true, mark: true, tally: true },
         },
+        // 当たりやすさの目安の例(4 艇が絞れているレースほど、ボックスは当たりやすい。回収率が上がる条件ではない)
+        Macro {
+            name: "4艇に絞れた黄色★".into(),
+            conds: vec![c(Field::Yellow, Op::Eq, 1.0), c(Field::Spread45, Op::Ge, 20.0)],
+            actions: Actions { list: true, notify: false, mark: true, tally: true },
+        },
+        Macro {
+            name: "上位3艇が1〜4号艇".into(),
+            conds: vec![c(Field::InTop3, Op::Ne, 5.0), c(Field::InTop3, Op::Ne, 6.0)],
+            actions: Actions { list: true, notify: false, mark: true, tally: true },
+        },
+        Macro {
+            name: "軸1号艇で絞れた".into(),
+            conds: vec![c(Field::Axis, Op::Eq, 1.0), c(Field::Spread45, Op::Ge, 20.0)],
+            actions: Actions { list: true, notify: false, mark: true, tally: true },
+        },
+        Macro {
+            name: "黄色★の目安が高め".into(),
+            conds: vec![c(Field::Yellow, Op::Eq, 1.0), c(Field::YellowGuide, Op::Eq, 2.0)],
+            actions: Actions { list: true, notify: false, mark: true, tally: true },
+        },
     ]
 }
+
+/// 最初の版(0.5 から)で入れていたサンプル。印のファイルに入れ済みの一覧がない古い印(中身が 1)のときは、これを入れ済みとして扱う。
+const FIRST_SAMPLES: [&str; 3] = ["1号艇A1で本命", "黄色の★", "17時以降★4"];
 
 /// マクロをコピーする。名前は「〇〇のコピー」(同じ名前があれば番号を足す)。成績の記録はコピーしない。
 /// 新しいファイル名を返す。
@@ -596,21 +698,34 @@ pub fn exists(stem: &str) -> bool {
     dir().join(format!("{stem}.json")).exists()
 }
 
-/// 初めて起動したときだけ、サンプルを SD のマクロのフォルダに入れる(同じ名前のファイルは上書きしない)。
-/// 印のファイル(.samples)を残すので、利用者が消したサンプルは戻さない。
+/// サンプルを SD のマクロのフォルダに入れる(同じ名前のファイルは上書きしない)。
+/// 印のファイル(.samples)に、入れたサンプルのファイル名を 1 行ずつ残すので、利用者が消したサンプルは戻さず、
+/// あとの版で足したサンプルだけを入れる。前の版の印(中身が 1)は、最初の 3 つを入れた印として読む。
 pub fn install_samples() {
     let mark = dir().join(".samples");
-    if mark.exists() || std::fs::create_dir_all(dir()).is_err() {
+    if std::fs::create_dir_all(dir()).is_err() {
         return;
     }
+    let text = std::fs::read_to_string(&mark).ok();
+    let mut done: Vec<String> = text.as_deref().unwrap_or("").lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && l != "1").collect();
+    if text.as_deref().is_some_and(|t| t.lines().any(|l| l.trim() == "1")) {
+        done.extend(FIRST_SAMPLES.iter().filter_map(|n| file_stem(n)));
+    }
+    let before = done.len();
     for m in samples() {
         let Some(stem) = file_stem(&m.name) else { continue };
+        if done.contains(&stem) {
+            continue;
+        }
         let p = dir().join(format!("{stem}.json"));
         if !p.exists() {
             let _ = std::fs::write(&p, serde_json::to_string_pretty(&m).unwrap_or_default());
         }
+        done.push(stem);
     }
-    let _ = std::fs::write(mark, "1");
+    if text.is_none() || done.len() != before {
+        let _ = std::fs::write(mark, done.join("\n") + "\n");
+    }
 }
 
 // ---------- 共有コード ----------
@@ -637,7 +752,7 @@ fn value_from_int(f: Field, n: i32) -> f64 {
 }
 
 pub fn share_code(m: &Macro) -> String {
-    let fields = all_fields();
+    let fields = code_fields();
     let mut b: Vec<u8> = vec![1];
     let a = &m.actions;
     b.push((a.list as u8) | (a.notify as u8) << 1 | (a.mark as u8) << 2 | (a.tally as u8) << 3);
@@ -722,7 +837,7 @@ pub fn from_share_code(code: &str) -> Result<Macro, &'static str> {
     let nl = take(1)?[0] as usize;
     let name = String::from_utf8(take(nl)?.to_vec()).map_err(|_| "名前が読めません")?;
     let nc = take(1)?[0] as usize;
-    let fields = all_fields();
+    let fields = code_fields();
     let mut conds = vec![];
     for _ in 0..nc {
         let c = take(4)?;
@@ -762,14 +877,112 @@ mod tests {
     fn pred(perms: &[[usize; 3]]) -> Prediction {
         // boat 1 wins with 60%, the rest share the remainder
         let p: Vec<f64> = perms.iter().map(|c| if c[0] == 0 { 0.6 / 20.0 } else { 0.4 / 100.0 }).collect();
-        Prediction { p, top3: [0.9, 0.5, 0.5, 0.4, 0.4, 0.3], four: vec![0, 1, 2, 3], line: vec![0], p_line: 0.33, p_box: 0.6, star: 4, b1: true }
+        Prediction {
+            p,
+            top3: [0.9, 0.5, 0.5, 0.4, 0.4, 0.3],
+            four: vec![0, 1, 2, 3],
+            line: vec![0],
+            p_line: 0.33,
+            p_box: 0.6,
+            star: 4,
+            b1: true,
+            // 補正する前の確率: 3着以内の大きい順は 0.90 0.72 0.60 0.46 | 0.20 0.12、1着は 1 号艇が最も高い
+            raw_top3: [0.90, 0.72, 0.60, 0.46, 0.20, 0.12],
+            raw_w1: [0.60, 0.15, 0.10, 0.08, 0.05, 0.02],
+        }
+    }
+
+    #[test]
+    fn a_new_version_adds_only_the_new_samples() {
+        let _g = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!("km-samples-up-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::env::set_var("HOME", &home);
+        // 前の版: 最初の 3 つを入れて、印の中身は 1。利用者が「黄色の★」を消し、自分のマクロを 1 つ持っている
+        std::fs::create_dir_all(dir()).unwrap();
+        for m in samples().iter().filter(|m| FIRST_SAMPLES.contains(&m.name.as_str())) {
+            save_as(m, &file_stem(&m.name).unwrap()).unwrap();
+        }
+        std::fs::write(dir().join(".samples"), "1").unwrap();
+        remove(&file_stem("黄色の★").unwrap());
+        save_as(&Macro { name: "mine".into(), ..Macro::default() }, "mine").unwrap();
+        install_samples();
+        let names: Vec<String> = list_named().into_iter().map(|(_, n)| n).collect();
+        assert!(!names.contains(&"黄色の★".to_string()), "前の版で消したサンプルは戻さない");
+        for n in ["4艇に絞れた黄色★", "上位3艇が1〜4号艇", "軸1号艇で絞れた", "黄色★の目安が高め", "1号艇A1で本命", "17時以降★4", "mine"] {
+            assert!(names.contains(&n.to_string()), "{n}");
+        }
+        assert_eq!(names.len(), 7);
+        // もう一度起動しても、増えも戻りもしない(印には入れ済みの一覧が残る)
+        remove(&file_stem("上位3艇が1〜4号艇").unwrap());
+        install_samples();
+        assert_eq!(list().len(), 6);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn spread_axis_top3_and_day_level_conditions() {
+        let perms = crate::model::perms();
+        let (r, p) = (race(), pred(&perms));
+        let c = |f, op, value| Cond { field: f, op, value, or: false, open: 0, close: 0 };
+        let v = RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, day_level: Some(crate::model::Level::High), yellow_level: Some(crate::model::Level::Low) };
+        // 4位 0.46、5位 0.20、6位 0.12: 差 26、4位と5・6位の平均 0.16 の差 30、5・6位の平均 16
+        assert!(v.matches_cond(&c(Field::Spread45, Op::Ge, 26.0)) && !v.matches_cond(&c(Field::Spread45, Op::Ge, 28.0)));
+        assert!(v.matches_cond(&c(Field::Spread4B, Op::Ge, 30.0)) && !v.matches_cond(&c(Field::Spread4B, Op::Ge, 32.0)));
+        assert!(v.matches_cond(&c(Field::Bottom2, Op::Le, 16.0)) && !v.matches_cond(&c(Field::Bottom2, Op::Le, 14.0)));
+        // 軸: 4艇の中で 1着の確率が最大の艇(1号艇)。軸が 1着で、あとの 3 艇が 2・3着の 6 通り = 6 × 0.03
+        assert!(v.matches_cond(&c(Field::Axis, Op::Eq, 1.0)) && !v.matches_cond(&c(Field::Axis, Op::Eq, 2.0)));
+        assert!(v.matches_cond(&c(Field::AxisLine, Op::Ge, 18.0)) && !v.matches_cond(&c(Field::AxisLine, Op::Ge, 20.0)));
+        // 上位3艇: 4艇の並びの先頭 3 艇(1・2・3 号艇)。4号艇は4艇に入るが、上位3艇には入らない
+        assert!(v.matches_cond(&c(Field::InTop3, Op::Eq, 3.0)));
+        assert!(!v.matches_cond(&c(Field::InTop3, Op::Eq, 4.0)) && v.matches_cond(&c(Field::InTop3, Op::Ne, 4.0)));
+        assert!(v.matches_cond(&c(Field::InFour, Op::Eq, 4.0)));
+        assert!(!v.matches_cond(&c(Field::InTop3, Op::Eq, 6.0)));
+        // 本日の目安: 全レースは高め、黄色の★は低め
+        assert!(v.matches_cond(&c(Field::DayGuide, Op::Eq, 2.0)) && !v.matches_cond(&c(Field::DayGuide, Op::Eq, 0.0)));
+        assert!(v.matches_cond(&c(Field::YellowGuide, Op::Eq, 0.0)) && v.matches_cond(&c(Field::YellowGuide, Op::Ne, 2.0)));
+        // 水準が分からない日(黄色の★が 5 本に満たない等)は、どちらの比べ方でも当てはまらない
+        let nv = RaceView { yellow_level: None, ..RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, day_level: None, yellow_level: None } };
+        assert!(!nv.matches_cond(&c(Field::YellowGuide, Op::Eq, 1.0)) && !nv.matches_cond(&c(Field::YellowGuide, Op::Ne, 1.0)));
+        // 欠場の艇がいる(下位が 2 艇に満たない)ときは、絞れ具合は分からない
+        let mut q = pred(&perms);
+        q.raw_top3[5] = 0.0;
+        let sv = RaceView { race: &r, pred: Some(&q), grade: "G1", perms: &perms, day_level: None, yellow_level: None };
+        assert!(!sv.matches_cond(&c(Field::Spread45, Op::Ge, 0.0)));
+    }
+
+    #[test]
+    fn share_codes_keep_the_old_field_numbers_and_carry_the_new_fields() {
+        let f = code_fields();
+        assert_eq!((f[0], f[12], f[13], f[60]), (Field::Star, Field::InFour, Field::BoatGrade(0), Field::WinProb(5)), "今までの項目の番号は変えない");
+        assert_eq!(f.len(), 61 + NEW_FIELDS.len());
+        assert_eq!(&f[61..], &NEW_FIELDS);
+        // 画面の並びには、新しい項目が 4艇に入る艇番の次に入り、項目は全部で同じ
+        let ui = all_fields();
+        assert_eq!(ui.len(), f.len());
+        assert_eq!(ui[13], Field::Axis);
+        assert!(NEW_FIELDS.iter().all(|x| ui.contains(x)));
+        let c = |f, op, value, or| Cond { field: f, op, value, or, open: 0, close: 0 };
+        let m = Macro {
+            name: "絞れた".into(),
+            conds: vec![c(Field::Yellow, Op::Eq, 1.0, false), c(Field::Spread45, Op::Ge, 20.0, false), c(Field::Axis, Op::Eq, 1.0, false),
+                        c(Field::InTop3, Op::Ne, 5.0, false), c(Field::YellowGuide, Op::Eq, 2.0, true), c(Field::AxisLine, Op::Ge, 24.0, false)],
+            actions: Actions::default(),
+        };
+        assert_eq!(from_share_code(&share_code(&m)).unwrap(), m);
+        // 画面で項目を送ると、全部の項目を一回りして元に戻る
+        let mut x = Cond::new(Field::Star);
+        for _ in 0..ui.len() {
+            x.next_field(1);
+        }
+        assert_eq!(x.field, Field::Star);
     }
 
     #[test]
     fn conditions_read_the_race_the_prediction_and_the_boats() {
         let perms = crate::model::perms();
         let (r, p) = (race(), pred(&perms));
-        let v = RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms };
+        let v = RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, day_level: None, yellow_level: None };
         let c = |f, op, value| Cond { field: f, op, value, or: false, open: 0, close: 0 };
         assert!(v.matches_cond(&c(Field::Star, Op::Ge, 4.0)));
         assert!(!v.matches_cond(&c(Field::Star, Op::Ge, 5.0)));
@@ -827,7 +1040,7 @@ mod tests {
         assert!(!v.matches(&mm(vec![p(t.clone(), 0, 1), p(t.clone(), 1, 0)])));
         assert!(parens_ok(&[p(t.clone(), 1, 0), p(t.clone(), 0, 1)]));
         // without a prediction, conditions on the prediction do not hold
-        let nv = RaceView { race: &r, pred: None, grade: "G1", perms: &perms };
+        let nv = RaceView { race: &r, pred: None, grade: "G1", perms: &perms, day_level: None, yellow_level: None };
         assert!(!nv.matches_cond(&c(Field::Star, Op::Ge, 1.0)));
         assert!(nv.matches_cond(&c(Field::RaceNo, Op::Eq, 11.0)));
     }
@@ -927,10 +1140,13 @@ mod tests {
         install_samples();
         let mut names: Vec<String> = list_named().into_iter().map(|(_, n)| n).collect();
         names.sort();
-        assert_eq!(names, vec!["17時以降★4", "1号艇A1で本命", "黄色の★"]);
+        let mut want: Vec<String> = samples().into_iter().map(|m| m.name).collect();
+        want.sort();
+        assert_eq!(names, want);
+        assert_eq!(names.len(), 7);
         remove(&file_stem("17時以降★4").unwrap());
         install_samples();
-        assert_eq!(list().len(), 2);
+        assert_eq!(list().len(), 6, "消したサンプルは戻さない");
         assert!(is_sample(&file_stem("黄色の★").unwrap()));
         assert!(!is_sample("mine"));
         // 名前を変えても、決まったファイルに上書きする

@@ -32,6 +32,9 @@ struct Item {
     pred: Option<Prediction>,
     /// 節のグレード(表の値。表がなければ Ippan)。マクロの条件に使う。
     grade: String,
+    /// その日の的中の目安の水準(全レース、黄色の★のレース)。マクロの条件に使う。
+    day_level: Option<model::Level>,
+    yellow_level: Option<model::Level>,
 }
 
 #[derive(Default)]
@@ -237,12 +240,23 @@ fn build_day(ymd: &str, prog_lzh: &[u8], fan: &HashMap<u32, Racer>, table: Optio
             let x_b1 = (b1_fixed != fixed && model::rclass_differs(&race.name)).then(|| model::features(&race, fan, ymd, table, b1_fixed)).flatten();
             let pred = model::features(&race, fan, ymd, table, fixed).map(|x| model::predict(pr, perms, &x, x_b1.as_ref()));
             let grade = table.map(|t| t.grade(ymd, race.venue).to_string()).unwrap_or_else(|| "Ippan".into());
-            Item { race, pred, grade }
+            Item { race, pred, grade, day_level: None, yellow_level: None }
         })
         .collect();
+    let mut items: Vec<Item> = items;
     let table_asof = table.map(|t| t.asof.clone()).unwrap_or_default();
     let trend = table.map(|t| t.trend_on(ymd)).unwrap_or(false);
     let day_ref = table.and_then(|t| t.day_ref.as_ref()).and_then(|r| r.for_weights(&pr.version, &model::params_b1().version));
+    // その日の的中の目安の水準を、全レースと黄色の★のレースで出して、各レースに持たせる(マクロの条件の「本日の目安」)
+    let band = model::effective_ref(day_ref);
+    let level_of = |ps: Vec<f64>, b: Option<model::Band>| model::guide(&ps, b).and_then(|g| g.level);
+    let all_ps: Vec<f64> = items.iter().filter_map(|it| it.pred.as_ref().map(|p| p.p_line)).collect();
+    let yel_ps: Vec<f64> = items.iter().filter_map(|it| it.pred.as_ref().filter(|p| p.b1).map(|p| p.p_line)).collect();
+    let (day_level, yellow_level) = (level_of(all_ps, band.map(|r| r.all)), level_of(yel_ps, band.map(|r| r.yellow)));
+    for it in items.iter_mut() {
+        it.day_level = day_level;
+        it.yellow_level = yellow_level;
+    }
     Ok(Day { ymd: ymd.to_string(), prog: prog_lzh.to_vec(), table_asof, trend, day_ref, items, results: None })
 }
 
@@ -907,7 +921,7 @@ fn race_list_m<'a>(day: &'a Day, by_time: bool, from: Option<i64>, b1_only: bool
 
 /// レースがマクロの条件をすべて満たすか。
 fn mac_match(m: &macros::Macro, it: &Item, perms: &[[usize; 3]]) -> bool {
-    macros::RaceView { race: &it.race, pred: it.pred.as_ref(), grade: &it.grade, perms }.matches(m)
+    macros::RaceView { race: &it.race, pred: it.pred.as_ref(), grade: &it.grade, perms, day_level: it.day_level, yellow_level: it.yellow_level }.matches(m)
 }
 
 /// 時間順の一覧が「これから」だけのとき、今の時刻を返す(今日だけ)。
@@ -1565,6 +1579,8 @@ fn draw_macro(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, perms: &[[usi
         let r = macro_day_result(app, day, perms);
         if r.races > 0 {
             lines.push(format!("この日 {}R中{}R 本線 的中{}/{} 回収{:.0}% ボックス回収{:.0}%", day.items.len(), its.len(), r.line_hits, r.races, r.line_roi(), r.box_roi()));
+            // 予想(目安)と、実際の的中率: 補正した確率が合っているかを、条件ごとに見られる
+            lines.push(format!("本線の的中率 {:.0}%(目安 {:.0}%)  ボックスの的中率 {:.0}%", r.line_hits as f64 / r.races as f64 * 100.0, r.p_sum / r.races as f64 * 100.0, r.box_hits as f64 / r.races as f64 * 100.0));
         } else {
             lines.push(format!("この日 当てはまるレース {}R / {}R", its.len(), day.items.len()));
         }
@@ -1637,7 +1653,7 @@ fn draw_name_input(fb: &mut Fb, t: &Text, ni: &name_input::NameInput) {
 }
 
 /// 説明の画面のページ数(draw_help の pages と同じ数にする)。
-const HELP_PAGES: usize = 8;
+const HELP_PAGES: usize = 9;
 
 fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
     header(fb, t, app, "説明");
@@ -1716,7 +1732,17 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "W: 保存(上書き) E: 新規 L: 読込・コピー・消す".into(),
             "K: 共有  I: コードを打込".into(),
             "動き: 一覧・締切の通知・印・成績の集計".into(),
-            "Lの一覧に例が3つ(編集・消去はできません)".into(),
+            "Lの一覧に例が7つ(編集・消去はできません)".into(),
+        ],
+        vec![
+            "マクロの新しい項目(当たりやすさの目安)".into(),
+            "軸: 4艇で1着の確率が最大の艇".into(),
+            "上位3艇: 4艇のうち3着内の上位3艇".into(),
+            "4位と5位の差: 大きいほど4艇に絞れる".into(),
+            "(3着内の確率を補正前で、大きい順に)".into(),
+            "軸1着流し: 軸1着、2・3着は残り3艇".into(),
+            "本日の目安: 低め・普段並み・高め".into(),
+            "回収率が上がる条件ではありません。".into(),
         ],
     ];
     debug_assert_eq!(pages.len(), HELP_PAGES);
@@ -2513,8 +2539,8 @@ mod preview {
             let race = Race { venue: 24, rno: r, name: if r == 12 { "優勝戦".into() } else { "予選".into() }, deadline: format!("{}:{:02}", 10 + r / 2, (r % 2) * 30), day: 3, venue_zero: 0.0,
                 boats: vec![boat(if r % 3 == 0 { "B1" } else { "A1" }), boat("B1"), boat("A2"), boat("B1"), boat("B2"), boat("B1")] };
             let p: Vec<f64> = perms.iter().map(|c| if c[0] == 0 { 0.6 / 20.0 } else { 0.4 / 100.0 }).collect();
-            let pred = Prediction { p, top3: [0.9, 0.5, 0.5, 0.4, 0.4, 0.3], four: vec![0, 1, 2, 3], line: vec![0, 1, 2, 3, 4, 5], p_line: 0.3, p_box: 0.6, star: (r % 5 + 1) as u8, b1: r % 4 == 0 };
-            items.push(Item { race, pred: Some(pred), grade: "G1".into() });
+            let pred = Prediction { p, top3: [0.9, 0.5, 0.5, 0.4, 0.4, 0.3], four: vec![0, 1, 2, 3], line: vec![0, 1, 2, 3, 4, 5], p_line: 0.3, p_box: 0.6, star: (r % 5 + 1) as u8, b1: r % 4 == 0, ..Default::default() };
+            items.push(Item { race, pred: Some(pred), grade: "G1".into(), day_level: None, yellow_level: None });
             results.insert((24, r), data::RaceResult { combo: Some(perms[(r as usize * 7) % 6]), yen: 1230, refund: vec![], void: false });
         }
         let mut store = Store::default();
