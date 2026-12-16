@@ -342,6 +342,9 @@ pub struct Table {
     /// The signal for the day after `asof` (see `Trend`). Missing, null or malformed: none.
     #[serde(default, deserialize_with = "lenient_trend")]
     pub trend: Option<Trend>,
+    /// 「本日の的中の目安」の高め・低めの線(重みの版つき)。ない、null、壊れている: なし(同梱の線を使う)。
+    #[serde(default, deserialize_with = "lenient_day_ref")]
+    pub day_ref: Option<crate::model::RemoteRef>,
 }
 
 /// 黄色の★のレースの本線の回収率が、直近 7 日で直近 28 日を上回っているか(検証中の印。おすすめではない)。
@@ -355,6 +358,12 @@ pub struct Trend {
     pub r7: f64,
     #[serde(default)]
     pub r28: f64,
+}
+
+/// A malformed `day_ref` must not make the whole table unreadable either.
+fn lenient_day_ref<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<crate::model::RemoteRef>, D::Error> {
+    let v = <serde_json::Value as serde::Deserialize>::deserialize(d)?;
+    Ok(serde_json::from_value(v).ok())
 }
 
 /// A malformed `trend` must not make the whole table unreadable.
@@ -598,5 +607,11 @@ mod trend_tests {
         assert!(!off.trend_on("20261216"));
         // 壊れた項目で、表全体を読めなくしない
         assert!(parse_table(&table_gz(r#","trend":"x""#)).unwrap().trend.is_none());
+        // day_ref: 無い・null・壊れている・ある
+        assert!(old.day_ref.is_none());
+        assert!(parse_table(&table_gz(r#","day_ref":null"#)).unwrap().day_ref.is_none());
+        assert!(parse_table(&table_gz(r#","day_ref":{"version":1}"#)).unwrap().day_ref.is_none());
+        let with = parse_table(&table_gz(r#","day_ref":{"version":"w","version_b1":"b","all":{"lo":0.33,"hi":0.35},"yellow":{"lo":0.25,"hi":0.32},"note":"n"}"#)).unwrap();
+        assert_eq!(with.day_ref.as_ref().unwrap().version, "w");
     }
 }

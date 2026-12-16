@@ -1,5 +1,5 @@
 {
- "note": "daily mean of the main-line hit probability under the app's own weights (85 features, each day with the table of the day before): 20th and 80th percentile over the year not used for training, 2025-12..2026-11 (days with 5+ races for yellow). Refresh when the weights are retrained.",
- "all": {"lo": 0.3164, "hi": 0.3363},
- "yellow": {"lo": 0.2471, "hi": 0.3099}
+ "note": "daily mean of the main-line hit probability under the app's own weights (85 features, each day with the table of the day before): 20th and 80th percentile over the year not used for training, 2025-12..2026-11 (days with 5+ races for yellow). The daily table can carry newer lines for the same weights (day_ref); these are the ones used when it does not.",
+ "all": {"lo": 0.3327, "hi": 0.3553},
+ "yellow": {"lo": 0.2553, "hi": 0.3248}
 }

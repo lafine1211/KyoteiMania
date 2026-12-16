@@ -48,10 +48,31 @@ pub struct Band {
     pub hi: f64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct DayRef {
     pub all: Band,
     pub yellow: Band,
+}
+
+/// 毎日の表で配られる線。線は、その重みの確率に対するものなので、重みの版(`version`、黄色の★の重みは `version_b1`)を添える。
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct RemoteRef {
+    pub version: String,
+    pub version_b1: String,
+    pub all: Band,
+    pub yellow: Band,
+}
+
+impl RemoteRef {
+    /// このアプリの重みの版と同じときだけ、線を使う(重みが変わったあとに、古い線が残っても使わない)。
+    pub fn for_weights(&self, weights: &str, weights_b1: &str) -> Option<DayRef> {
+        (self.version == weights && self.version_b1 == weights_b1).then_some(DayRef { all: self.all, yellow: self.yellow })
+    }
+}
+
+/// 使う線: 表で配られた線(重みの版が同じもの)があればそれ、なければ同梱の線。
+pub fn effective_ref(from_table: Option<DayRef>) -> Option<DayRef> {
+    from_table.or_else(|| day_ref().copied())
 }
 
 /// 全レースと黄色の★の線(同梱。読めなければ None で、比べずに平均だけを出す)。
@@ -455,6 +476,18 @@ mod guide_tests {
         let v: Vec<f64> = (0..100).map(|i| 0.3 + i as f64 * 0.001).collect();
         let b = band_from_means(&v).unwrap();
         assert!((b.lo - 0.32).abs() < 0.002 && (b.hi - 0.38).abs() < 0.002, "{b:?}");
+    }
+
+    #[test]
+    fn table_lines_are_used_only_for_the_apps_own_weights() {
+        let r: RemoteRef = serde_json::from_str(r#"{"version":"w1","version_b1":"b1","all":{"lo":0.33,"hi":0.35},"yellow":{"lo":0.25,"hi":0.32},"note":"x"}"#).unwrap();
+        let own = r.for_weights("w1", "b1").unwrap();
+        assert_eq!(own.all, Band { lo: 0.33, hi: 0.35 });
+        assert!(r.for_weights("w2", "b1").is_none(), "other main weights");
+        assert!(r.for_weights("w1", "b2").is_none(), "other yellow-star weights");
+        // 表の線が使えないときは、同梱の線
+        assert_eq!(effective_ref(None), day_ref().copied());
+        assert_eq!(effective_ref(Some(own)), Some(own));
     }
 
     #[test]

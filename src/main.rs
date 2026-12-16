@@ -41,6 +41,7 @@ struct Day {
     prog: Vec<u8>,      // program file, kept to rebuild when a newer table arrives
     table_asof: String, // table used for the predictions ("" = none)
     trend: bool,        // the table says: yellow-star main line, last 7 days above last 28 days (mark next to the date)
+    day_ref: Option<model::DayRef>, // 表で配られた高め・低めの線(このアプリの重みの版と同じときだけ)
     items: Vec<Item>,
     results: Option<HashMap<(u32, u32), data::RaceResult>>,
 }
@@ -241,7 +242,8 @@ fn build_day(ymd: &str, prog_lzh: &[u8], fan: &HashMap<u32, Racer>, table: Optio
         .collect();
     let table_asof = table.map(|t| t.asof.clone()).unwrap_or_default();
     let trend = table.map(|t| t.trend_on(ymd)).unwrap_or(false);
-    Ok(Day { ymd: ymd.to_string(), prog: prog_lzh.to_vec(), table_asof, trend, items, results: None })
+    let day_ref = table.and_then(|t| t.day_ref.as_ref()).and_then(|r| r.for_weights(&pr.version, &model::params_b1().version));
+    Ok(Day { ymd: ymd.to_string(), prog: prog_lzh.to_vec(), table_asof, trend, day_ref, items, results: None })
 }
 
 /// Grades and racer x venue counts: the newest two tables, kept on the SD card (one write per day).
@@ -817,11 +819,11 @@ fn guide_text(g: &model::Guide, day_ofs: i64) -> String {
 }
 
 /// 一覧のレースの的中の目安(本線の的中確率の平均)。レースが少なければ None。
-fn list_guide(app: &App, its: &[&Item], kind: GuideKind) -> Option<model::Guide> {
+fn list_guide(app: &App, its: &[&Item], kind: GuideKind, day_ref: Option<model::DayRef>) -> Option<model::Guide> {
     let ps: Vec<f64> = its.iter().filter_map(|it| it.pred.as_ref().map(|p| p.p_line)).collect();
     let band = match kind {
-        GuideKind::All => model::day_ref().map(|r| r.all),
-        GuideKind::Yellow => model::day_ref().map(|r| r.yellow),
+        GuideKind::All => model::effective_ref(day_ref).map(|r| r.all),
+        GuideKind::Yellow => model::effective_ref(day_ref).map(|r| r.yellow),
         GuideKind::Mac => app.mac_stem.as_deref().and_then(mac_band),
         GuideKind::Mean => None,
     };
@@ -838,8 +840,9 @@ fn guide_color(g: &model::Guide) -> u16 {
 }
 
 /// 結果がまだない一覧の下の行: 的中の目安(色つき)のあとに、短い操作の案内。目安が出せないときは、ふだんの案内。
-fn draw_guide_footer(fb: &mut Fb, t: &Text, app: &App, its: &[&Item], kind: GuideKind, help: &str, plain: &str) {
-    let Some(g) = list_guide(app, its, kind) else {
+#[allow(clippy::too_many_arguments)]
+fn draw_guide_footer(fb: &mut Fb, t: &Text, app: &App, its: &[&Item], kind: GuideKind, day_ref: Option<model::DayRef>, help: &str, plain: &str) {
+    let Some(g) = list_guide(app, its, kind, day_ref) else {
         footer(fb, t, plain);
         return;
     };
@@ -1102,7 +1105,7 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                 _ => {
                     let all: Vec<&Item> = day.items.iter().collect();
                     let plain = "F↑X↓ Enter選択 Tab時間順 Z←C→日付 T今日 A明日";
-                    draw_guide_footer(fb, t, app, &all, GuideKind::All, "Enter Tab Z←C→ T A", plain);
+                    draw_guide_footer(fb, t, app, &all, GuideKind::All, day.day_ref, "Enter Tab Z←C→ T A", plain);
                 }
             }
         }
@@ -1214,7 +1217,7 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                     } else {
                         "F↑X↓ Enter詳細 Tab時間順 S締切 G マクロ Z←C→日付 T今日"
                     };
-                    draw_guide_footer(fb, t, app, if upcoming { &whole_day } else { &its }, kind, "Enter Tab Z←C→ T", plain);
+                    draw_guide_footer(fb, t, app, if upcoming { &whole_day } else { &its }, kind, day.day_ref, "Enter Tab Z←C→ T", plain);
                 }
             } else if let Some(it) = its.get(app.race_sel) {
                 let res = day.results.as_ref().and_then(|m| m.get(&(it.race.venue, it.race.rno)));
@@ -1690,8 +1693,8 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "その一覧のレースの、本線が当たる確率の平均です。".into(),
             "高め・低めは、過去1年の普段と比べた上位・下位2割".into(),
             "です。学習に使っていない1年では、高めの日は低め".into(),
-            "の日より的中率が、全レースで約3ポイント、黄色の".into(),
-            "★で約15ポイント高く、回収率の差は見えません。".into(),
+            "の日より的中率が、全レースで約2ポイント、黄色の".into(),
+            "★で約10ポイント高く、回収率の差は見えません。".into(),
             "マクロは、28日分の記録がたまると比べます。".into(),
             "5本に満たない一覧は、高め・低めを付けません。".into(),
         ],
@@ -2515,7 +2518,7 @@ mod preview {
             results.insert((24, r), data::RaceResult { combo: Some(perms[(r as usize * 7) % 6]), yen: 1230, refund: vec![], void: false });
         }
         let mut store = Store::default();
-        store.days.insert(ymd.clone(), Day { ymd: ymd.clone(), prog: vec![], table_asof: String::new(), trend: false, items, results: Some(results) });
+        store.days.insert(ymd.clone(), Day { ymd: ymd.clone(), prog: vec![], table_asof: String::new(), trend: false, day_ref: None, items, results: Some(results) });
         let mut app = App {
             screen: Screen::Macro, back: Screen::Venues, day_ofs: -1, venue_sel: 0, race_sel: 0, scroll: 0, show_box: false,
             marks: HashSet::new(), alerted: HashSet::new(), banner: None, muted: false, vol: 1, status: Status::default(), help_page: 7 - 1,
