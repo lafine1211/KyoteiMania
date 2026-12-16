@@ -46,6 +46,9 @@ pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
 /// 続けて通信に失敗した回数(取得に成功すると 0)。
 pub static NET_FAILS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// HTTP 404 などで、ファイルがまだ(または、もう)ないときの文。
+pub const NOT_PUBLISHED: &str = "まだ公開されていません";
+
 /// What the screen says when curl fails (one line, 30 characters or fewer). The cause the person can act on comes
 /// first: with Wi-Fi down curl only said "curl: (6) Could not resolve host", cut to 30 characters.
 pub fn fetch_error(code: Option<i32>, stderr: &str) -> String {
@@ -55,7 +58,7 @@ pub fn fetch_error(code: Option<i32>, stderr: &str) -> String {
         Some(28) => "応答がありません。Wi-Fiを確かめてください".into(),
         Some(35 | 60) => "安全な接続ができません。時刻を確かめてください".into(),
         // HTTP 404 and the like: the file is not there yet
-        Some(22) => "まだ公開されていません".into(),
+        Some(22) => NOT_PUBLISHED.into(),
         _ => stderr.trim().chars().take(30).collect(),
     }
 }

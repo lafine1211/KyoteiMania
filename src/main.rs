@@ -136,7 +136,7 @@ fn fan_cache_dir() -> std::path::PathBuf {
     sd_cache_dir()
 }
 
-/// 番組表の LZH を、取得したまま(圧縮したまま)置く。昨日より前の日のファイルは消す。
+/// 番組表の LZH を、取得したまま(圧縮したまま)置く。開ける範囲(1 週間前から明日まで)より前の日のファイルは消す。
 fn prog_cache_path(ymd: &str) -> std::path::PathBuf {
     cache_dir().join("prog").join(format!("b{}.lzh", &ymd[2..]))
 }
@@ -149,15 +149,52 @@ fn write_prog_cache(ymd: &str, bytes: &[u8], keep_from: &str) {
     let p = prog_cache_path(ymd);
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
-        if let Ok(rd) = std::fs::read_dir(d) {
-            for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
-                let day = name.strip_prefix('b').and_then(|x| x.strip_suffix(".lzh")).map(|x| format!("20{x}"));
-                if day.map(|dd| dd.as_str() < keep_from).unwrap_or(false) {
-                    let _ = std::fs::remove_file(e.path());
-                }
+        prune_dated(d, 'b', ".lzh", keep_from);
+    }
+    let _ = std::fs::write(p, bytes);
+}
+
+/// 結果(K)の LZH。終わった日(今日より前)の分は変わらないので、取得したまま置く。開ける範囲より前の日のファイルは消す。
+fn results_cache_path(ymd: &str) -> std::path::PathBuf {
+    cache_dir().join("results").join(format!("k{}.lzh", &ymd[2..]))
+}
+
+fn read_results_cache(ymd: &str) -> Option<Vec<u8>> {
+    std::fs::read(results_cache_path(ymd)).ok()
+}
+
+fn write_results_cache(ymd: &str, bytes: &[u8], keep_from: &str) {
+    let p = results_cache_path(ymd);
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+        prune_dated(d, 'k', ".lzh", keep_from);
+    }
+    let _ = std::fs::write(p, bytes);
+}
+
+/// dir の中の「<頭文字>YYMMDD<後ろ>」のファイルのうち、日が keep_from より前のものを消す。
+fn prune_dated(dir: &std::path::Path, head: char, tail: &str, keep_from: &str) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let day = name.strip_prefix(head).and_then(|x| x.strip_suffix(tail)).filter(|x| x.len() == 6).map(|x| format!("20{x}"));
+            if day.map(|dd| dd.as_str() < keep_from).unwrap_or(false) {
+                let _ = std::fs::remove_file(e.path());
             }
         }
+    }
+}
+
+/// 過去の日の予想に使う、その日付までの表(日付つき)。出来上がったあとは変わらないので、取得したまま置く。
+fn dated_table_path(asof: &str) -> std::path::PathBuf {
+    Tables::dir().join(format!("d{}.json.gz", &asof[2..]))
+}
+
+fn write_dated_table(asof: &str, bytes: &[u8], keep_from: &str) {
+    let p = dated_table_path(asof);
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+        prune_dated(d, 'd', ".json.gz", keep_from);
     }
     let _ = std::fs::write(p, bytes);
 }
@@ -261,6 +298,21 @@ impl Tables {
     }
 }
 
+/// 日付つきの表で、配布の側になかったもの(この起動の間だけ覚える)。
+static TABLES_MISSING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn table_missing(asof: &str) -> bool {
+    TABLES_MISSING.lock().map(|v| v.iter().any(|x| x == asof)).unwrap_or(false)
+}
+
+fn table_missed(asof: &str) {
+    if let Ok(mut v) = TABLES_MISSING.lock() {
+        if !v.iter().any(|x| x == asof) {
+            v.push(asof.to_string());
+        }
+    }
+}
+
 /// The table for predicting `ymd`: the one whose results end the day before it. The two kept tables are used
 /// when one of them is that; otherwise the dated one is downloaded into `past` (memory only, one at a time).
 /// When it cannot be had, the newest kept table older than the day (or none) is used, as before.
@@ -270,8 +322,22 @@ fn table_for<'a>(ymd: &str, tables: &'a Tables, past: &'a mut Option<data::Table
         return Some(t);
     }
     if past.as_ref().map(|t| t.asof != want).unwrap_or(true) {
-        if let Some(t) = data::fetch(&data::table_url_for(&want)).ok().and_then(|b| data::parse_table(&b).ok()).filter(|t| t.asof == want) {
+        // 置いてあれば、それを使う。なければ取得して置く(開ける範囲より前の日のものは消す)
+        let kept = std::fs::read(dated_table_path(&want)).ok().and_then(|b| data::parse_table(&b).ok()).filter(|t| t.asof == want);
+        if let Some(t) = kept {
             *past = Some(t);
+        } else if !table_missing(&want) {
+            match data::fetch(&data::table_url_for(&want)) {
+                // 配布の側にその日の表がないと分かったら、この起動の間は、同じ日を開くたびに取りに行かない
+                Err(e) if e == data::NOT_PUBLISHED => table_missed(&want),
+                Err(_) => {}
+                Ok(b) => {
+                    if let Some(t) = data::parse_table(&b).ok().filter(|t| t.asof == want) {
+                        write_dated_table(&want, &b, &add_days(&jst_now().0, -PAST_DAYS - 1));
+                        *past = Some(t);
+                    }
+                }
+            }
         }
     }
     match past.as_ref().filter(|t| t.asof == want) {
@@ -422,9 +488,10 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
         if RESAVE.swap(false, Ordering::SeqCst) {
             tables.resave();
             let st = store.lock().unwrap();
+            let window = add_days(&today, -PAST_DAYS);
             for (ymd, day) in st.days.iter() {
-                if *ymd >= yesterday {
-                    write_prog_cache(ymd, &day.prog, &yesterday);
+                if *ymd >= window {
+                    write_prog_cache(ymd, &day.prog, &window);
                 }
             }
         }
@@ -486,9 +553,6 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
             if !due {
                 continue;
             }
-            if ymd == today || Some(&ymd) == past_view.as_ref() {
-                store.lock().unwrap().message = format!("{}/{} の番組表を取得中", &ymd[4..6], &ymd[6..]);
-            }
             let fname = data::fan_for(&ymd);
             let res = (|| -> Result<Day, String> {
                 if !fans.contains_key(&fname) {
@@ -497,11 +561,13 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
                 let b = match read_prog_cache(&ymd) {
                     Some(b) => b,
                     None => {
+                        // 置いてあるものを読むだけなら通信しないので、取得中と出すのは、取りに行くときだけ
+                        if ymd == today || Some(&ymd) == past_view.as_ref() {
+                            store.lock().unwrap().message = format!("{}/{} の番組表を取得中", &ymd[4..6], &ymd[6..]);
+                        }
                         let b = data::fetch(&data::program_url(&ymd))?;
                         data::unlzh(&b)?; // 保存の前に確かめる
-                        if ymd >= yesterday {
-                            write_prog_cache(&ymd, &b, &yesterday); // 昨日より前の日は置かない
-                        }
+                        write_prog_cache(&ymd, &b, &add_days(&today, -PAST_DAYS)); // 開ける範囲の日は置く(古い日は消す)
                         b
                     }
                 };
@@ -547,9 +613,19 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
             if !due {
                 continue;
             }
-            let res = data::fetch(&data::results_url(&ymd))
-                .and_then(|b| data::unlzh(&b))
-                .map(|raw| data::parse_results(&data::sjis(&raw)));
+            // 終わった日(今日より前)の結果は変わらないので、置いてあればそれを使い、なければ取得して置く
+            let finished = ymd < today;
+            let kept = if finished { read_results_cache(&ymd).and_then(|b| data::unlzh(&b).ok()).map(|raw| data::parse_results(&data::sjis(&raw))).filter(|r| !r.is_empty()) } else { None };
+            let res = match kept {
+                Some(r) => Ok(r),
+                None => data::fetch(&data::results_url(&ymd)).and_then(|b| {
+                    let r = data::parse_results(&data::sjis(&data::unlzh(&b)?));
+                    if finished && !r.is_empty() {
+                        write_results_cache(&ymd, &b, &add_days(&today, -PAST_DAYS));
+                    }
+                    Ok(r)
+                }),
+            };
             let mut st = store.lock().unwrap();
             match res {
                 Ok(r) if !r.is_empty() => {
@@ -1321,7 +1397,7 @@ fn draw_settings(fb: &mut Fb, t: &Text, app: &App) {
         ],
         (0, true, _) => [
             "取得したファイルを、圧縮したままSDに残します。",
-            "再起動のあとも使い、昨日より前の日は消します。",
+            "再起動のあとも使います。1週間より前の日は消します。",
             "SDカードは書き込める回数に限りがあり、",
             "この設定は書き込みを増やして寿命を縮めます。",
             "期別成績は、設定にかかわらず期ごとに1回残します。",
@@ -2309,6 +2385,23 @@ mod day_tests {
         assert_eq!(guide_text(&g(0.33, Some(model::Level::Normal)), 0), "本日の的中の目安 33% 普段並み");
         assert_eq!(guide_text(&g(0.33, None), 0), "本日の的中の目安 33%");
         assert_eq!(guide_text(&g(0.33, None), 1), "明日の的中の目安 33%");
+    }
+
+    #[test]
+    fn old_cache_files_go_and_the_window_stays() {
+        let d = std::env::temp_dir().join(format!("km-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for n in ["b261208.lzh", "b261209.lzh", "b261216.lzh", "d261208.json.gz", "d261215.json.gz", "k261209.lzh", "new.json.gz", "old.json.gz", "b26120.lzh"] {
+            std::fs::write(d.join(n), b"x").unwrap();
+        }
+        prune_dated(&d, 'b', ".lzh", "20261209"); // 12/09 から先は残す
+        prune_dated(&d, 'd', ".json.gz", "20261209");
+        let mut left: Vec<String> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        left.sort();
+        // b261208 と d261208 だけが消える。k(結果)、new/old の表、日の形でないファイルには触らない
+        assert_eq!(left, ["b26120.lzh", "b261209.lzh", "b261216.lzh", "d261215.json.gz", "k261209.lzh", "new.json.gz", "old.json.gz"]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
