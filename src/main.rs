@@ -5,6 +5,7 @@
 
 mod anthy;
 mod before;
+mod deadline;
 mod sim;
 mod data;
 mod macros;
@@ -60,6 +61,7 @@ struct Store {
     tries: HashMap<String, (u32, Option<Instant>)>, // ymd -> (failures today, last try)
     view: String,                                   // the day on screen (YYYYMMDD), set by the screen
     before: HashMap<String, BeforeState>,           // 直前情報(レースのキー → 取得の状態)
+    deadlines: HashMap<(String, u32), Vec<String>>, // 公式の最新の締切予定時刻((日付, 場) → 1R から順に)
 }
 
 /// あるレースの直前情報の取得の状態。再取得が断られたときは、前に取れた内容を残して、断りの文だけを変える。
@@ -473,6 +475,74 @@ fn add_days(ymd: &str, n: i64) -> String {
 
 /// Wi-Fi をつなぎ直す。NetworkManager の切断と接続を試し、許可がなければ電波の入れ直しを試す。
 /// 成功したかどうかを返す。
+/// 公式の最新の締切予定時刻を、その日のレースに当てる(番組表の時刻は前日の予定)。
+fn apply_deadlines(day: &mut Day, ymd: &str, all: &HashMap<(String, u32), Vec<String>>) {
+    for it in day.items.iter_mut() {
+        if let Some(t) = all.get(&(ymd.to_string(), it.race.venue)).and_then(|v| v.get(it.race.rno as usize - 1)) {
+            it.race.deadline = t.clone();
+        }
+    }
+}
+
+/// 公式のレース一覧から、最新の締切予定時刻を取る係。今日のレースがまだ残っている場にだけ、1 場 1 ページ。
+/// 取る間隔は 6 秒以上、同じ場は 20 分に 1 回(次のレースが 10 分以内なら 5 分に 1 回)。取れなかったら、5 分後にもう一度。
+fn deadline_worker(store: Arc<Mutex<Store>>) {
+    let mut last: HashMap<(String, u32), Instant> = HashMap::new();
+    loop {
+        for _ in 0..30 {
+            if STOP.load(Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let (today, sod) = jst_now();
+        // 取る場: その日に終わっていないレースがあり、前に取ってから間があいたもの。次のレースが近い場から
+        let pick = {
+            let st = store.lock().unwrap();
+            let Some(day) = st.days.get(&today) else { continue };
+            let mut next: HashMap<u32, i64> = HashMap::new();
+            for it in &day.items {
+                if let Some(d) = deadline_sec(&it.race) {
+                    if d >= sod - 600 {
+                        let e = next.entry(it.race.venue).or_insert(i64::MAX);
+                        *e = (*e).min(d);
+                    }
+                }
+            }
+            let mut due: Vec<(i64, u32)> = next
+                .into_iter()
+                .filter(|(v, d)| {
+                    let gap = if *d - sod <= 600 { Duration::from_secs(300) } else { Duration::from_secs(1200) };
+                    last.get(&(today.clone(), *v)).map(|t| t.elapsed() >= gap).unwrap_or(true)
+                })
+                .map(|(v, d)| (d, v))
+                .collect();
+            due.sort();
+            due.first().map(|x| x.1)
+        };
+        let Some(venue) = pick else { continue };
+        let now = Instant::now();
+        match deadline::fetch(&today, venue) {
+            Ok(times) => {
+                last.insert((today.clone(), venue), now);
+                let mut st = store.lock().unwrap();
+                // その場のレースの数と合うときだけ使う(読み違いを避ける)
+                let n = st.days.get(&today).map(|d| d.items.iter().filter(|it| it.race.venue == venue).count()).unwrap_or(0);
+                if n > 0 && times.len() == n {
+                    st.deadlines.insert((today.clone(), venue), times);
+                    let all = st.deadlines.clone();
+                    if let Some(day) = st.days.get_mut(&today) {
+                        apply_deadlines(day, &today, &all);
+                    }
+                }
+            }
+            Err(_) => {
+                last.insert((today.clone(), venue), now.checked_sub(Duration::from_secs(900)).unwrap_or(now));
+            }
+        }
+    }
+}
+
 /// 前にWi-Fiをつなぎ直した時刻(番組表の取得と、直前情報の取得で共有する)。
 static LAST_WIFI_RESET: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -706,6 +776,8 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
             match res {
                 Ok(day) => {
                     st.message.clear();
+                    let mut day = day;
+                    apply_deadlines(&mut day, &ymd, &st.deadlines);
                     st.days.insert(ymd.clone(), day);
                 }
                 Err(e) => {
@@ -2442,6 +2514,8 @@ fn main() {
         std::thread::spawn(move || loader(s, r));
         let s = store.clone();
         std::thread::spawn(move || before_worker(s));
+        let s = store.clone();
+        std::thread::spawn(move || deadline_worker(s));
     }
     let mut app = App {
         screen: Screen::Venues,
