@@ -28,6 +28,9 @@ pub struct Params {
     pub mu: Vec<f64>,
     pub sd: Vec<f64>,
     pub cuts: Vec<f64>,
+    /// 3連単 120 通り(perms の順)の「実際の的中 ÷ 予測」の比(確率の補正)。ない、または 120 個でないとき: 補正なし。
+    #[serde(default)]
+    pub ratio: Vec<f64>,
     pub stars: HashMap<String, HashMap<String, StarStat>>,
     /// レースの種類の読み方。"fixed": 準優勝戦を準優と読む(2026-12-14 から)。空: 前の読み方(優勝と読む)。
     /// 重みは学習したときの読み方で計算する。
@@ -337,6 +340,21 @@ fn trifecta(pr: &Params, perms: &[[usize; 3]], x: &[[f64; NF]; 6]) -> Vec<f64> {
 
 /// Four boats, main line and confidence from trifecta probabilities. Boats in `scratched` are treated as
 /// non-starters: their combos are dropped and the rest renormalised (bets on them are refunded).
+/// 確率の補正: p に 120 個の比を掛けて、合計を 1 に戻す。比が 120 個でなければ、そのまま。
+fn calibrated(p: &[f64], ratio: &[f64]) -> Vec<f64> {
+    if ratio.len() != p.len() {
+        return p.to_vec();
+    }
+    let mut q: Vec<f64> = p.iter().zip(ratio).map(|(a, r)| a * r).collect();
+    let s: f64 = q.iter().sum();
+    if s > 0.0 {
+        q.iter_mut().for_each(|x| *x /= s);
+    }
+    q
+}
+
+/// 4艇と本線の 6 点(と黄色の★の判定)は、重みから出たままの確率で選ぶ。画面に出す確率(各点、本線、ボックス、3着以内)と★は、
+/// 補正した確率(`pr.ratio`)で出す。
 pub fn select(pr: &Params, perms: &[[usize; 3]], mut p: Vec<f64>, scratched: &[usize]) -> Prediction {
     if !scratched.is_empty() {
         for (i, c) in perms.iter().enumerate() {
@@ -359,14 +377,22 @@ pub fn select(pr: &Params, perms: &[[usize; 3]], mut p: Vec<f64>, scratched: &[u
     boats.sort_by(|&a, &b| top3[b].partial_cmp(&top3[a]).unwrap().then(a.cmp(&b)));
     let four: Vec<usize> = boats[..4.min(boats.len())].to_vec();
     let mut inside: Vec<usize> = (0..120).filter(|&i| perms[i].iter().all(|j| four.contains(j))).collect();
-    let p_box: f64 = inside.iter().map(|&i| p[i]).sum();
     inside.sort_by(|&a, &b| p[b].partial_cmp(&p[a]).unwrap().then(a.cmp(&b)));
     let line: Vec<usize> = inside[..6.min(inside.len())].to_vec();
-    let p_line: f64 = line.iter().map(|&i| p[i]).sum();
-    let star = 1 + pr.cuts.iter().filter(|&&c| c <= p_line).count() as u8;
     let (agree, dist) = agreement(perms, &p, &top3);
     let b1 = scratched.is_empty() && agree && dist >= B1_MIN_DIST;
-    Prediction { p, top3, four, line, p_line, p_box, star, b1 }
+    // 画面に出す確率は、補正したもの
+    let pc = calibrated(&p, &pr.ratio);
+    let mut top3c = [0.0; 6];
+    for (i, c) in perms.iter().enumerate() {
+        for &j in c {
+            top3c[j] += pc[i];
+        }
+    }
+    let p_box: f64 = perms.iter().enumerate().filter(|(_, c)| c.iter().all(|j| four.contains(j))).map(|(i, _)| pc[i]).sum();
+    let p_line: f64 = line.iter().map(|&i| pc[i]).sum();
+    let star = 1 + pr.cuts.iter().filter(|&&c| c <= p_line).count() as u8;
+    Prediction { p: pc, top3: top3c, four, line, p_line, p_box, star, b1 }
 }
 
 /// Return (in 100-yen units) of buying every combo in `bets` for 100 yen each, given the race result.
@@ -495,5 +521,72 @@ mod guide_tests {
         let r = day_ref().expect("day_ref.json");
         assert!(r.all.lo < r.all.hi && r.yellow.lo < r.yellow.hi);
         assert!(r.yellow.hi < r.all.lo, "yellow races have a lower hit probability");
+    }
+}
+
+#[cfg(test)]
+mod calibration_tests {
+    use super::*;
+
+    fn some_p(perms: &[[usize; 3]]) -> Vec<f64> {
+        // 1・2・3 号艇が強い、確率の分布(合計 1)
+        let w = [6.0, 3.0, 2.0, 1.5, 1.0, 0.5];
+        let mut p: Vec<f64> = perms.iter().map(|c| w[c[0]] * w[c[1]] * w[c[2]]).collect();
+        let s: f64 = p.iter().sum();
+        p.iter_mut().for_each(|x| *x /= s);
+        p
+    }
+
+    #[test]
+    fn calibration_changes_the_shown_probabilities_but_not_the_choice() {
+        let perms = perms();
+        let mut pr = params();
+        pr.ratio = vec![];
+        let raw = select(&pr, &perms, some_p(&perms), &[]);
+        // 5・6 号艇が入る組み合わせの確率を 2 倍にする補正
+        pr.ratio = perms.iter().map(|c| if c.contains(&4) || c.contains(&5) { 2.0 } else { 1.0 }).collect();
+        let cal = select(&pr, &perms, some_p(&perms), &[]);
+        assert_eq!(raw.four, cal.four, "4艇は、もとの確率で選ぶ");
+        assert_eq!(raw.line, cal.line, "本線の 6 点も、もとの確率で選ぶ");
+        assert_eq!(raw.b1, cal.b1, "黄色の★の判定も、もとの確率");
+        assert!((cal.p.iter().sum::<f64>() - 1.0).abs() < 1e-9, "補正したあとも、合計は 1");
+        assert!((cal.top3.iter().sum::<f64>() - 3.0).abs() < 1e-9);
+        // 本線の 6 点は 5・6 号艇を含まないので、補正で合計が 1 に戻るぶん、確率は下がる
+        assert!(cal.p_line < raw.p_line);
+        assert!(cal.top3[4] > raw.top3[4] && cal.top3[5] > raw.top3[5]);
+    }
+
+    #[test]
+    fn a_ratio_of_the_wrong_length_is_ignored() {
+        let perms = perms();
+        let mut pr = params();
+        let base = select(&pr, &perms, some_p(&perms), &[]);
+        pr.ratio = vec![2.0; 7];
+        let odd = select(&pr, &perms, some_p(&perms), &[]);
+        pr.ratio = vec![];
+        let none = select(&pr, &perms, some_p(&perms), &[]);
+        assert_eq!(odd.p_line, none.p_line);
+        assert!(base.p_line != none.p_line || params().ratio.is_empty(), "同梱の重みには補正の比が入っている");
+    }
+
+    #[test]
+    fn calibration_keeps_scratched_boats_at_zero() {
+        let perms = perms();
+        let mut pr = params();
+        pr.ratio = perms.iter().map(|c| if c.contains(&3) { 3.0 } else { 1.0 }).collect();
+        let cal = select(&pr, &perms, some_p(&perms), &[5]);
+        for (i, c) in perms.iter().enumerate() {
+            if c.contains(&5) {
+                assert_eq!(cal.p[i], 0.0);
+            }
+        }
+        assert!((cal.p.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn shipped_weights_carry_a_ratio_for_every_trifecta() {
+        let pr = params();
+        assert_eq!(pr.ratio.len(), 120);
+        assert!(pr.ratio.iter().all(|&r| r > 0.0 && r < 10.0));
     }
 }
