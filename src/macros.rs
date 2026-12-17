@@ -811,6 +811,13 @@ pub fn samples() -> Vec<Macro> {
             conds: vec![c(Field::Star, Op::Ge, 5.0), c(Field::DStar, Op::Ge, 5.0)],
             actions: Actions { list: true, notify: false, mark: true, tally: true, notify_late: false },
         },
+        // 厳選が 2 点のレースだけを抜き出す例(直前の予想の厳選の点数。2 点のレースは、的中が 1 点のレースの約 2 倍になるが、回収率は同じ)。
+        // 前日も直前も★5 のうち、2 点のレースは、過去 3 年の検証で、1 週間に約 16 レース。厳選の回収率は約 96%。
+        Macro {
+            name: "前日も直前も★5で厳選2点".into(),
+            conds: vec![c(Field::Star, Op::Ge, 5.0), c(Field::DStar, Op::Ge, 5.0), c(Field::DPicks, Op::Ge, 2.0)],
+            actions: Actions { list: true, notify: false, mark: true, tally: true, notify_late: false },
+        },
         // OR とかっこで 1 つにまとめた例: 展示が最速で、前半(1〜8R)で、特選か、モーターが強い(すべて AND。最後の 2 つだけ OR)。
         // ★5×★5 の 6.4%(628 レース)で、厳選の回収率は検証で約 109%。条件は結果を見て選んだうえ、レースが少ないので、偶然の分が大きい。
         Macro {
@@ -1072,14 +1079,14 @@ mod tests {
         install_samples();
         let names: Vec<String> = list_named().into_iter().map(|(_, n)| n).collect();
         assert!(!names.contains(&"黄色の★".to_string()), "前の版で消したサンプルは戻さない");
-        for n in ["4艇に絞れた黄色★", "上位3艇が1〜4号艇", "軸1号艇で絞れた", "黄色★の目安が高め", "前日も直前も★5", "★5×★5展示最速+前半R+特選/モーター", "1号艇A1で本命", "17時以降★4", "mine"] {
+        for n in ["4艇に絞れた黄色★", "上位3艇が1〜4号艇", "軸1号艇で絞れた", "黄色★の目安が高め", "前日も直前も★5", "前日も直前も★5で厳選2点", "★5×★5展示最速+前半R+特選/モーター", "1号艇A1で本命", "17時以降★4", "mine"] {
             assert!(names.contains(&n.to_string()), "{n}");
         }
-        assert_eq!(names.len(), 9);
+        assert_eq!(names.len(), 10);
         // もう一度起動しても、増えも戻りもしない(印には入れ済みの一覧が残る)
         remove(&file_stem("上位3艇が1〜4号艇").unwrap());
         install_samples();
-        assert_eq!(list().len(), 8);
+        assert_eq!(list().len(), 9);
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -1310,10 +1317,10 @@ mod tests {
         let mut want: Vec<String> = samples().into_iter().map(|m| m.name).collect();
         want.sort();
         assert_eq!(names, want);
-        assert_eq!(names.len(), 9);
+        assert_eq!(names.len(), 10);
         remove(&file_stem("17時以降★4").unwrap());
         install_samples();
-        assert_eq!(list().len(), 8, "消したサンプルは戻さない");
+        assert_eq!(list().len(), 9, "消したサンプルは戻さない");
         assert!(is_sample(&file_stem("黄色の★").unwrap()));
         assert!(!is_sample("mine"));
         // 名前を変えても、決まったファイルに上書きする
