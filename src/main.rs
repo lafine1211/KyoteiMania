@@ -1894,10 +1894,11 @@ fn draw_sim(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
     } else {
         // ゴールのライン(白黒の市松)
         for yy in (top..top + lane * 6).step_by(4) {
-            fb.rect(312, yy, 3, 4, if (yy - top) / 4 % 2 == 0 { INK } else { WATER });
+            fb.rect(GOAL_X, yy, 3, 4, if (yy - top) / 4 % 2 == 0 { INK } else { WATER });
         }
     }
-    let rank_x = |r: f64| -> f32 { 262.0 - (r as f32 - 1.0) * 42.0 };
+    // 1着の艇の先端が、ゴールの線に届く位置に置く(艇の先端は、左端から 19 ほど右)
+    let rank_x = |r: f64| -> f32 { GOAL_X as f32 - 19.0 - (r as f32 - 1.0) * 42.0 };
     let x_at = |stage: usize, i: usize| -> f32 {
         if stage == 0 {
             (line_x - 340.0 * o.st[i] as f32).clamp(16.0, 300.0) - 7.0
@@ -1951,7 +1952,8 @@ fn draw_sim(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
             }
         }
         if !label.is_empty() {
-            let lx = if sess.stage == 0 { line_x + 6.0 } else { px + 22.0 };
+            // ゴールの場面は、艇が線に届くので、確率は艇の左に出す
+            let lx = if sess.stage == 0 { line_x + 6.0 } else { px - 4.0 - t.width(&label, 11.0) };
             t.draw(fb, lx, y as f32 + 2.0, &label, 11.0, lcol);
         }
         if sess.stage == 0 && !moving && c != i + 1 {
@@ -2216,6 +2218,9 @@ const SELECT_TH: f64 = model::PICK_TH;
 const SELECT_MAX: usize = 2;
 const SELECT_ROI_PRE: u32 = 86;
 const SELECT_ROI_DIRECT: u32 = 88;
+
+/// 展開ボードのゴールの線の位置(画面の左端から)。
+const GOAL_X: i32 = 300;
 
 /// 展開ボードの場面の番号: 0 スタート、1 1M、2 2M、3 ゴール、4 もし、5 事故。
 const STAGE_IF: usize = 4;
