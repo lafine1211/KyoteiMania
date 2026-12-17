@@ -667,6 +667,9 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
     // The table for one past day, in memory only (never written): the day before it is its last result day.
     let mut past: Option<data::Table> = None;
     let mut table_try: (String, u32, Option<Instant>) = (String::new(), 0, None); // day, tries, last
+    // 今日の番組表を最後に確かめた時間帯(日, 3 時間ごとの枠)と、取れなかった時刻
+    let mut prog_slot: (String, i64) = (String::new(), -1);
+    let mut prog_fail: Option<Instant> = None;
     loop {
         if STOP.load(Ordering::SeqCst) {
             return;
@@ -732,6 +735,21 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
         let view = store.lock().unwrap().view.clone();
         let oldest = add_days(&today, -PAST_DAYS);
         let past_view = (view.as_str() < yesterday.as_str() && view >= oldest).then(|| view.clone());
+        // 今日の番組表は、前日に取った分にナイターなどの場が載っていないことがある。起動時と 3 時間ごとに取り直し、違っていたら作り直す
+        let slot = (today.clone(), sod / 10800);
+        if prog_slot != slot && prog_fail.map(|t| t.elapsed() >= Duration::from_secs(600)).unwrap_or(true) {
+            match data::fetch(&data::program_url(&today)).and_then(|b| data::unlzh(&b).map(|_| b)) {
+                Ok(b) => {
+                    prog_slot = slot;
+                    prog_fail = None;
+                    if read_prog_cache(&today).as_deref() != Some(b.as_slice()) {
+                        write_prog_cache(&today, &b, &add_days(&today, -PAST_DAYS));
+                        store.lock().unwrap().days.remove(&today);
+                    }
+                }
+                Err(_) => prog_fail = Some(Instant::now()),
+            }
+        }
         let mut want = vec![today.clone(), yesterday.clone()];
         if sod >= 17 * 3600 {
             want.push(add_days(&today, 1));
