@@ -111,21 +111,6 @@ impl SimCtx {
 
 /// 直前情報を取る依頼(日付、場、レース番号)。画面のキーが入れ、取得の側(loader)が 1 件ずつ取る。
 static BEFORE_REQ: Mutex<Option<(String, u32, u32)>> = Mutex::new(None);
-/// 過去の日のレースの直前情報を自動で取った時刻(1 時間に 12 回まで)。
-static PAST_AUTO: Mutex<std::collections::VecDeque<Instant>> = Mutex::new(std::collections::VecDeque::new());
-
-fn past_auto_allowed() -> bool {
-    let Ok(mut q) = PAST_AUTO.lock() else { return false };
-    let now = Instant::now();
-    while q.front().is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(3600)) {
-        q.pop_front();
-    }
-    if q.len() >= 12 {
-        return false;
-    }
-    q.push_back(now);
-    true
-}
 
 /// How far back the days can be opened: a week before today.
 const PAST_DAYS: i64 = 7;
@@ -1585,18 +1570,6 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                 }
             } else if let Some(it) = its.get(app.race_sel) {
                 let res = day.results.as_ref().and_then(|m| m.get(&(it.race.venue, it.race.rno)));
-                // 過去の日のレースは、詳細を開いたとき、直前情報を 1 度だけ自動で取る(取れなかったときは、I で取り直す)
-                if app.day_ofs < 0 && it.pred.is_some() {
-                    let key = format!("{ymd}-{}-{}", it.race.venue, it.race.rno);
-                    if !store.before.contains_key(&key) {
-                        if let Ok(mut g) = BEFORE_REQ.lock() {
-                            // 1 時間に 12 回まで(今日のレースを手で取る分を残す)
-                            if g.is_none() && past_auto_allowed() {
-                                *g = Some((ymd.clone(), it.race.venue, it.race.rno));
-                            }
-                        }
-                    }
-                }
                 let dp = direct_pred(it, store, &ymd, perms);
                 let page_scr = store.before.get(&format!("{ymd}-{}-{}", it.race.venue, it.race.rno)).and_then(|b| b.info.as_ref()).map(|i| i.missing()).unwrap_or_default();
                 draw_detail(fb, t, app, &ymd, it, res, sod, pr, perms, venue_name(it.race.venue), dp, &page_scr);
@@ -1801,7 +1774,41 @@ fn sim_ctx_for(it: &Item, ymd: &str) -> Option<SimCtx> {
 
 /// 取れている直前情報から、シミュレータの入力にする分を作る。
 fn direct_of(store: &Store, key: &str) -> Option<sim::Direct> {
-    Some(direct_of_info(store.before.get(key)?.info.as_ref()?))
+    if let Some(i) = store.before.get(key).and_then(|b| b.info.as_ref()) {
+        return Some(direct_of_info(i));
+    }
+    direct_of_result(store, key)
+}
+
+/// 直前情報のページを取っていないレースでも、結果のファイル(K)がある(終わった)レースは、そこにある
+/// 展示タイム、進入、風、波から、直前情報を作る(検証と同じ値。過去の日のレースが、直前の予想になる)。チルトはない。
+fn direct_of_result(store: &Store, key: &str) -> Option<sim::Direct> {
+    let mut p = key.split('-');
+    let ymd = p.next()?;
+    let venue: u32 = p.next()?.parse().ok()?;
+    let rno: u32 = p.next()?.parse().ok()?;
+    direct_from_result(store.days.get(ymd)?.results.as_ref()?.get(&(venue, rno))?)
+}
+
+fn direct_from_result(r: &data::RaceResult) -> Option<sim::Direct> {
+    let missing: Vec<usize> = (0..6).filter(|&j| r.et[j].is_none()).collect();
+    if missing.len() > 3 {
+        return None;
+    }
+    let mut d = sim::Direct { wind: r.wind, wave: r.wave, et: r.et, missing, ..Default::default() };
+    // 実際の進入。スタートしなかった艇には、空いているコースを順に当てる
+    let mut c: [usize; 6] = std::array::from_fn(|j| r.course[j].unwrap_or(0));
+    let mut free: Vec<usize> = (1..=6usize).filter(|k| !c.contains(k)).collect();
+    free.reverse();
+    for x in c.iter_mut().filter(|x| **x == 0) {
+        *x = free.pop().unwrap_or(0);
+    }
+    let mut sorted = c;
+    sorted.sort();
+    if sorted == [1, 2, 3, 4, 5, 6] {
+        d.course = Some(c);
+    }
+    Some(d)
 }
 
 fn direct_of_info(info: &before::BeforeInfo) -> sim::Direct {
@@ -3868,6 +3875,23 @@ mod scratched_before_tests {
     }
 
     #[test]
+    fn a_finished_race_gives_direct_info_from_its_result() {
+        let mut r = data::RaceResult { wind: Some(3.0), wave: Some(2.0), ..Default::default() };
+        // 5 号艇が欠場。進入は 1,2,4,3,(なし),5
+        r.et = [Some(6.90), Some(6.92), Some(6.92), Some(6.86), None, Some(6.95)];
+        r.course = [Some(1), Some(2), Some(4), Some(3), None, Some(5)];
+        let d = direct_from_result(&r).expect("直前情報が作れる");
+        assert_eq!((d.wind, d.wave, d.missing.clone()), (Some(3.0), Some(2.0), vec![4]));
+        assert_eq!(d.course, Some([1, 2, 4, 3, 6, 5]), "欠場の艇には、空いたコースを当てる");
+        assert!(direct_complete(&d));
+        let perms = sim::perms();
+        let p = direct_pred_from(&[[0.0; model::NF]; 6], false, &d, &perms).expect("直前の予想が出る");
+        assert!(perms.iter().enumerate().all(|(i, c)| !c.contains(&4) || p.p[i] == 0.0));
+        // 展示タイムが 4 艇以上ない(不成立など)レースは、作らない
+        assert!(direct_from_result(&data::RaceResult::default()).is_none());
+    }
+
+    #[test]
     fn a_page_with_a_scratched_boat_is_complete_and_gives_a_prediction_without_that_boat() {
         // 5 号艇が欠場: ページには 5 艇しかない
         let boats: Vec<before::BoatInfo> = [1u8, 2, 3, 4, 6].iter().map(|&f| boat(f, Some(6.7 + f as f64 * 0.01))).collect();
@@ -4071,7 +4095,7 @@ mod preview {
             let p: Vec<f64> = perms.iter().map(|c| if c[0] == 0 { 0.6 / 20.0 } else { 0.4 / 100.0 }).collect();
             let pred = Prediction { p, top3: [0.9, 0.5, 0.5, 0.4, 0.4, 0.3], four: vec![0, 1, 2, 3], line: vec![0, 1, 2, 3, 4, 5], p_line: 0.3, p_box: 0.6, star: (r % 5 + 1) as u8, b1: r % 4 == 0, ..Default::default() };
             items.push(Item { race, pred: Some(pred), grade: "G1".into(), day_level: None, yellow_level: None, avg_st: [0.165; 6], x: None, b1_off: false, late: None });
-            results.insert((24, r), data::RaceResult { combo: Some(perms[(r as usize * 7) % 6]), yen: 1230, refund: vec![], void: false });
+            results.insert((24, r), data::RaceResult { combo: Some(perms[(r as usize * 7) % 6]), yen: 1230, refund: vec![], void: false, ..Default::default() });
         }
         let mut store = Store::default();
         store.days.insert(ymd.clone(), Day { ymd: ymd.clone(), prog: vec![], table_asof: String::new(), trend: false, day_ref: None, items, results: Some(results) });

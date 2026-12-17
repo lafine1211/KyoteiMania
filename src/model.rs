@@ -42,7 +42,7 @@ pub struct Params {
     #[serde(default)]
     pub star_shift: HashMap<String, f64>,
     /// 厳選の有無による★の補正。厳選のないレースは★を 1 つ下げる。厳選のあるレースは、条件(場、レース番号、レースの種類)ごとに、厳選の過去 3 年の回収率が 88% を超えれば +1、超えなければ −1(買い目が少ない条件は 0)。
-    /// 合計が正なら★を 1 つ上げ、負なら 1 つ下げる(★5 と★1 はそのまま)。キー: ven、rno、typ。
+    /// 合計が正なら★を 1 つ上げ、負なら 1 つ下げる(★5 と★1 はそのまま)。ただし、当たりにくい条件(star_shift)に当てはまるレースは、上げない。キー: ven、rno、typ。
     #[serde(default)]
     pub pick_vote: HashMap<String, HashMap<String, i32>>,
 }
@@ -100,7 +100,8 @@ impl Params {
         } else if !self.pick_vote.is_empty() {
             let vote = |dim: &str, key: &str| self.pick_vote.get(dim).and_then(|m| m.get(key)).copied().unwrap_or(0);
             let net = vote("ven", &venue.to_string()) + vote("rno", &rno.to_string()) + vote("typ", race_type(race_name));
-            if net > 0 {
+            // 当たりにくい条件(★を下げる補正)に当てはまるレースは、★を下げる補正を優先して、票では上げない
+            if net > 0 && s == 0.0 {
                 p.star = (p.star + 1).min(5);
             } else if net < 0 {
                 p.star = p.star.saturating_sub(1).max(1);
@@ -834,5 +835,63 @@ mod restar_tests {
         assert_eq!(a.star, 3);
         assert_eq!(race_type("準優勝戦"), "準優");
         assert_eq!(race_type("優勝戦"), "優勝");
+    }
+
+    #[test]
+    fn a_hard_condition_wins_over_an_up_vote() {
+        let mut pr = params().clone();
+        pr.star_shift = [("v3".to_string(), -0.0001)].into_iter().collect();
+        pr.pick_vote = [("ven".to_string(), [("3".to_string(), 1), ("24".to_string(), 1)].into_iter().collect())].into_iter().collect();
+        let with_pick = |star: u8| {
+            let mut a = pred(0.3, star);
+            a.p = vec![0.01; 120];
+            a.p[0] = 0.2;
+            a
+        };
+        // 江戸川(当たりにくい条件)は、票が +1 でも、★は上がらない(確率から付け直した★のまま。p_line 0.3 は★2)
+        let mut a = with_pick(3);
+        pr.restar(&mut a, "予選", 3, 7, None);
+        assert_eq!(a.star, 2);
+        // 条件のない場は、票で上がる
+        let mut a = with_pick(3);
+        pr.restar(&mut a, "予選", 24, 7, None);
+        assert_eq!(a.star, 4);
+        // 票が負なら、当たりにくい条件のレースでも下がる
+        pr.pick_vote = [("ven".to_string(), [("3".to_string(), -1)].into_iter().collect())].into_iter().collect();
+        let mut a = with_pick(3);
+        pr.restar(&mut a, "予選", 3, 7, None);
+        assert_eq!(a.star, 1);
+    }
+
+    /// 研究側(pickvote.py)が書き出した検証年のレースで、★の付け方(確率のずれ、厳選の有無、票)が、Python と一致するか。
+    /// 手で動かす: KM_STAR_PARITY=<pickvote.py の出力のフォルダ> cargo test --release star_parity -- --ignored
+    #[test]
+    #[ignore]
+    fn star_parity_with_the_research_script() {
+        let Ok(dir) = std::env::var("KM_STAR_PARITY") else { return };
+        for (file, direct) in [("parity-params.jsonl", false), ("parity-params-direct.jsonl", true)] {
+            let pr = if direct { params_direct().clone() } else { params() };
+            let text = std::fs::read_to_string(format!("{dir}/{file}")).expect(file);
+            let (mut n, mut bad) = (0, 0);
+            for l in text.lines() {
+                let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                let p: Vec<f64> = v["p"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+                let pl = v["pl"].as_f64().unwrap();
+                let base = 1 + pr.cuts.iter().filter(|&&c| c <= pl).count() as u8;
+                let mut a = pred(pl, base);
+                a.p = p;
+                let wave = v["wave"].as_f64();
+                pr.restar(&mut a, v["name"].as_str().unwrap(), v["ven"].as_u64().unwrap() as u32, v["rno"].as_u64().unwrap() as u32, wave);
+                n += 1;
+                if a.star as u64 != v["star"].as_u64().unwrap() {
+                    bad += 1;
+                    if bad <= 5 {
+                        eprintln!("{file}: 不一致 {} ven {} rno {} rust {} python {}", v["name"], v["ven"], v["rno"], a.star, v["star"]);
+                    }
+                }
+            }
+            eprintln!("{file}: {n} レース、不一致 {bad}");
+            assert_eq!(bad, 0, "{file}");
+        }
     }
 }
