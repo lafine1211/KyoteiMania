@@ -1468,8 +1468,8 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                 }
                 _ => {
                     let all: Vec<&Item> = day.items.iter().collect();
-                    let plain = "F↑X↓ Enter選択 Tab時間順 N アプリ Z←C→日付 T今日 A明日";
-                    draw_guide_footer(fb, t, app, &all, GuideKind::All, day.day_ref, "Enter Tab N Z←C→ T A", plain);
+                    let plain = "F↑X↓ Enter選択 Tab時間順 Z←C→日付 T今日 A明日";
+                    draw_guide_footer(fb, t, app, &all, GuideKind::All, day.day_ref, "Enter Tab Z←C→ T A", plain);
                 }
             }
         }
@@ -1577,11 +1577,11 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                         GuideKind::All
                     };
                     let plain = if app.by_time {
-                        "F↑X↓ Enter詳細 Tab切替 S締切 G マクロ N アプリ Z←C→日付 T今日"
+                        "F↑X↓ Enter詳細 Tab切替 S締切 G マクロ Z←C→日付 T今日"
                     } else {
-                        "F↑X↓ Enter詳細 Tab時間順 S締切 G マクロ N アプリ Z←C→日付 T今日"
+                        "F↑X↓ Enter詳細 Tab時間順 S締切 G マクロ Z←C→日付 T今日"
                     };
-                    draw_guide_footer(fb, t, app, if upcoming { &whole_day } else { &its }, kind, day.day_ref, "Enter Tab N Z←C→ T", plain);
+                    draw_guide_footer(fb, t, app, if upcoming { &whole_day } else { &its }, kind, day.day_ref, "Enter Tab Z←C→ T", plain);
                 }
             } else if let Some(it) = its.get(app.race_sel) {
                 let res = day.results.as_ref().and_then(|m| m.get(&(it.race.venue, it.race.rno)));
@@ -2357,7 +2357,7 @@ fn draw_detail(fb: &mut Fb, t: &Text, app: &App, ymd: &str, it: &Item, res: Opti
         "欠場の艇を除いて予想し直しました(★は目安)".to_string()
     };
     t.draw(fb, 2.0, 124.0, &format!("{}  {}", r.name, note), 11.0, DIM);
-    footer(fb, t, "B本線/ボックス E展開 I直前情報 S締切通知 N アプリ Z←C→前後 Esc戻る H説明");
+    footer(fb, t, "B本線/ボックス E展開 I直前情報 S締切通知 Z←C→前後 Esc戻る H説明");
 }
 
 /// 版・モデル・検証結果の画面のページ数。
@@ -2479,7 +2479,7 @@ fn draw_about(fb: &mut Fb, t: &Text, app: &App) {
         t.draw(fb, 4.0, 127.0, &format!("厳選の回収率 前日 {}%  直前 {}%", about().pick_roi.get("pre").copied().unwrap_or(0), about().pick_roi.get("direct").copied().unwrap_or(0)), sz, FG);
         t.draw(fb, 4.0, 140.0, "どの買い方も、回収率は100%に届きません。", sz, DIM);
     }
-    footer(fb, t, "Z←C→ ページ  Esc または N で戻る");
+    footer(fb, t, "Z←C→ ページ  Esc戻る");
 }
 
 fn draw_settings(fb: &mut Fb, t: &Text, app: &App) {
@@ -2823,7 +2823,6 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "S: 締切の5分前と3分前に、音と表示で知らせる".into(),
             "1〜6: 欠場の艇を入れて、予想し直す".into(),
             "M: 音  V: 音量  R: 再取得  P: 設定".into(),
-            "N: アプリについて(版・モデル・検証結果)".into(),
         ],
         vec![
             "展開ボード(詳細で E。I は直前情報→展開へ)".into(),
