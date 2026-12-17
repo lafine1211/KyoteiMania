@@ -2145,6 +2145,20 @@ fn draw_picks(fb: &mut Fb, t: &Text, x: f32, y: f32, p: &model::Prediction, perm
     t.draw(fb, x, y, &text, 10.0, HI);
 }
 
+/// 厳選の買い目か(確率が 12% 以上で、確率の高い順に 3 番目までの買い目)。
+fn is_pick(p: &model::Prediction, i: usize) -> bool {
+    if p.p[i] < SELECT_TH {
+        return false;
+    }
+    (0..120).filter(|&j| p.p[j] > p.p[i] || (p.p[j] == p.p[i] && j < i)).count() < 3
+}
+
+/// RGB565 の色を 50% の明るさにする。
+fn half_bright(c: u16) -> u16 {
+    let (r, g, b) = ((c >> 11) & 0x1f, (c >> 5) & 0x3f, c & 0x1f);
+    ((r / 2) << 11) | ((g / 2) << 5) | (b / 2)
+}
+
 /// 厳選: 買い目の確率(補正後)がこれ以上の買い目。過去 1 年の回収率は、前日の予想で約 86%(全レースの約 25%)、直前版で約 SELECT_ROI_DIRECT%。
 const SELECT_TH: f64 = 0.12;
 const SELECT_ROI_PRE: u32 = 86;
@@ -2244,11 +2258,15 @@ fn draw_detail(fb: &mut Fb, t: &Text, app: &App, ymd: &str, it: &Item, res: Opti
     if !app.show_box {
         let hit = ss.map(|s| format!("本線6点 的中約{:.0}% 回収約{:.0}%", s.line_hit * 100.0, s.line_roi * 100.0)).unwrap_or_default();
         t.draw(fb, x0, 34.0, &hit, 11.0, FG);
+        // 厳選があるレースでは、厳選以外の買い目を 50% 暗くして、厳選の買い目を目立たせる
+        let has_pick = p.p.iter().any(|&v| v >= SELECT_TH);
         for (k, &i) in p.line.iter().enumerate() {
             let x = x0 + (k / 3) as f32 * 98.0;
             let y = 52.0 + (k % 3) as f32 * 17.0;
-            t.draw(fb, x, y, &combo_text(perms, i), 14.0, FG);
-            t.draw(fb, x + 50.0, y + 2.0, &format!("{:.1}%", p.p[i] * 100.0), 11.0, DIM);
+            let dim_it = has_pick && !is_pick(p, i);
+            let (c1, c2) = if dim_it { (half_bright(FG), half_bright(DIM)) } else { (FG, DIM) };
+            t.draw(fb, x, y, &combo_text(perms, i), 14.0, c1);
+            t.draw(fb, x + 50.0, y + 2.0, &format!("{:.1}%", p.p[i] * 100.0), 11.0, c2);
         }
         draw_picks(fb, t, x0, 108.0, p, perms, direct);
     } else {
@@ -3624,6 +3642,27 @@ fn main() {
 
 /// Screen previews (not run by default): renders the macro screens and a macro list into PNG files without a device.
 /// KYOTEI_FONT=<a Japanese font> KYOTEI_PREVIEW_DIR=<folder> cargo test -- --ignored preview
+#[cfg(test)]
+mod pick_dim_tests {
+    use super::*;
+
+    #[test]
+    fn half_bright_halves_each_channel_and_picks_are_the_top_three_over_the_threshold() {
+        assert_eq!(half_bright(0xFFFF), 0x7BEF);
+        let mut v = vec![0.01f64; 120];
+        v[5] = 0.30;
+        v[9] = 0.20;
+        v[3] = 0.15;
+        v[7] = 0.13;
+        v[8] = 0.05;
+        let mut p = model::Prediction::default();
+        p.p = v;
+        assert!(is_pick(&p, 5) && is_pick(&p, 9) && is_pick(&p, 3));
+        assert!(!is_pick(&p, 7), "4 番目は厳選に入らない");
+        assert!(!is_pick(&p, 8), "12% 未満は厳選に入らない");
+    }
+}
+
 #[cfg(test)]
 mod day_tests {
     use super::*;
