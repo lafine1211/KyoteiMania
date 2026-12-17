@@ -56,8 +56,14 @@ pub struct BeforeInfo {
 
 impl BeforeInfo {
     /// 6 艇とも展示タイムが出ているか(展示の前に取ると、展示タイムが空のまま)。
+    /// ページに載っていない艇(欠場)の、0 から数えた番号。
+    pub fn missing(&self) -> Vec<usize> {
+        (0..6).filter(|&j| !self.boats.iter().any(|b| b.frame as usize == j + 1)).collect()
+    }
+
     pub fn complete(&self) -> bool {
-        self.boats.len() == 6 && self.boats.iter().all(|b| b.et.is_some())
+        // 欠場の艇があると、ページの艇は 6 艇に満たない(いる艇の展示タイムがそろっていればよい)
+        self.boats.len() >= 3 && self.boats.iter().all(|b| b.et.is_some())
     }
 }
 
@@ -126,7 +132,8 @@ pub fn parse(html: &str) -> Option<BeforeInfo> {
             parts,
         });
     }
-    if out.boats.len() != 6 {
+    // 欠場の艇があると、艇は 6 艇に満たない
+    if out.boats.len() < 3 || out.boats.len() > 6 {
         return None;
     }
     if let Some(k) = html.find("スタート展示") {
@@ -453,19 +460,5 @@ mod tests {
         assert!(info.complete());
         info.boats[2].et = None; // 展示の前は、展示タイムが空
         assert!(!info.complete());
-    }
-}
-
-#[cfg(test)]
-mod past_page_probe {
-    /// 過去の日の直前情報のページを読めるかを見る(環境変数 KM_BEFORE_HTML にファイルを指定して、手で動かす)。
-    #[test]
-    #[ignore]
-    fn probe() {
-        let Ok(p) = std::env::var("KM_BEFORE_HTML") else { return };
-        let html = std::fs::read_to_string(p).unwrap();
-        let i = super::parse(&html);
-        println!("{:?}", i.as_ref().map(|x| (x.complete(), x.weather.wind, x.weather.wave, x.weather.stabilizer, x.weather.as_of_race, x.start_exh.len())));
-        println!("{:?}", i.map(|x| x.boats.iter().map(|b| b.et).collect::<Vec<_>>()));
     }
 }

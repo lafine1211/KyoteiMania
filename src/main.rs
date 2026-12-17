@@ -1591,7 +1591,8 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                     }
                 }
                 let dp = direct_pred(it, store, &ymd, perms);
-                draw_detail(fb, t, app, &ymd, it, res, sod, pr, perms, venue_name(it.race.venue), dp);
+                let page_scr = store.before.get(&format!("{ymd}-{}-{}", it.race.venue, it.race.rno)).and_then(|b| b.info.as_ref()).map(|i| i.missing()).unwrap_or_default();
+                draw_detail(fb, t, app, &ymd, it, res, sod, pr, perms, venue_name(it.race.venue), dp, &page_scr);
             }
         }
         Screen::Help | Screen::Settings | Screen::Macro | Screen::MacroLoad | Screen::MacroShare | Screen::Before | Screen::Sim => {}
@@ -1735,7 +1736,7 @@ fn draw_before(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
 
 /// 展示タイムが 6 艇ぶんそろった直前情報か(展示の前に取ると、展示タイムが空)。
 fn direct_complete(d: &sim::Direct) -> bool {
-    d.et.iter().all(|e| e.is_some())
+    d.missing.len() <= 3 && (0..6).all(|j| d.missing.contains(&j) || d.et[j].is_some())
 }
 
 /// 直前版の予想: 展示タイムがそろった直前情報があるとき、前日までの特徴に、展示のあとの特徴(展示タイム、風と波、進入)を足して出す。
@@ -1753,8 +1754,18 @@ fn direct_pred_from(x: &[[f64; model::NF]; 6], b1: bool, d: &sim::Direct, perms:
         return None;
     }
     let course = d.course.unwrap_or([1, 2, 3, 4, 5, 6]);
-    let ex = model::direct_extra(&d.et, d.wind, d.wave, &course);
+    // 欠場の艇の展示タイムは、いる艇の平均で埋めて予想し、あとでその艇を外す
+    let present: Vec<f64> = (0..6).filter(|j| !d.missing.contains(j)).filter_map(|j| d.et[j]).collect();
+    let mean = present.iter().sum::<f64>() / present.len().max(1) as f64;
+    let mut et = d.et;
+    for &j in &d.missing {
+        et[j] = Some(mean);
+    }
+    let ex = model::direct_extra(&et, d.wind, d.wave, &course);
     let mut p = model::predict_direct(perms, x, &ex);
+    if !d.missing.is_empty() {
+        p = model::select(model::params_direct(), perms, p.p.clone(), &d.missing);
+    }
     p.b1 = b1;
     Some(p)
 }
@@ -1787,7 +1798,7 @@ fn direct_of(store: &Store, key: &str) -> Option<sim::Direct> {
 }
 
 fn direct_of_info(info: &before::BeforeInfo) -> sim::Direct {
-    let mut d = sim::Direct { wind: info.weather.wind, wave: info.weather.wave, ..Default::default() };
+    let mut d = sim::Direct { wind: info.weather.wind, wave: info.weather.wave, missing: info.missing(), ..Default::default() };
     for b in info.boats.iter().filter(|b| (1..=6).contains(&b.frame)) {
         d.et[b.frame as usize - 1] = b.et;
         d.tilt[b.frame as usize - 1] = b.tilt;
@@ -1797,6 +1808,10 @@ fn direct_of_info(info: &before::BeforeInfo) -> sim::Direct {
         if (1..=6).contains(&x.boat) && (1..=6).contains(&x.course) {
             c[x.boat as usize - 1] = x.course as usize;
         }
+    }
+    // 欠場が 1 艇なら、その艇を最後のコースに置いて、6 艇ぶんにする
+    if d.missing.len() == 1 && c.iter().enumerate().all(|(j, &k)| (j == d.missing[0]) == (k == 0)) {
+        c[d.missing[0]] = 6;
     }
     let mut sorted = c;
     sorted.sort();
@@ -2229,7 +2244,7 @@ fn sim_bottom(fb: &mut Fb, t: &Text, sess: &sim::Session, o: &sim::Output, movin
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_detail(fb: &mut Fb, t: &Text, app: &App, ymd: &str, it: &Item, res: Option<&data::RaceResult>, sod: i64, pr: &Params, perms: &[[usize; 3]], vname: &str, dp: Option<model::Prediction>) {
+fn draw_detail(fb: &mut Fb, t: &Text, app: &App, ymd: &str, it: &Item, res: Option<&data::RaceResult>, sod: i64, pr: &Params, perms: &[[usize; 3]], vname: &str, dp: Option<model::Prediction>, page_scr: &[usize]) {
     let r = &it.race;
     header(fb, t, app, &format!("{vname} {}R {}", r.rno, r.deadline));
     let mark = app.marks.contains(&race_key(ymd, r));
@@ -2237,7 +2252,13 @@ fn draw_detail(fb: &mut Fb, t: &Text, app: &App, ymd: &str, it: &Item, res: Opti
         let left = deadline_sec(r).unwrap_or(0) - sod;
         t.draw_right(fb, 200.0, 0.0, &fmt_left(left), 13.0, if left < 300 { HI } else { FG });
     }
-    let scr = app.scratched.get(&race_key(ymd, r)).cloned().unwrap_or_default();
+    let mut scr = app.scratched.get(&race_key(ymd, r)).cloned().unwrap_or_default();
+    // 直前情報のページに載っていない艇(欠場)も、欠場として扱う
+    for &j in page_scr {
+        if !scr.contains(&j) {
+            scr.push(j);
+        }
+    }
     // 展示のあとの直前情報がそろっていれば、直前版の予想(展示タイム、風と波、進入を足した重み)を出す
     let direct = dp.is_some();
     let pr: &Params = if direct { model::params_direct() } else { pr };
@@ -3692,6 +3713,38 @@ mod pick_dim_tests {
         assert!(is_pick(&p, 5) && is_pick(&p, 9));
         assert!(!is_pick(&p, 3), "3 番目は厳選に入らない");
         assert!(!is_pick(&p, 8), "12% 未満は厳選に入らない");
+    }
+}
+
+#[cfg(test)]
+mod scratched_before_tests {
+    use super::*;
+
+    fn boat(frame: u8, et: Option<f64>) -> before::BoatInfo {
+        before::BoatInfo { frame, weight: None, adj_weight: None, et, tilt: None, propeller: None, parts: vec![] }
+    }
+
+    #[test]
+    fn a_page_with_a_scratched_boat_is_complete_and_gives_a_prediction_without_that_boat() {
+        // 5 号艇が欠場: ページには 5 艇しかない
+        let boats: Vec<before::BoatInfo> = [1u8, 2, 3, 4, 6].iter().map(|&f| boat(f, Some(6.7 + f as f64 * 0.01))).collect();
+        let start_exh: Vec<before::StartExh> = [1u8, 2, 3, 4, 6].iter().enumerate().map(|(i, &f)| before::StartExh { boat: f, course: i as u8 + 1, st: Some(0.15), flag: None }).collect();
+        let info = before::BeforeInfo { boats, start_exh, weather: before::Weather { wind: Some(2.0), wave: Some(3.0), ..Default::default() } };
+        assert_eq!(info.missing(), vec![4]);
+        assert!(info.complete());
+        let d = direct_of_info(&info);
+        assert!(direct_complete(&d));
+        assert_eq!(d.course, Some([1, 2, 3, 4, 6, 5]), "欠場の艇は最後のコースに置く");
+        let perms = sim::perms();
+        let x = [[0.0; model::NF]; 6];
+        let p = direct_pred_from(&x, false, &d, &perms).expect("欠場があっても直前の予想が出る");
+        assert!(perms.iter().enumerate().all(|(i, c)| !c.contains(&4) || p.p[i] == 0.0), "欠場の艇を含む買い目は 0");
+        assert!(!p.four.contains(&4) && !p.line.iter().any(|&i| perms[i].contains(&4)));
+        assert!((p.p.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+        // 展示の前(艇の展示タイムが空)は、欠場があっても、そろっていない
+        let mut early = info.clone();
+        early.boats[0].et = None;
+        assert!(!early.complete());
     }
 }
 

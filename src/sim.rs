@@ -633,6 +633,8 @@ pub struct Direct {
     pub wave: Option<f64>,
     /// 展示で並んだコース(6 艇ぶん揃って、重ならないときだけ)
     pub course: Option<[usize; 6]>,
+    /// 直前情報のページに載っていない艇(欠場)の、0 から数えた番号。
+    pub missing: Vec<usize>,
 }
 
 /// 数字で打ち込んでいるスタートのタイミング(百分の一秒)。F を押すとフライング(負)。
