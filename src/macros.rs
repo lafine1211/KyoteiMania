@@ -66,6 +66,10 @@ pub enum Field {
     DStar,
     /// 直前の予想の本線の確率(%)。
     DPLine,
+    /// 厳選の点数(0 は厳選なし。確率 12% 以上の買い目を、確率の高い順に最大 2 点)。
+    Picks,
+    /// 直前の予想の厳選の点数。
+    DPicks,
 }
 
 /// 今までの項目の順(共有コードの項目の番号は、この並びの位置)。
@@ -89,6 +93,9 @@ const NEW_FIELDS: [Field; 8] = [
     Field::YellowGuide,
 ];
 
+/// 厳選の項目(共有コードの番号は、直前情報の項目の後ろに続ける)。
+const PICK_FIELDS: [Field; 2] = [Field::Picks, Field::DPicks];
+
 /// 直前情報の項目(共有コードの番号は、NEW_FIELDS の後ろに続ける。艇ごとの項目は 1〜6 号艇の順)。
 fn late_fields() -> Vec<Field> {
     let mut v = vec![Field::Wind, Field::Wave, Field::Stab, Field::Changed, Field::DStar, Field::DPLine];
@@ -103,6 +110,7 @@ fn code_fields() -> Vec<Field> {
     let mut v = legacy_fields();
     v.extend(NEW_FIELDS);
     v.extend(late_fields());
+    v.extend(PICK_FIELDS);
     v
 }
 
@@ -113,7 +121,12 @@ pub fn all_fields() -> Vec<Field> {
     for (k, f) in NEW_FIELDS.iter().enumerate() {
         v.insert(at + k, *f);
     }
+    // 厳選の点数は、新しい項目の後ろ(直前の予想の点数は、直前の予想の本線の確率の次)
+    let at = v.iter().position(|f| *f == Field::YellowGuide).map(|i| i + 1).unwrap_or(v.len());
+    v.insert(at, Field::Picks);
     v.extend(late_fields());
+    let at = v.iter().position(|f| *f == Field::DPLine).map(|i| i + 1).unwrap_or(v.len());
+    v.insert(at, Field::DPicks);
     v
 }
 
@@ -170,6 +183,7 @@ fn kind(f: Field) -> Kind {
         Stab | Changed => Kind::Bool,
         DStar => Kind::Num(1.0, 5.0, 1.0),
         DPLine => Kind::Num(0.0, 100.0, 5.0),
+        Picks | DPicks => Kind::Num(0.0, 2.0, 1.0),
     }
 }
 
@@ -215,12 +229,14 @@ pub fn field_name(f: Field) -> String {
         Changed => "進入が枠なりでない・直前".into(),
         DStar => "直前の予想の★の数".into(),
         DPLine => "直前の予想の本線の確率(%)".into(),
+        Picks => "厳選の点数(0 は厳選なし)".into(),
+        DPicks => "直前の予想の厳選の点数".into(),
     }
 }
 
 /// 直前情報の項目か(取るまでは分からない項目)。
 pub fn is_late(f: Field) -> bool {
-    matches!(f, Field::Exh(_) | Field::ExhRank(_) | Field::Wind | Field::Wave | Field::Stab | Field::Changed | Field::DStar | Field::DPLine)
+    matches!(f, Field::Exh(_) | Field::ExhRank(_) | Field::Wind | Field::Wave | Field::Stab | Field::Changed | Field::DStar | Field::DPLine | Field::DPicks)
 }
 
 impl Macro {
@@ -353,6 +369,7 @@ impl Cond {
                 Field::Wave => 5.0,
                 Field::DStar => 4.0,
                 Field::DPLine => 50.0,
+                Field::Picks | Field::DPicks => 1.0,
                 _ => lo.max(hi.min(lo)),
             },
             Kind::Bool => 1.0,
@@ -557,6 +574,8 @@ impl RaceView<'_> {
             Changed => self.late?.changed as u8 as f64,
             DStar => self.late?.pred.as_ref()?.star as f64,
             DPLine => pct(self.late?.pred.as_ref()?.p_line),
+            Picks => crate::model::pick_count(self.pred?) as f64,
+            DPicks => crate::model::pick_count(self.late?.pred.as_ref()?) as f64,
         })
     }
 
@@ -1061,14 +1080,17 @@ mod tests {
     fn share_codes_keep_the_old_field_numbers_and_carry_the_new_fields() {
         let f = code_fields();
         assert_eq!((f[0], f[12], f[13], f[60]), (Field::Star, Field::InFour, Field::BoatGrade(0), Field::WinProb(5)), "今までの項目の番号は変えない");
-        assert_eq!(f.len(), 61 + NEW_FIELDS.len() + late_fields().len());
+        assert_eq!(f.len(), 61 + NEW_FIELDS.len() + late_fields().len() + PICK_FIELDS.len());
         assert_eq!(&f[61..61 + NEW_FIELDS.len()], &NEW_FIELDS);
-        assert_eq!(&f[61 + NEW_FIELDS.len()..], &late_fields()[..], "直前情報の項目は、そのあとに続ける");
+        let late_at = 61 + NEW_FIELDS.len();
+        assert_eq!(&f[late_at..late_at + late_fields().len()], &late_fields()[..], "直前情報の項目は、そのあとに続ける");
+        assert_eq!(&f[late_at + late_fields().len()..], &PICK_FIELDS, "厳選の項目は、そのあとに続ける");
         // 画面の並びには、新しい項目が 4艇に入る艇番の次に入り、項目は全部で同じ
         let ui = all_fields();
         assert_eq!(ui.len(), f.len());
         assert_eq!(ui[13], Field::Axis);
         assert!(NEW_FIELDS.iter().all(|x| ui.contains(x)));
+        assert!(PICK_FIELDS.iter().all(|x| ui.contains(x)));
         let c = |f, op, value, or| Cond { field: f, op, value, or, open: 0, close: 0 };
         let m = Macro {
             name: "絞れた".into(),
@@ -1348,5 +1370,25 @@ mod tests {
         // 前の版の保存(notify_late がない)も読める
         let old: Actions = serde_json::from_str(r#"{"list":true,"notify":false,"mark":true,"tally":true}"#).unwrap();
         assert!(!old.notify_late);
+    }
+
+    #[test]
+    fn pick_fields_count_the_picks_and_the_late_one_needs_the_late_info() {
+        let perms = crate::model::perms();
+        let r = race();
+        let mut p = pred(&perms);
+        p.p = vec![0.01; 120];
+        let c = |f, op, value| Cond { field: f, op, value, or: false, open: 0, close: 0 };
+        let none = RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, day_level: None, yellow_level: None, late: None };
+        assert!(none.matches_cond(&c(Field::Picks, Op::Eq, 0.0)));
+        assert!(!none.matches_cond(&c(Field::Picks, Op::Ge, 1.0)));
+        p.p[0] = 0.20;
+        p.p[1] = 0.15;
+        p.p[2] = 0.13;
+        let some = RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, day_level: None, yellow_level: None, late: None };
+        assert!(some.matches_cond(&c(Field::Picks, Op::Eq, 2.0)), "3 つあっても最大 2 点");
+        // 直前の予想の点数は、直前情報がないと分からない
+        assert!(!some.matches_cond(&c(Field::DPicks, Op::Ge, 1.0)) && !some.matches_cond(&c(Field::DPicks, Op::Eq, 0.0)));
+        assert!(is_late(Field::DPicks) && !is_late(Field::Picks));
     }
 }

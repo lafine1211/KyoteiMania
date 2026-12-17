@@ -50,6 +50,11 @@ pub struct Params {
 /// 厳選の買い目の確率(補正後)のしきい値。
 pub const PICK_TH: f64 = 0.12;
 
+/// 厳選の点数(確率 12% 以上の買い目を、確率の高い順に最大 2 点)。
+pub fn pick_count(p: &Prediction) -> usize {
+    p.p.iter().filter(|&&v| v >= PICK_TH).count().min(2)
+}
+
 /// レースの種類(厳選の補正の条件)。優勝戦、準優、特選、予選、一般。
 pub fn race_type(name: &str) -> &'static str {
     if name.contains("優勝") && !name.contains('準') {
