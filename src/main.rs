@@ -1833,7 +1833,7 @@ fn make_late(it: &Item, info: &before::BeforeInfo, seq: u32, perms: &[[usize; 3]
 }
 
 #[allow(clippy::needless_range_loop)]
-/// 展開シミュレータ。スタート(STの棒)→ 1M → 2M → ゴールの 4 つの場面を、水面の上に並べる。
+/// 展開シミュレータ。スタート → 1M → 2M → ゴールの 4 つの場面を、水面の上に並べる。
 fn draw_sim(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
     let Some(cx) = app.sim.as_ref() else { return };
     header(fb, t, app, &format!("展開ボード {} {}R", cx.vname, cx.rno));
@@ -1859,7 +1859,7 @@ fn draw_sim(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
     for (i, name) in tabs.iter().enumerate() {
         x = t.draw(fb, x, 15.0, name, 12.0, if i == sess.stage { HI } else { DIM }) + 8.0;
     }
-    let what = ["STの棒(線は10〜90%の幅)", "最も多い展開(王冠は先頭)", "向正面の伸び足の順(伸1が最も伸びる)", "1着の確率(線は順位の幅)", "展開の可能性", "事故の可能性"][sess.stage];
+    let what = ["ST(線は10〜90%の幅)", "最も多い展開(王冠は先頭)", "向正面の伸び足の順(伸1が最も伸びる)", "1着の確率(線は順位の幅)", "展開の可能性", "事故の可能性"][sess.stage];
     t.draw_right(fb, 318.0, 15.0, what, 11.0, DIM);
     if sess.stage == STAGE_IF {
         draw_if(fb, t, &inp, pred_eff, &o);
@@ -1926,13 +1926,6 @@ fn draw_sim(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
         if !moving {
             if sess.stage == 0 {
                 let st = o.st[i];
-                let bx0 = px + 7.0;
-                let bar = if i == 0 { rgb(120, 150, 175) } else { BOAT[i].0 };
-                if st >= 0.0 {
-                    fb.rect(bx0 as i32, y + 7, (line_x - bx0) as i32, 3, bar);
-                } else {
-                    fb.rect(line_x as i32, y + 7, (bx0 - line_x) as i32, 3, RED);
-                }
                 if !typed {
                     let (lo, hi) = ((line_x - 340.0 * o.st_hi[i] as f32).clamp(16.0, 300.0), (line_x - 340.0 * o.st_lo[i] as f32).clamp(16.0, 300.0));
                     fb.rect(lo as i32, y + 14, (hi - lo).max(1.0) as i32, 1, INK_DIM);
