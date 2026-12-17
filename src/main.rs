@@ -86,7 +86,7 @@ struct SimCtx {
     venue: u32,
     rno: u32,
     vname: String,
-    /// このレースのモデルの予想(最終予想の 6 点の元)
+    /// このレースのモデルの予想(「もし」の 2着・3着の強さの元)
     pred: Option<model::Prediction>,
     /// 前日までの特徴(展示のあとの情報が取れたら、直前版の予想を出し直す)
     x: Option<[[f64; model::NF]; 6]>,
@@ -1674,10 +1674,9 @@ fn draw_sim(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
     let d = direct_of(store, &cx.key);
     let inp = sess.input(d.as_ref());
     let o = sim::simulate(&inp);
-    // 展示のあとの直前情報がそろっていれば、直前版の予想(予想の確率と総合予想の元)
+    // 展示のあとの直前情報がそろっていれば、直前版の予想(「もし」の 2着・3着の強さの元)
     let dpred = if sess.use_direct { cx.x.as_ref().and_then(|x| d.as_ref().and_then(|d| direct_pred_from(x, cx.pred.as_ref().is_some_and(|p| p.b1), d, sim::perms()))) } else { None };
     let pred_eff = dpred.as_ref().or(cx.pred.as_ref());
-    let is_direct = dpred.is_some();
     // 何を元にした予想か(直前情報は、取ってから何分たったかも)
     let mode = if o.direct {
         match store.before.get(&cx.key).and_then(|b| b.at) {
@@ -1688,31 +1687,26 @@ fn draw_sim(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
         "前日の予想".to_string()
     };
     // 場面の見出し(いまの場面を黄色)
-    let tabs = ["スタート", "1M", "2M", "ゴール", "もし", "事故", "予想"];
+    let tabs = ["スタート", "1M", "2M", "ゴール", "もし", "事故"];
     let mut x = 3.0;
     for (i, name) in tabs.iter().enumerate() {
         x = t.draw(fb, x, 15.0, name, 12.0, if i == sess.stage { HI } else { DIM }) + 8.0;
     }
-    let what = ["STの棒(線は10〜90%の幅)", "最も多い展開(王冠は先頭)", "向正面の伸び足の順(伸1が最も伸びる)", "1着の確率(線は順位の幅)", "展開の可能性", "事故の可能性", "最終6点(モデル×展開)"][sess.stage];
+    let what = ["STの棒(線は10〜90%の幅)", "最も多い展開(王冠は先頭)", "向正面の伸び足の順(伸1が最も伸びる)", "1着の確率(線は順位の幅)", "展開の可能性", "事故の可能性"][sess.stage];
     t.draw_right(fb, 318.0, 15.0, what, 11.0, DIM);
     if sess.stage == STAGE_IF {
         draw_if(fb, t, &inp, pred_eff, &o);
-        sim_bottom(fb, t, sess, &o, false, None, &mode);
+        sim_bottom(fb, t, sess, &o, false, &mode);
         return;
     }
     if sess.stage == STAGE_RISK {
         draw_risk(fb, t, &inp, &o);
-        sim_bottom(fb, t, sess, &o, false, None, &mode);
-        return;
-    }
-    if sess.stage == STAGE_FINAL {
-        let ns = draw_final_six(fb, t, pred_eff, &o, is_direct);
-        sim_bottom(fb, t, sess, &o, false, Some(ns), &mode);
+        sim_bottom(fb, t, sess, &o, false, &mode);
         return;
     }
     if matches!(sess.stage, 1 | 2) {
         draw_scene(fb, t, &inp, &o, sess);
-        sim_bottom(fb, t, sess, &o, false, None, &mode);
+        sim_bottom(fb, t, sess, &o, false, &mode);
         return;
     }
     // 水面(スタートとゴールの場面。艇はコースの順に上から並ぶ)
@@ -1794,7 +1788,7 @@ fn draw_sim(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
             t.draw(fb, 1.0, y as f32 + 2.0, &format!("{c}C"), 10.0, INK_HI);
         }
     }
-    sim_bottom(fb, t, sess, &o, moving, None, &mode);
+    sim_bottom(fb, t, sess, &o, moving, &mode);
 }
 
 /// 紅白のブイ(円すい)。(x, y) は底の中心。
@@ -1963,55 +1957,6 @@ fn draw_piece(fb: &mut Fb, t: &Text, cx: f32, cy: f32, ang: f32, len: f32, wid: 
     t.draw(fb, cx - w / 2.0 - 1.0, cy - 7.0, &n, 10.0, fg);
 }
 
-/// 一致で評価した最終予想の 6 点。120 通り全体から、モデルの確率と展開の確率がどちらも高い買い目を選ぶ。
-fn draw_final_six(fb: &mut Fb, t: &Text, pred: Option<&model::Prediction>, o: &sim::Output, direct: bool) -> (usize, u8, bool) {
-    let Some(p) = pred else {
-        t.draw(fb, 8.0, 60.0, "このレースは番組表を読めなかったため予想がありません", 12.0, FG);
-        return (0, 0, false);
-    };
-    let six = sim::final_six(&p.p, &o.tri);
-    t.draw(fb, 70.0, 30.0, "モデル", 10.0, DIM);
-    t.draw(fb, 128.0, 30.0, "展開", 10.0, DIM);
-    t.draw(fb, 186.0, 30.0, "一致率", 10.0, DIM);
-    // 黄色★のレース: 一覧と同じ基準(モデルの 4 艇が新旧 2 つの重みで同じで、順位の入れ替わりが大きい)。展開との一致は条件にしない
-    if p.b1 {
-        t.draw(fb, 240.0, 29.0, "黄色★のレース", 11.0, HI);
-    }
-    for (r, (i, mp, sp)) in six.iter().enumerate() {
-        let y = 41 + r as i32 * 15;
-        let c = sim::perms()[*i];
-        for (k, &b) in c.iter().enumerate() {
-            boat_badge(fb, t, 4 + k as i32 * 17, y, b as u32 + 1, 13);
-        }
-        t.draw(fb, 70.0, y as f32 - 1.0, &format!("{:.1}%", mp * 100.0), 12.0, FG);
-        t.draw(fb, 128.0, y as f32 - 1.0, &format!("{:.1}%", sp * 100.0), 12.0, FG);
-        // 一致: 2 つの確率の小さいほう ÷ 大きいほう(1 に近いほど、2 つが同じ見方)
-        let agree = mp.min(*sp) / mp.max(*sp).max(1e-9);
-        let col = if agree >= 0.8 { GREEN } else if agree >= 0.6 { FG } else { ORANGE };
-        t.draw(fb, 186.0, y as f32 - 1.0, &format!("{:.0}%", agree * 100.0), 12.0, col);
-        if *mp >= SELECT_TH {
-            t.draw(fb, 236.0, y as f32 - 1.0, "厳選", 11.0, HI);
-        } else if p.line.contains(i) {
-            t.draw(fb, 236.0, y as f32 - 1.0, "本線", 11.0, DIM);
-        }
-    }
-    // 厳選: 確率が高い買い目ほど回収率が高い(過去 1 年)。確率 12% 以上の買い目を、120 通り全体から出す
-    let mut sel: Vec<(usize, f64)> = (0..120).filter(|&i| p.p[i] >= SELECT_TH).map(|i| (i, p.p[i])).collect();
-    sel.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    if sel.is_empty() {
-        t.draw(fb, 2.0, 142.0, "厳選なし(確率12%以上の買い目がありません)", 11.0, DIM);
-    } else {
-        let list: Vec<String> = sel.iter().take(3).map(|(i, x)| format!("{} {:.0}%", combo_text(&sim::perms()[..], *i), x * 100.0)).collect();
-        let roi = if direct { SELECT_ROI_DIRECT } else { SELECT_ROI_PRE };
-        t.draw(fb, 2.0, 142.0, &format!("厳選 {}  過去1年 回収約{roi}%", list.join(" ")), 11.0, HI);
-    }
-    // 総合評価: 6 点が当たる見込みを、モデルと展開の平均で見て、本線の★と同じ区切りで 5 段階にする
-    let avg = six.iter().map(|x| x.1 + x.2).sum::<f64>() / 2.0;
-    let cuts = if direct { &model::params_direct().cuts } else { &model::params().cuts };
-    let star = 1 + cuts.iter().filter(|&&c| c <= avg).count() as u8;
-    (six.iter().filter(|x| p.line.contains(&x.0)).count(), star, p.b1)
-}
-
 /// 展開の「もし」: いちばん多い展開と、ほかの艇が 1着になる展開(外の艇の展開を含む)を、起きたときの 2着・3着の偏りと一緒に出す。
 /// 可能性の試算で、予想の確率を変えるものではない。
 fn draw_if(fb: &mut Fb, t: &Text, inp: &sim::Input, pred: Option<&model::Prediction>, o: &sim::Output) {
@@ -2051,30 +1996,46 @@ fn draw_risk(fb: &mut Fb, t: &Text, inp: &sim::Input, o: &sim::Output) {
     }
 }
 
+/// 厳選: 確率(補正後)が 12% 以上の買い目を、確率の高い順に最大 3 点と、過去 1 年の回収率で出す。なければ「厳選なし」。
+fn draw_picks(fb: &mut Fb, t: &Text, x: f32, y: f32, p: &model::Prediction, perms: &[[usize; 3]], direct: bool) {
+    let mut sel: Vec<(usize, f64)> = (0..120).filter(|&i| p.p[i] >= SELECT_TH).map(|i| (i, p.p[i])).collect();
+    sel.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    if sel.is_empty() {
+        t.draw(fb, x, y, "厳選なし(12%以上の買い目なし)", 11.0, DIM);
+        return;
+    }
+    // 1 行(下の行は、レース名の行と重なる)。入る点数だけ出し、入れば過去 1 年の回収率も添える
+    let roi = if direct { SELECT_ROI_DIRECT } else { SELECT_ROI_PRE };
+    let avail = fb.w as f32 - x - 4.0;
+    let mut text = String::new();
+    for n in (1..=sel.len().min(3)).rev() {
+        let list: Vec<String> = sel.iter().take(n).map(|&(i, v)| format!("{} {:.0}%", combo_text(perms, i), v * 100.0)).collect();
+        let base = format!("厳選 {}", list.join(" "));
+        let with_roi = format!("{base} 回収約{roi}%");
+        if t.width(&with_roi, 10.0) <= avail {
+            text = with_roi;
+            break;
+        }
+        if t.width(&base, 10.0) <= avail && text.is_empty() {
+            text = base;
+        }
+    }
+    t.draw(fb, x, y, &text, 10.0, HI);
+}
+
 /// 厳選: 買い目の確率(補正後)がこれ以上の買い目。過去 1 年の回収率は、前日の予想で約 86%(全レースの約 25%)、直前版で約 SELECT_ROI_DIRECT%。
 const SELECT_TH: f64 = 0.12;
 const SELECT_ROI_PRE: u32 = 86;
 const SELECT_ROI_DIRECT: u32 = 88;
 
-/// 総合評価の★ごとの、過去 1 年の的中率(%)。検証: 54,467 レース、120 通り全体から選んだ 6 点。
-const FINAL_STAR_HIT: [u32; 5] = [25, 36, 43, 50, 59];
-
-/// 展開ボードの場面の番号: 0 スタート、1 1M、2 2M、3 ゴール、4 もし、5 事故、6 予想(総合予想が一番右)。
+/// 展開ボードの場面の番号: 0 スタート、1 1M、2 2M、3 ゴール、4 もし、5 事故。
 const STAGE_IF: usize = 4;
 const STAGE_RISK: usize = 5;
-const STAGE_FINAL: usize = 6;
 
 /// 展開シミュレータの下の 1 行と、キーの案内。
-fn sim_bottom(fb: &mut Fb, t: &Text, sess: &sim::Session, o: &sim::Output, moving: bool, final6: Option<(usize, u8, bool)>, mode: &str) {
+fn sim_bottom(fb: &mut Fb, t: &Text, sess: &sim::Session, o: &sim::Output, moving: bool, mode: &str) {
     let edit = if sess.edited() { "・入力あり" } else { "" };
-    let line = if sess.stage == STAGE_FINAL {
-        let (_, star, _) = final6.unwrap_or((0, 0, false));
-        if star == 0 {
-            String::new()
-        } else {
-            format!("総合評価 {}{}  過去1年の的中 約{}%", "★".repeat(star as usize), "☆".repeat(5 - star as usize), FINAL_STAR_HIT[star as usize - 1])
-        }
-    } else if sess.stage == STAGE_IF {
+    let line = if sess.stage == STAGE_IF {
         "可能性の試算です(1M・2Mと同じく、結果では検証できていません)".to_string()
     } else if sess.stage == STAGE_RISK {
         "過去の結果の割合。F・出遅れは舟券が返還、落水・転覆・失格ははずれ".to_string()
@@ -2088,7 +2049,7 @@ fn sim_bottom(fb: &mut Fb, t: &Text, sess: &sim::Session, o: &sim::Output, movin
         idx.sort_by(|&a, &b| o.win[b].partial_cmp(&o.win[a]).unwrap_or(std::cmp::Ordering::Equal));
         format!("想定 {mode}{edit}  1着 {}号艇{:.0}% {}号艇{:.0}% {}号艇{:.0}%", idx[0] + 1, o.win[idx[0]] * 100.0, idx[1] + 1, o.win[idx[1]] * 100.0, idx[2] + 1, o.win[idx[2]] * 100.0)
     };
-    t.draw(fb, 2.0, if sess.stage == STAGE_FINAL { 131.0 } else { 135.0 }, &line, 11.0, FG);
+    t.draw(fb, 2.0, 135.0, &line, 11.0, FG);
     if let Some(ty) = &sess.typing {
         footer(fb, t, &format!("{}号艇のST {}  0〜9で打つ F=フライング Enter確定(空なら消す) Esc取消", sess.sel + 1, ty.label()));
     } else {
@@ -2159,16 +2120,15 @@ fn draw_detail(fb: &mut Fb, t: &Text, app: &App, ymd: &str, it: &Item, res: Opti
     }
     let ss = star_stat(pr, p.star);
     if !app.show_box {
-        let hit = ss.map(|s| format!("本線6点 的中 約{:.0}%", s.line_hit * 100.0)).unwrap_or_default();
-        t.draw(fb, x0, 34.0, &hit, 12.0, FG);
+        let hit = ss.map(|s| format!("本線6点 的中約{:.0}% 回収約{:.0}%", s.line_hit * 100.0, s.line_roi * 100.0)).unwrap_or_default();
+        t.draw(fb, x0, 34.0, &hit, 11.0, FG);
         for (k, &i) in p.line.iter().enumerate() {
             let x = x0 + (k / 3) as f32 * 98.0;
             let y = 52.0 + (k % 3) as f32 * 17.0;
             t.draw(fb, x, y, &combo_text(perms, i), 14.0, FG);
             t.draw(fb, x + 50.0, y + 2.0, &format!("{:.1}%", p.p[i] * 100.0), 11.0, DIM);
         }
-        let roi = ss.map(|s| format!("過去の回収率 約{:.0}%", s.line_roi * 100.0)).unwrap_or_default();
-        t.draw(fb, x0, 106.0, &roi, 11.0, DIM);
+        draw_picks(fb, t, x0, 108.0, p, perms, direct);
     } else {
         let hit = ss.map(|s| format!("ボックス24点 的中 約{:.0}%", s.box_hit * 100.0)).unwrap_or_default();
         t.draw(fb, x0, 34.0, &hit, 12.0, FG);
@@ -2178,6 +2138,7 @@ fn draw_detail(fb: &mut Fb, t: &Text, app: &App, ymd: &str, it: &Item, res: Opti
         t.draw(fb, x0, 54.0, &format!("{} ボックス", s.join("・")), 16.0, FG);
         let roi = ss.map(|s| format!("過去の回収率 約{:.0}%", s.box_roi * 100.0)).unwrap_or_default();
         t.draw(fb, x0, 80.0, &roi, 11.0, DIM);
+        draw_picks(fb, t, x0, 108.0, p, perms, direct);
     }
     let note = if let Some(r) = res {
         let (txt, _) = result_mark(perms, Some(p), r);
@@ -2540,17 +2501,16 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "ゴールの並びを出します。進入(F↑X↓)や ST(S)を".into(),
             "入力すると出し直し、なければ平均STから引きます。".into(),
             "D: 直前情報(展示タイム・チルト・風・波)を反映。".into(),
-            "「予想」: 両方が高い6点と総合評価の★(回収率は同程度)".into(),
             "「もし」「事故」: 展開と事故の可能性の試算です。".into(),
             "1M・2Mの展開は推定です。".into(),
         ],
         vec![
             "直前の予想と厳選".into(),
             "I で展示タイム・風・波・進入がそろうと、".into(),
-            "詳細と展開ボードが「直前の予想」になります。".into(),
+            "詳細の画面が「直前の予想」になります。".into(),
             "過去1年の本線: 前日 的中38.7%・回収79%、".into(),
             "直前 的中39.5%・回収81%(ともに100%未満)。".into(),
-            "展開ボード「予想」の「厳選」は、確率12%以上。".into(),
+            "詳細の画面の「厳選」は、確率12%以上の買い目。".into(),
             "過去1年の回収率は、前日の予想で約86%、".into(),
             "直前の予想で約88%。ただし100%未満です。".into(),
         ],
@@ -3223,13 +3183,13 @@ fn main() {
                 }
                 (Screen::Sim, KEY_LEFT | KEY_Z) => {
                     if let Some(cx) = app.sim.as_mut() {
-                        let n = (cx.sess.stage + 6) % 7;
+                        let n = (cx.sess.stage + 5) % 6;
                         cx.go(n);
                     }
                 }
                 (Screen::Sim, KEY_RIGHT | KEY_C | KEY_TAB) => {
                     if let Some(cx) = app.sim.as_mut() {
-                        let n = (cx.sess.stage + 1) % 7;
+                        let n = (cx.sess.stage + 1) % 6;
                         cx.go(n);
                     }
                 }
