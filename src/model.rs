@@ -38,9 +38,37 @@ pub struct Params {
     /// 重みは学習したときの読み方で計算する。
     #[serde(default)]
     pub rclass: String,
+    /// ★だけに効く、当たりにくい条件の補正(本線の確率を logit でずらす量)。キー: final(優勝戦)、v2(戸田)、v3(江戸川)、wave5(波 5〜9cm)、wave10(波 10cm 以上)。
+    #[serde(default)]
+    pub star_shift: HashMap<String, f64>,
 }
 
 impl Params {
+    /// 当たりにくい条件(優勝戦、江戸川、戸田、波の高さ)に当てはまるぶん、本線の確率をずらして★をつけ直す。
+    /// 確率や買い目、的中の目安(日の水準)は変えない。波は直前情報があるときだけ(wave が None なら見ない)。
+    pub fn restar(&self, p: &mut Prediction, race_name: &str, venue: u32, wave: Option<f64>) {
+        let g = |k: &str| self.star_shift.get(k).copied().unwrap_or(0.0);
+        let mut s = 0.0;
+        if race_name.contains("優勝") && !race_name.contains('準') {
+            s += g("final");
+        }
+        match venue {
+            2 => s += g("v2"),
+            3 => s += g("v3"),
+            _ => {}
+        }
+        match wave {
+            Some(w) if w >= 10.0 => s += g("wave10"),
+            Some(w) if w >= 5.0 => s += g("wave5"),
+            _ => {}
+        }
+        if s != 0.0 {
+            let q = p.p_line.clamp(1e-6, 1.0 - 1e-6);
+            let shifted = 1.0 / (1.0 + (-((q / (1.0 - q)).ln() + s)).exp());
+            p.star = 1 + self.cuts.iter().filter(|&&c| c <= shifted).count() as u8;
+        }
+    }
+
     pub fn rclass_fixed(&self) -> bool {
         self.rclass == "fixed"
     }
@@ -679,5 +707,38 @@ mod calibration_tests {
         let ex = direct_extra(&miss, Some(4.0), None, &[1, 2, 3, 4, 5, 6]);
         assert!(ex.iter().all(|r| r[0] == 0.0 && r[1] == 0.0));
         assert!((ex[0][2] - 0.8).abs() < 1e-9 && ex[0][8] == 0.0);
+    }
+}
+
+#[cfg(test)]
+mod restar_tests {
+    use super::*;
+
+    fn pred(p_line: f64, star: u8) -> Prediction {
+        Prediction { p: vec![], top3: [0.0; 6], four: vec![], line: vec![], p_line, p_box: 0.0, star, b1: false, raw_top3: [0.0; 6], raw_w1: [0.0; 6] }
+    }
+
+    #[test]
+    fn star_drops_only_for_the_hard_conditions_and_only_near_a_cut() {
+        let mut pr = params().clone();
+        pr.star_shift = [("final".to_string(), -0.15), ("v3".to_string(), -0.13), ("wave5".to_string(), -0.2)].into_iter().collect();
+        let c = pr.cuts[1];
+        // 境界のすぐ上: 優勝戦なら 1 つ下がる。準優勝戦と、条件のない場では下がらない
+        let mut a = pred(c + 0.005, 3);
+        pr.restar(&mut a, "優勝戦", 5, None);
+        assert_eq!(a.star, 2);
+        let mut b = pred(c + 0.005, 3);
+        pr.restar(&mut b, "準優勝戦", 5, None);
+        assert_eq!(b.star, 3);
+        // 波は直前情報があるときだけ
+        let mut d = pred(c + 0.005, 3);
+        pr.restar(&mut d, "予選", 5, None);
+        assert_eq!(d.star, 3);
+        pr.restar(&mut d, "予選", 5, Some(6.0));
+        assert_eq!(d.star, 2);
+        // 境界から離れていれば変わらない
+        let mut e = pred(c + 0.05, 3);
+        pr.restar(&mut e, "優勝戦", 5, Some(12.0));
+        assert_eq!(e.star, 3);
     }
 }

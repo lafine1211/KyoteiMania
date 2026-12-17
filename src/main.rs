@@ -42,6 +42,8 @@ struct Item {
     avg_st: [f64; 6],
     /// 前日までの特徴(直前版の予想で、展示のあとの特徴を足すために持つ)。
     x: Option<[[f64; model::NF]; 6]>,
+    /// 安定板を使うレースで、黄色の★をはずしている(はずす前の印は pred.b1 に戻せる)。
+    b1_off: bool,
 }
 
 #[derive(Default)]
@@ -289,10 +291,13 @@ fn build_day(ymd: &str, prog_lzh: &[u8], fan: &HashMap<u32, Racer>, table: Optio
             // 黄色の★の重みがレースの種類を別の読み方で学習したときは、その読み方の特徴も作る(準優勝戦だけ違う)
             let x_b1 = (b1_fixed != fixed && model::rclass_differs(&race.name)).then(|| model::features(&race, fan, ymd, table, b1_fixed)).flatten();
             let xf = model::features(&race, fan, ymd, table, fixed);
-            let pred = xf.as_ref().map(|x| model::predict(pr, perms, x, x_b1.as_ref()));
+            let mut pred = xf.as_ref().map(|x| model::predict(pr, perms, x, x_b1.as_ref()));
+            if let Some(p) = pred.as_mut() {
+                pr.restar(p, &race.name, race.venue, None);
+            }
             let grade = table.map(|t| t.grade(ymd, race.venue).to_string()).unwrap_or_else(|| "Ippan".into());
             let avg_st = std::array::from_fn(|j| race.boats.get(j).and_then(|b| b.as_ref()).and_then(|b| fan.get(&b.toban)).and_then(|q| q.avg_st).unwrap_or(0.165));
-            Item { race, pred, grade, day_level: None, yellow_level: None, avg_st, x: xf }
+            Item { race, pred, grade, day_level: None, yellow_level: None, avg_st, x: xf, b1_off: false }
         })
         .collect();
     let mut items: Vec<Item> = items;
@@ -613,6 +618,27 @@ fn before_worker(store: Arc<Mutex<Store>>) {
             }
             Err(m) => e.note = Some(m),
         }
+        apply_stabilizer(&mut st);
+    }
+}
+
+/// 安定板を使うレース(直前情報にある)では、黄色の★をはずす。使わないと分かったら戻す。
+/// 日を作り直したときも、これで直前情報から付け直す。
+fn apply_stabilizer(st: &mut Store) {
+    let stab: std::collections::HashSet<String> = st.before.iter().filter(|(_, b)| b.info.as_ref().is_some_and(|i| i.weather.stabilizer)).map(|(k, _)| k.clone()).collect();
+    for (ymd, day) in st.days.iter_mut() {
+        for it in day.items.iter_mut() {
+            let on = stab.contains(&format!("{ymd}-{}-{}", it.race.venue, it.race.rno));
+            if let Some(p) = it.pred.as_mut() {
+                if on && p.b1 {
+                    p.b1 = false;
+                    it.b1_off = true;
+                } else if !on && it.b1_off {
+                    p.b1 = true;
+                    it.b1_off = false;
+                }
+            }
+        }
     }
 }
 
@@ -728,6 +754,7 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
                             day.results = old.results.take();
                             *old = day;
                         }
+                        apply_stabilizer(&mut st);
                     }
                 }
             }
@@ -802,6 +829,7 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
                     let mut day = day;
                     apply_deadlines(&mut day, &ymd, &st.deadlines);
                     st.days.insert(ymd.clone(), day);
+                    apply_stabilizer(&mut st);
                 }
                 Err(e) => {
                     let ent = st.tries.entry(ymd.clone()).or_insert((0, None));
@@ -1625,7 +1653,9 @@ fn direct_complete(d: &sim::Direct) -> bool {
 fn direct_pred(it: &Item, store: &Store, ymd: &str, perms: &[[usize; 3]]) -> Option<model::Prediction> {
     let key = format!("{ymd}-{}-{}", it.race.venue, it.race.rno);
     let d = direct_of(store, &key)?;
-    direct_pred_from(it.x.as_ref()?, it.pred.as_ref().is_some_and(|p| p.b1), &d, perms)
+    let mut p = direct_pred_from(it.x.as_ref()?, it.pred.as_ref().is_some_and(|p| p.b1), &d, perms)?;
+    model::params_direct().restar(&mut p, &it.race.name, it.race.venue, d.wave);
+    Some(p)
 }
 
 fn direct_pred_from(x: &[[f64; model::NF]; 6], b1: bool, d: &sim::Direct, perms: &[[usize; 3]]) -> Option<model::Prediction> {
@@ -3555,7 +3585,7 @@ mod preview {
                 boats: vec![boat(if r % 3 == 0 { "B1" } else { "A1" }), boat("B1"), boat("A2"), boat("B1"), boat("B2"), boat("B1")] };
             let p: Vec<f64> = perms.iter().map(|c| if c[0] == 0 { 0.6 / 20.0 } else { 0.4 / 100.0 }).collect();
             let pred = Prediction { p, top3: [0.9, 0.5, 0.5, 0.4, 0.4, 0.3], four: vec![0, 1, 2, 3], line: vec![0, 1, 2, 3, 4, 5], p_line: 0.3, p_box: 0.6, star: (r % 5 + 1) as u8, b1: r % 4 == 0, ..Default::default() };
-            items.push(Item { race, pred: Some(pred), grade: "G1".into(), day_level: None, yellow_level: None, avg_st: [0.165; 6], x: None });
+            items.push(Item { race, pred: Some(pred), grade: "G1".into(), day_level: None, yellow_level: None, avg_st: [0.165; 6], x: None, b1_off: false });
             results.insert((24, r), data::RaceResult { combo: Some(perms[(r as usize * 7) % 6]), yen: 1230, refund: vec![], void: false });
         }
         let mut store = Store::default();

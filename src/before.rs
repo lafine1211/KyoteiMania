@@ -43,6 +43,8 @@ pub struct Weather {
     pub wave: Option<f64>,
     pub air_temp: Option<f64>,
     pub water_temp: Option<f64>,
+    /// 安定板を使うレース(ページの題のラベル「安定板使用」)。
+    pub stabilizer: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -100,6 +102,8 @@ pub fn parse(html: &str) -> Option<BeforeInfo> {
     static TITLE: OnceLock<Regex> = OnceLock::new();
     static WDIR: OnceLock<Regex> = OnceLock::new();
     let mut out = BeforeInfo::default();
+    static STAB: OnceLock<Regex> = OnceLock::new();
+    out.weather.stabilizer = re(r">\s*安定板使用\s*<", &STAB).is_match(html);
     for cap in re(r#"(?s)<tbody class="is-fs12\s*">(.*?)</tbody>"#, &TBODY).captures_iter(html) {
         let body = &cap[1];
         let td4: Vec<String> = re(r#"(?s)<td[^>]*rowspan="4"[^>]*>(.*?)</td>"#, &TD4).captures_iter(body).map(|c| c[1].to_string()).collect();
@@ -324,6 +328,13 @@ mod tests {
 </div></div>"#;
         }
         h
+    }
+
+    #[test]
+    fn reads_the_stabilizer_label() {
+        assert!(!parse(&page(true, false)).unwrap().weather.stabilizer);
+        let with = page(true, false) + "<div class=\"title16_titleLabels__add2020\"><span class=\"label2 is-type1\">安定板使用</span></div>";
+        assert!(parse(&with).unwrap().weather.stabilizer);
     }
 
     #[test]
