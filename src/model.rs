@@ -55,6 +55,14 @@ pub fn pick_count(p: &Prediction) -> usize {
     p.p.iter().filter(|&&v| v >= PICK_TH).count().min(2)
 }
 
+/// 厳選の買い目(perms の添字)。確率の高い順に、12% 以上のものを最大 2 点。
+pub fn picks(p: &Prediction) -> Vec<usize> {
+    let mut v: Vec<usize> = (0..p.p.len()).filter(|&i| p.p[i] >= PICK_TH).collect();
+    v.sort_by(|&a, &b| p.p[b].partial_cmp(&p.p[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+    v.truncate(2);
+    v
+}
+
 /// レースの種類(厳選の補正の条件)。優勝戦、準優、特選、予選、一般。
 pub fn race_type(name: &str) -> &'static str {
     if name.contains("優勝") && !name.contains('準') {

@@ -1106,7 +1106,7 @@ fn mac_filter<'a>(app: &'a App, perms: &'a [[usize; 3]]) -> Option<(&'a macros::
 fn macro_day_result(app: &App, day: &Day, perms: &[[usize; 3]]) -> macros::DayResult {
     let its: Vec<&Item> = day.items.iter().filter(|it| mac_match(&app.mac, it, perms)).collect();
     let tl = tally_items(day, perms, &its);
-    macros::DayResult { races: tl.races, line_hits: tl.line_hits, line_ret: tl.line_ret, box_hits: tl.box_hits, box_ret: tl.box_ret, p_sum: tl.p_sum }
+    macros::DayResult { races: tl.races, line_hits: tl.line_hits, line_ret: tl.line_ret, box_hits: tl.box_hits, box_ret: tl.box_ret, p_sum: tl.p_sum, pick_races: tl.pick_races, pick_hits: tl.pick_hits, pick_tickets: tl.pick_tickets, pick_ret: tl.pick_ret }
 }
 
 /// 的中の目安を、何と比べるか。
@@ -1452,12 +1452,7 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
             }
             match day.results.as_ref().map(|_| tally(day, perms, None)) {
                 Some(tl) if tl.races > 0 => {
-                    let line = format!(
-                        "本線 的中{}/{} 回収{:.0}%  ボックス 的中{}/{} 回収{:.0}%",
-                        tl.line_hits, tl.races, tl.line_ret / (6.0 * tl.races as f64) * 100.0,
-                        tl.box_hits, tl.races, tl.box_ret / (24.0 * tl.races as f64) * 100.0
-                    );
-                    footer(fb, t, &line);
+                    footer(fb, t, &tl.line());
                 }
                 _ => {
                     let all: Vec<&Item> = day.items.iter().collect();
@@ -1548,12 +1543,7 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                 // 結果のある日は、この一覧のレースの成績(会場一覧と同じ形)
                 let tl = tally_items(day, perms, &its);
                 if tl.races > 0 {
-                    let line = format!(
-                        "本線 的中{}/{} 回収{:.0}%  ボックス 的中{}/{} 回収{:.0}%",
-                        tl.line_hits, tl.races, tl.line_ret / (6.0 * tl.races as f64) * 100.0,
-                        tl.box_hits, tl.races, tl.box_ret / (24.0 * tl.races as f64) * 100.0
-                    );
-                    footer(fb, t, &line);
+                    footer(fb, t, &tl.line());
                 } else {
                     // 「これから」の一覧の「本日の」目安は、その日の全レース(一部だけの平均では、普段と比べられない)
                     let whole_day: Vec<&Item> = day.items.iter().collect();
@@ -1608,6 +1598,26 @@ struct Tally {
     box_ret: f64,
     /// 結果のあるレースの、本線の的中確率の合計(的中の目安の記録用)。
     p_sum: f64,
+    /// 厳選のあるレースの数、そのうち厳選が当たったレースの数、厳選の買い目の数と払戻(100 円ごと)。
+    pick_races: u32,
+    pick_hits: u32,
+    pick_tickets: u32,
+    pick_ret: f64,
+}
+
+impl Tally {
+    /// 画面下の成績の行。本線、ボックス、厳選(厳選のあるレースがあるときだけ)。
+    fn line(&self) -> String {
+        let mut s = format!(
+            "本線 的中{}/{} 回収{:.0}%  ボックス 的中{}/{} 回収{:.0}%",
+            self.line_hits, self.races, self.line_ret / (6.0 * self.races as f64) * 100.0,
+            self.box_hits, self.races, self.box_ret / (24.0 * self.races as f64) * 100.0
+        );
+        if self.pick_tickets > 0 {
+            s.push_str(&format!("  厳選 的中{}/{} 回収{:.0}%", self.pick_hits, self.pick_races, self.pick_ret / self.pick_tickets as f64 * 100.0));
+        }
+        s
+    }
 }
 
 /// Day (or one venue) results of the main line and the box, 100 yen per combo.
@@ -1627,6 +1637,17 @@ fn tally_items(day: &Day, perms: &[[usize; 3]], its: &[&Item]) -> Tally {
         tl.p_sum += p.p_line;
         tl.line_ret += model::settle(perms, &p.line, r);
         tl.box_ret += model::settle(perms, &bx, r);
+        let picks = model::picks(p);
+        if !picks.is_empty() {
+            tl.pick_races += 1;
+            tl.pick_tickets += picks.len() as u32;
+            tl.pick_ret += model::settle(perms, &picks, r);
+            if !r.void {
+                if let Some(c) = r.combo {
+                    tl.pick_hits += picks.iter().any(|&i| perms[i] == c) as u32;
+                }
+            }
+        }
         if !r.void {
             if let Some(c) = r.combo {
                 tl.line_hits += p.line.iter().any(|&i| perms[i] == c) as u32;
@@ -2701,6 +2722,9 @@ fn draw_macro(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, perms: &[[usi
             lines.push(format!("この日 {}R中{}R 本線 的中{}/{} 回収{:.0}% ボックス回収{:.0}%", day.items.len(), its.len(), r.line_hits, r.races, r.line_roi(), r.box_roi()));
             // 予想(目安)と、実際の的中率: 補正した確率が合っているかを、条件ごとに見られる
             lines.push(format!("本線の的中率 {:.0}%(目安 {:.0}%)  ボックスの的中率 {:.0}%", r.line_hits as f64 / r.races as f64 * 100.0, r.p_sum / r.races as f64 * 100.0, r.box_hits as f64 / r.races as f64 * 100.0));
+            if r.pick_tickets > 0 {
+                lines.push(format!("厳選 的中{}/{} 回収{:.0}%", r.pick_hits, r.pick_races, r.pick_roi()));
+            }
         } else {
             lines.push(format!("この日 当てはまるレース {}R / {}R", its.len(), day.items.len()));
         }
@@ -2712,7 +2736,8 @@ fn draw_macro(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, perms: &[[usi
             sum.add(r);
         }
         if sum.races > 0 {
-            lines.push(format!("記録 {}日 {}R 本線 的中{} 回収{:.0}% ボックス回収{:.0}%", h.len(), sum.races, sum.line_hits, sum.line_roi(), sum.box_roi()));
+            let pick = if sum.pick_tickets > 0 { format!(" 厳選 的中{}/{} 回収{:.0}%", sum.pick_hits, sum.pick_races, sum.pick_roi()) } else { String::new() };
+            lines.push(format!("記録 {}日 {}R 本線 的中{} 回収{:.0}% ボックス回収{:.0}%{pick}", h.len(), sum.races, sum.line_hits, sum.line_roi(), sum.box_roi()));
         }
     }
     if lines.len() < 3 {
@@ -3910,6 +3935,26 @@ mod scratched_before_tests {
         let c = |f, op, value| macros::Cond { field: f, op, value, or: false, open: 0, close: 0 };
         assert!(v.matches_cond(&c(macros::Field::DStar, macros::Op::Ge, 1.0)), "直前の予想の★で選べる");
         assert!(v.matches_cond(&c(macros::Field::Wave, macros::Op::Ge, 5.0)));
+    }
+
+    #[test]
+    fn the_result_line_carries_the_picks() {
+        let perms = model::perms();
+        let boat = || Some(data::Boat { grade: "B1".into(), nw: 5.0, ..Default::default() });
+        let race = Race { venue: 3, rno: 9, name: "予選".into(), deadline: "14:30".into(), day: 2, venue_zero: 0.0, boats: vec![boat(), boat(), boat(), boat(), boat(), boat()] };
+        let mut p = vec![0.001; 120];
+        p[0] = 0.30; // 1-2-3
+        p[1] = 0.15; // 1-2-4
+        let pred = Prediction { p, top3: [0.5; 6], four: vec![0, 1, 2, 3], line: vec![0, 1, 2, 3, 4, 5], p_line: 0.5, star: 3, ..Default::default() };
+        let item = Item { race, pred: Some(pred), grade: "Ippan".into(), day_level: None, yellow_level: None, avg_st: [0.165; 6], x: None, b1_off: false, late: None };
+        let r = data::RaceResult { combo: Some([0, 1, 2]), yen: 500, ..Default::default() };
+        let mut day = Day { ymd: "20261217".into(), items: vec![item], results: Some(HashMap::from([((3, 9), r)])), ..Default::default() };
+        let tl = tally(&day, &perms, None);
+        assert_eq!((tl.pick_races, tl.pick_hits, tl.pick_tickets), (1, 1, 2));
+        assert!(tl.line().ends_with("厳選 的中1/1 回収250%"), "{}", tl.line());
+        // 厳選のないレースだけなら、厳選の項は付けない
+        day.items[0].pred.as_mut().unwrap().p = vec![0.001; 120];
+        assert!(!tally(&day, &perms, None).line().contains("厳選"));
     }
 
     #[test]
