@@ -44,6 +44,8 @@ struct Item {
     x: Option<[[f64; model::NF]; 6]>,
     /// 安定板を使うレースで、黄色の★をはずしている(はずす前の印は pred.b1 に戻せる)。
     b1_off: bool,
+    /// 直前情報を取ったレースの値(マクロの直前情報の項目に使う)。
+    late: Option<macros::Late>,
 }
 
 #[derive(Default)]
@@ -297,7 +299,7 @@ fn build_day(ymd: &str, prog_lzh: &[u8], fan: &HashMap<u32, Racer>, table: Optio
             }
             let grade = table.map(|t| t.grade(ymd, race.venue).to_string()).unwrap_or_else(|| "Ippan".into());
             let avg_st = std::array::from_fn(|j| race.boats.get(j).and_then(|b| b.as_ref()).and_then(|b| fan.get(&b.toban)).and_then(|q| q.avg_st).unwrap_or(0.165));
-            Item { race, pred, grade, day_level: None, yellow_level: None, avg_st, x: xf, b1_off: false }
+            Item { race, pred, grade, day_level: None, yellow_level: None, avg_st, x: xf, b1_off: false, late: None }
         })
         .collect();
     let mut items: Vec<Item> = items;
@@ -618,16 +620,25 @@ fn before_worker(store: Arc<Mutex<Store>>) {
             }
             Err(m) => e.note = Some(m),
         }
-        apply_stabilizer(&mut st);
+        apply_before_info(&mut st);
     }
 }
 
 /// 安定板を使うレース(直前情報にある)では、黄色の★をはずす。使わないと分かったら戻す。
 /// 日を作り直したときも、これで直前情報から付け直す。
-fn apply_stabilizer(st: &mut Store) {
+fn apply_before_info(st: &mut Store) {
     let stab: std::collections::HashSet<String> = st.before.iter().filter(|(_, b)| b.info.as_ref().is_some_and(|i| i.weather.stabilizer)).map(|(k, _)| k.clone()).collect();
-    for (ymd, day) in st.days.iter_mut() {
+    let perms = sim::perms();
+    let Store { days, before, .. } = st;
+    for (ymd, day) in days.iter_mut() {
         for it in day.items.iter_mut() {
+            // 直前情報の値(マクロ用)。取り直したとき(取得回数が変わったとき)だけ作り直す
+            let key = format!("{ymd}-{}-{}", it.race.venue, it.race.rno);
+            match before.get(&key).and_then(|b| b.info.as_ref().map(|i| (i, b.seq))) {
+                Some((info, seq)) if it.late.as_ref().map(|l| l.seq) != Some(seq) => it.late = Some(make_late(it, info, seq, perms)),
+                Some(_) => {}
+                None => it.late = None,
+            }
             let on = stab.contains(&format!("{ymd}-{}-{}", it.race.venue, it.race.rno));
             if let Some(p) = it.pred.as_mut() {
                 if on && p.b1 {
@@ -754,7 +765,7 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
                             day.results = old.results.take();
                             *old = day;
                         }
-                        apply_stabilizer(&mut st);
+                        apply_before_info(&mut st);
                     }
                 }
             }
@@ -829,7 +840,7 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
                     let mut day = day;
                     apply_deadlines(&mut day, &ymd, &st.deadlines);
                     st.days.insert(ymd.clone(), day);
-                    apply_stabilizer(&mut st);
+                    apply_before_info(&mut st);
                 }
                 Err(e) => {
                     let ent = st.tries.entry(ymd.clone()).or_insert((0, None));
@@ -928,6 +939,10 @@ struct App {
     show_box: bool,
     marks: HashSet<String>,
     alerted: HashSet<(String, u8)>,
+    /// 直前情報の自動取得: レースのキー → (取った回数、最後に取りに行った時刻)。
+    auto_try: HashMap<String, (u32, Instant)>,
+    /// 自動で取りに行った時刻(1 時間に取れる回数の制限を、手で取る分に残すため)。
+    auto_hour: std::collections::VecDeque<Instant>,
     banner: Option<(String, Instant)>,
     /// 直前情報の画面に出すレース: (日付、場の番号、レース番号、場の名前)。
     before_race: Option<(String, u32, u32, String)>,
@@ -1018,9 +1033,9 @@ fn save_active_macro(stem: Option<&str>) {
     }
 }
 
-/// マクロの行の数: 条件の数と、動きの 4 行。
+/// マクロの行の数: 条件の数と、動きの 5 行。
 fn macro_rows(app: &App) -> usize {
-    app.mac.conds.len() + 4
+    app.mac.conds.len() + 5
 }
 
 /// 一覧の絞り込みに使うマクロ(マクロの一覧のときだけ)。
@@ -1168,7 +1183,7 @@ fn race_list_m<'a>(day: &'a Day, by_time: bool, from: Option<i64>, b1_only: bool
 
 /// レースがマクロの条件をすべて満たすか。
 fn mac_match(m: &macros::Macro, it: &Item, perms: &[[usize; 3]]) -> bool {
-    macros::RaceView { race: &it.race, pred: it.pred.as_ref(), grade: &it.grade, perms, day_level: it.day_level, yellow_level: it.yellow_level }.matches(m)
+    macros::RaceView { race: &it.race, pred: it.pred.as_ref(), grade: &it.grade, perms, day_level: it.day_level, yellow_level: it.yellow_level, late: it.late.as_ref() }.matches(m)
 }
 
 /// 時間順の一覧が「これから」だけのとき、今の時刻を返す(今日だけ)。
@@ -1693,7 +1708,10 @@ fn sim_ctx_for(it: &Item, ymd: &str) -> Option<SimCtx> {
 
 /// 取れている直前情報から、シミュレータの入力にする分を作る。
 fn direct_of(store: &Store, key: &str) -> Option<sim::Direct> {
-    let info = store.before.get(key)?.info.as_ref()?;
+    Some(direct_of_info(store.before.get(key)?.info.as_ref()?))
+}
+
+fn direct_of_info(info: &before::BeforeInfo) -> sim::Direct {
     let mut d = sim::Direct { wind: info.weather.wind, wave: info.weather.wave, ..Default::default() };
     for b in info.boats.iter().filter(|b| (1..=6).contains(&b.frame)) {
         d.et[b.frame as usize - 1] = b.et;
@@ -1710,7 +1728,18 @@ fn direct_of(store: &Store, key: &str) -> Option<sim::Direct> {
     if sorted == [1, 2, 3, 4, 5, 6] {
         d.course = Some(c);
     }
-    Some(d)
+    d
+}
+
+/// 直前情報から、マクロの直前情報の項目に使う値を作る(直前の予想は、6 艇の展示タイムがそろったときだけ)。
+fn make_late(it: &Item, info: &before::BeforeInfo, seq: u32, perms: &[[usize; 3]]) -> macros::Late {
+    let d = direct_of_info(info);
+    let changed = d.course.is_some_and(|c| c.iter().enumerate().any(|(j, &k)| k != j + 1));
+    let pred = it.x.as_ref().and_then(|x| direct_pred_from(x, it.pred.as_ref().is_some_and(|p| p.b1), &d, perms)).map(|mut p| {
+        model::params_direct().restar(&mut p, &it.race.name, it.race.venue, d.wave);
+        p
+    });
+    macros::Late { et: d.et, wind: d.wind, wave: d.wave, stab: info.weather.stabilizer, changed, pred, seq }
 }
 
 #[allow(clippy::needless_range_loop)]
@@ -2268,10 +2297,10 @@ fn draw_settings(fb: &mut Fb, t: &Text, app: &App) {
 /// マクロに当てはまるレースの行の地の色。
 const MAC_BG: u16 = rgb(16, 56, 34);
 
-const ACTION_NAMES: [&str; 4] = ["当てはまるレースの一覧(Tab)", "締切の通知を自動で付ける", "一覧で印を付ける", "成績を集計してSDに残す"];
+const ACTION_NAMES: [&str; 5] = ["当てはまるレースの一覧(Tab)", "締切の通知を自動で付ける", "一覧で印を付ける", "成績を集計してSDに残す", "直前情報を自動で取り、当てはまったら通知"];
 
 fn action_value(a: &macros::Actions, i: usize) -> bool {
-    [a.list, a.notify, a.mark, a.tally][i]
+    [a.list, a.notify, a.mark, a.tally, a.notify_late][i]
 }
 
 fn toggle_action(a: &mut macros::Actions, i: usize) {
@@ -2279,7 +2308,8 @@ fn toggle_action(a: &mut macros::Actions, i: usize) {
         0 => a.list = !a.list,
         1 => a.notify = !a.notify,
         2 => a.mark = !a.mark,
-        _ => a.tally = !a.tally,
+        3 => a.tally = !a.tally,
+        _ => a.notify_late = !a.notify_late,
     }
 }
 
@@ -2471,7 +2501,7 @@ fn draw_name_input(fb: &mut Fb, t: &Text, ni: &name_input::NameInput) {
 }
 
 /// 説明の画面のページ数(draw_help の pages と同じ数にする)。
-const HELP_PAGES: usize = 11;
+const HELP_PAGES: usize = 12;
 
 fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
     header(fb, t, app, "説明");
@@ -2582,6 +2612,16 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "本日の目安: 低め・普段並み・高め".into(),
             "回収率が上がる条件ではありません。".into(),
         ],
+        vec![
+            "マクロの直前情報の項目(取ったレースだけ)".into(),
+            "展示タイム・順位、風速、波高、安定板、".into(),
+            "進入が枠なりでない、直前の予想の★と確率".into(),
+            "取っていないレースは、条件を満たしません。".into(),
+            "動き「直前情報を自動で取り、当てはまったら".into(),
+            "通知」: 締切15分前から75秒おきに最大8回、".into(),
+            "条件に合うかもしれないレースだけ取ります".into(),
+            "(1時間に18回まで)。当てはまれば通知。".into(),
+        ],
     ];
     debug_assert_eq!(pages.len(), HELP_PAGES);
     let page = &pages[app.help_page.min(pages.len() - 1)];
@@ -2618,6 +2658,88 @@ fn check_alerts(app: &mut App, store: &Store, perms: &[[usize; 3]]) {
         app.banner = Some((format!("{stage}分前 {vname} {}R  4艇 {four}", it.race.rno), Instant::now()));
         if !app.muted {
             play(stage, VOLUMES[app.vol]);
+        }
+    }
+}
+
+/// 直前情報を使うマクロ(「直前情報を自動で取り、当てはまったら通知」がする)のとき、締切の近いレースの直前情報を自動で取りに行く。
+/// 取りに行くのは、直前情報の条件を「満たすかもしれない」として数えて当てはまり、まだ展示タイムがそろっていないレースだけ。
+/// 締切の 15 分前から 1 分前まで、75 秒あけて最大 8 回。自動の取得は 1 時間に 18 回までで、残りは手で取る分に残す。
+fn auto_before(app: &mut App, store: &Store, perms: &[[usize; 3]]) {
+    if !(app.mac_on && app.mac.actions.notify_late) || !app.mac.uses_late() {
+        return;
+    }
+    if BEFORE_REQ.lock().map(|g| g.is_some()).unwrap_or(true) || store.before.values().any(|b| b.pending) {
+        return;
+    }
+    let now = Instant::now();
+    while app.auto_hour.front().is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(3600)) {
+        app.auto_hour.pop_front();
+    }
+    if app.auto_hour.len() >= 18 || app.auto_hour.back().is_some_and(|t| now.duration_since(*t) < Duration::from_secs(6)) {
+        return;
+    }
+    let (today, sod) = jst_now();
+    let Some(day) = store.days.get(&today) else { return };
+    let mut best: Option<(i64, u32, u32, String)> = None;
+    for it in &day.items {
+        let Some(d) = deadline_sec(&it.race) else { continue };
+        let left = d - sod;
+        if !(60..=900).contains(&left) {
+            continue;
+        }
+        if it.late.as_ref().is_some_and(|l| l.et.iter().all(|e| e.is_some())) {
+            continue; // 展示タイムはそろっている
+        }
+        let key = race_key(&today, &it.race);
+        if let Some((n, last)) = app.auto_try.get(&key) {
+            if *n >= 8 || now.duration_since(*last) < Duration::from_secs(75) {
+                continue;
+            }
+        }
+        let v = macros::RaceView { race: &it.race, pred: it.pred.as_ref(), grade: &it.grade, perms, day_level: it.day_level, yellow_level: it.yellow_level, late: it.late.as_ref() };
+        if !v.may_match(&app.mac) {
+            continue;
+        }
+        if best.as_ref().map(|b| left < b.0).unwrap_or(true) {
+            best = Some((left, it.race.venue, it.race.rno, key));
+        }
+    }
+    if let Some((_, venue, rno, key)) = best {
+        if let Ok(mut g) = BEFORE_REQ.lock() {
+            *g = Some((today, venue, rno));
+            let e = app.auto_try.entry(key).or_insert((0, now));
+            e.0 += 1;
+            e.1 = now;
+            app.auto_hour.push_back(now);
+        }
+    }
+}
+
+/// 直前情報を取ったレースが、マクロの条件に当てはまったら、通知する(締切の前だけ。1 レースに 1 回)。
+fn check_late_alerts(app: &mut App, store: &Store, perms: &[[usize; 3]]) {
+    if !(app.mac_on && app.mac.actions.notify_late) || !app.mac.uses_late() {
+        return;
+    }
+    let (today, sod) = jst_now();
+    let Some(day) = store.days.get(&today) else { return };
+    for it in &day.items {
+        if it.late.is_none() || !mac_match(&app.mac, it, perms) {
+            continue;
+        }
+        let Some(d) = deadline_sec(&it.race) else { continue };
+        if d - sod <= 0 {
+            continue;
+        }
+        if !app.alerted.insert((race_key(&today, &it.race), 9)) {
+            continue;
+        }
+        let vname = data::VENUES[(it.race.venue as usize).saturating_sub(1).min(23)];
+        let p = it.late.as_ref().and_then(|l| l.pred.as_ref()).or(it.pred.as_ref());
+        let four = p.map(|p| p.four.iter().map(|b| (b + 1).to_string()).collect::<Vec<_>>().join("")).unwrap_or_default();
+        app.banner = Some((format!("直前 {vname} {}R マクロ一致  4艇 {four}", it.race.rno), Instant::now()));
+        if !app.muted {
+            play(5, VOLUMES[app.vol]);
         }
     }
 }
@@ -2664,7 +2786,7 @@ fn main() {
         scroll: 0,
         show_box: false,
         marks: HashSet::new(),
-        alerted: HashSet::new(),
+        alerted: HashSet::new(), auto_try: HashMap::new(), auto_hour: std::collections::VecDeque::new(),
         banner: None,
         before_race: None, sim: None, before_goto_sim: false, sim_refetch: None,
         muted: false,
@@ -3338,6 +3460,8 @@ fn main() {
         st.view = add_days(&jst_now().0, app.day_ofs);
         let before = app.banner.as_ref().map(|b| b.1);
         check_alerts(&mut app, &st, &perms);
+        check_late_alerts(&mut app, &st, &perms);
+        auto_before(&mut app, &st, &perms);
         // マクロの成績を、結果がそろった昨日の分だけ SD に残す(変わったときだけ書く)
         if app.mac_on && app.mac.actions.tally && history_at.elapsed() >= Duration::from_secs(60) {
             history_at = Instant::now();
@@ -3511,7 +3635,7 @@ mod day_tests {
         let st = Store::default();
         let mut app = App {
             screen: Screen::Venues, back: Screen::Venues, day_ofs: 0, venue_sel: 3, race_sel: 2, scroll: 1, show_box: false,
-            marks: HashSet::new(), alerted: HashSet::new(), banner: None, before_race: None, sim: None, before_goto_sim: false, sim_refetch: None, muted: false, vol: 1, status: Status::default(), help_page: 0,
+            marks: HashSet::new(), alerted: HashSet::new(), auto_try: HashMap::new(), auto_hour: std::collections::VecDeque::new(), banner: None, before_race: None, sim: None, before_goto_sim: false, sim_refetch: None, muted: false, vol: 1, status: Status::default(), help_page: 0,
             scratched: HashMap::new(), by_time: false, upcoming: false, only_b1: false, settings_sel: 0,
             mac: macros::Macro::default(), mac_stem: None, mac_on: false, mac_sel: 0, mac_part: 0, mac_scroll: 0, only_mac: false,
             input: None, name_in: None, anthy: None, load_names: vec![], load_sel: 0, del_armed: None,
@@ -3585,14 +3709,14 @@ mod preview {
                 boats: vec![boat(if r % 3 == 0 { "B1" } else { "A1" }), boat("B1"), boat("A2"), boat("B1"), boat("B2"), boat("B1")] };
             let p: Vec<f64> = perms.iter().map(|c| if c[0] == 0 { 0.6 / 20.0 } else { 0.4 / 100.0 }).collect();
             let pred = Prediction { p, top3: [0.9, 0.5, 0.5, 0.4, 0.4, 0.3], four: vec![0, 1, 2, 3], line: vec![0, 1, 2, 3, 4, 5], p_line: 0.3, p_box: 0.6, star: (r % 5 + 1) as u8, b1: r % 4 == 0, ..Default::default() };
-            items.push(Item { race, pred: Some(pred), grade: "G1".into(), day_level: None, yellow_level: None, avg_st: [0.165; 6], x: None, b1_off: false });
+            items.push(Item { race, pred: Some(pred), grade: "G1".into(), day_level: None, yellow_level: None, avg_st: [0.165; 6], x: None, b1_off: false, late: None });
             results.insert((24, r), data::RaceResult { combo: Some(perms[(r as usize * 7) % 6]), yen: 1230, refund: vec![], void: false });
         }
         let mut store = Store::default();
         store.days.insert(ymd.clone(), Day { ymd: ymd.clone(), prog: vec![], table_asof: String::new(), trend: false, day_ref: None, items, results: Some(results) });
         let mut app = App {
             screen: Screen::Macro, back: Screen::Venues, day_ofs: -1, venue_sel: 0, race_sel: 0, scroll: 0, show_box: false,
-            marks: HashSet::new(), alerted: HashSet::new(), banner: None, before_race: None, sim: None, before_goto_sim: false, sim_refetch: None, muted: false, vol: 1, status: Status::default(), help_page: 7 - 1,
+            marks: HashSet::new(), alerted: HashSet::new(), auto_try: HashMap::new(), auto_hour: std::collections::VecDeque::new(), banner: None, before_race: None, sim: None, before_goto_sim: false, sim_refetch: None, muted: false, vol: 1, status: Status::default(), help_page: 7 - 1,
             scratched: HashMap::new(), by_time: false, upcoming: false, only_b1: false, settings_sel: 0,
             mac: macros::Macro { name: "A1in1".into(), conds: vec![
                 macros::Cond { field: macros::Field::Star, op: macros::Op::Ge, value: 3.0, or: false, open: 0, close: 0 },

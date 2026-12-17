@@ -49,6 +49,23 @@ pub enum Field {
     DayGuide,
     /// 本日の的中の目安の水準(黄色の★のレースの 1 日分。5 本に満たない日は、どれにも当てはまらない)。
     YellowGuide,
+    // ---- 直前情報の項目(直前情報を取ったレースだけ。取っていないレースは、条件を満たさない) ----
+    /// 展示タイム(秒)。
+    Exh(Lane),
+    /// 展示タイムの順位(1 が最速。6 艇ぶんそろったときだけ)。
+    ExhRank(Lane),
+    /// 風速(m、直前情報)。
+    Wind,
+    /// 波高(cm、直前情報)。
+    Wave,
+    /// 安定板を使うレース。
+    Stab,
+    /// 展示で、進入が枠なりでない。
+    Changed,
+    /// 直前の予想の★の数。
+    DStar,
+    /// 直前の予想の本線の確率(%)。
+    DPLine,
 }
 
 /// 今までの項目の順(共有コードの項目の番号は、この並びの位置)。
@@ -72,10 +89,20 @@ const NEW_FIELDS: [Field; 8] = [
     Field::YellowGuide,
 ];
 
+/// 直前情報の項目(共有コードの番号は、NEW_FIELDS の後ろに続ける。艇ごとの項目は 1〜6 号艇の順)。
+fn late_fields() -> Vec<Field> {
+    let mut v = vec![Field::Wind, Field::Wave, Field::Stab, Field::Changed, Field::DStar, Field::DPLine];
+    for l in 0..6 {
+        v.extend([Field::Exh(l), Field::ExhRank(l)]);
+    }
+    v
+}
+
 /// 共有コードの項目の番号の表。今までの項目の番号は変えず、新しい項目は後ろに足す(前に出した共有コードが読めなくなるため)。
 fn code_fields() -> Vec<Field> {
     let mut v = legacy_fields();
     v.extend(NEW_FIELDS);
+    v.extend(late_fields());
     v
 }
 
@@ -86,6 +113,7 @@ pub fn all_fields() -> Vec<Field> {
     for (k, f) in NEW_FIELDS.iter().enumerate() {
         v.insert(at + k, *f);
     }
+    v.extend(late_fields());
     v
 }
 
@@ -135,6 +163,13 @@ fn kind(f: Field) -> Kind {
         Motor2(_) | Boat2(_) => Kind::Num(0.0, 100.0, 5.0),
         Age(_) => Kind::Num(15.0, 70.0, 1.0),
         Weight(_) => Kind::Num(40.0, 70.0, 1.0),
+        Exh(_) => Kind::Num(6.0, 7.5, 0.05),
+        ExhRank(_) => Kind::Num(1.0, 6.0, 1.0),
+        Wind => Kind::Num(0.0, 15.0, 1.0),
+        Wave => Kind::Num(0.0, 30.0, 1.0),
+        Stab | Changed => Kind::Bool,
+        DStar => Kind::Num(1.0, 5.0, 1.0),
+        DPLine => Kind::Num(0.0, 100.0, 5.0),
     }
 }
 
@@ -172,6 +207,26 @@ pub fn field_name(f: Field) -> String {
         Age(l) => format!("{}年齢", lane(l)),
         Weight(l) => format!("{}体重", lane(l)),
         WinProb(l) => format!("{}1着確率(%)", lane(l)),
+        Exh(l) => format!("{}展示タイム", lane(l)),
+        ExhRank(l) => format!("{}展示タイム順位", lane(l)),
+        Wind => "風速(m)・直前".into(),
+        Wave => "波高(cm)・直前".into(),
+        Stab => "安定板使用・直前".into(),
+        Changed => "進入が枠なりでない・直前".into(),
+        DStar => "直前の予想の★の数".into(),
+        DPLine => "直前の予想の本線の確率(%)".into(),
+    }
+}
+
+/// 直前情報の項目か(取るまでは分からない項目)。
+pub fn is_late(f: Field) -> bool {
+    matches!(f, Field::Exh(_) | Field::ExhRank(_) | Field::Wind | Field::Wave | Field::Stab | Field::Changed | Field::DStar | Field::DPLine)
+}
+
+impl Macro {
+    /// 直前情報の項目を使っているか。
+    pub fn uses_late(&self) -> bool {
+        self.conds.iter().any(|c| is_late(c.field))
     }
 }
 
@@ -293,6 +348,11 @@ impl Cond {
                 Field::Spread4B | Field::Bottom2 | Field::AxisLine => 24.0,
                 Field::NatWin(_) | Field::LocalWin(_) => 6.0,
                 Field::Motor2(_) | Field::Boat2(_) => 40.0,
+                Field::Exh(_) => 6.75,
+                Field::Wind => 3.0,
+                Field::Wave => 5.0,
+                Field::DStar => 4.0,
+                Field::DPLine => 50.0,
                 _ => lo.max(hi.min(lo)),
             },
             Kind::Bool => 1.0,
@@ -331,6 +391,7 @@ impl Cond {
         match kind(self.field) {
             Kind::Bool => if self.value > 0.5 { "はい" } else { "いいえ" }.into(),
             Kind::Choice(names) => names.get(self.value as usize).copied().unwrap_or("?").into(),
+            Kind::Num(_, _, s) if s < 0.1 => format!("{:.2}", self.value),
             Kind::Num(_, _, s) if s < 1.0 => format!("{:.1}", self.value),
             Kind::Num(..) => format!("{:.0}", self.value),
         }
@@ -353,11 +414,14 @@ pub struct Actions {
     pub mark: bool,
     /// 結果のある日の成績を出し、結果がそろった日の成績を SD に残す。
     pub tally: bool,
+    /// 直前情報を自動で取り、取れたあとで条件に当てはまったら通知する(直前情報の項目を使うマクロ用)。
+    #[serde(default)]
+    pub notify_late: bool,
 }
 
 impl Default for Actions {
     fn default() -> Self {
-        Actions { list: true, notify: false, mark: true, tally: true }
+        Actions { list: true, notify: false, mark: true, tally: true, notify_late: false }
     }
 }
 
@@ -375,6 +439,19 @@ impl Default for Macro {
     }
 }
 
+/// 直前情報を取ったレースの値(取るまでは持たない)。直前の予想は、6 艇の展示タイムがそろったときだけ。
+#[derive(Clone, Debug, Default)]
+pub struct Late {
+    pub et: [Option<f64>; 6],
+    pub wind: Option<f64>,
+    pub wave: Option<f64>,
+    pub stab: bool,
+    pub changed: bool,
+    pub pred: Option<Prediction>,
+    /// 元の直前情報の取得回数(作り直すかどうかの判断用)。
+    pub seq: u32,
+}
+
 /// 判定に使う、1 レースの値。
 pub struct RaceView<'a> {
     pub race: &'a Race,
@@ -385,6 +462,8 @@ pub struct RaceView<'a> {
     /// その日の的中の目安の水準(全レース、黄色の★のレース)。分からない・本数が足りないときは None。
     pub day_level: Option<crate::model::Level>,
     pub yellow_level: Option<crate::model::Level>,
+    /// 直前情報(取っていないレースは None)。
+    pub late: Option<&'a Late>,
 }
 
 fn grade_index(g: &str) -> usize {
@@ -463,6 +542,21 @@ impl RaceView<'_> {
             Age(l) => boat(l)?.age,
             Weight(l) => boat(l)?.weight,
             WinProb(l) => pct(win_probs(self.pred?, self.perms)[l as usize]),
+            Exh(l) => self.late?.et[l as usize]?,
+            ExhRank(l) => {
+                let et = &self.late?.et;
+                let mine = et[l as usize]?;
+                if et.iter().any(|x| x.is_none()) {
+                    return None;
+                }
+                1.0 + et.iter().flatten().filter(|x| **x < mine - 1e-9).count() as f64
+            }
+            Wind => self.late?.wind?,
+            Wave => self.late?.wave?,
+            Stab => self.late?.stab as u8 as f64,
+            Changed => self.late?.changed as u8 as f64,
+            DStar => self.late?.pred.as_ref()?.star as f64,
+            DPLine => pct(self.late?.pred.as_ref()?.p_line),
         })
     }
 
@@ -490,6 +584,16 @@ impl RaceView<'_> {
     /// 条件が 1 つもないマクロは、何にも当てはまらない。
     /// かっこが合っていないマクロも、何にも当てはまらない。
     pub fn matches(&self, m: &Macro) -> bool {
+        self.matches_as(m, false)
+    }
+
+    /// 直前情報をまだ取っていないレースで、直前情報の条件を「満たすかもしれない」として数えたときに当てはまるか
+    /// (自動で直前情報を取りに行くレースを選ぶため)。直前情報を取ったレースは、ふつうの判定と同じ。
+    pub fn may_match(&self, m: &Macro) -> bool {
+        self.matches_as(m, true)
+    }
+
+    fn matches_as(&self, m: &Macro, maybe: bool) -> bool {
         if m.conds.is_empty() || !parens_ok(&m.conds) {
             return false;
         }
@@ -499,7 +603,7 @@ impl RaceView<'_> {
                 t.push(if c.or { Tok::Or } else { Tok::And });
             }
             t.extend((0..c.open).map(|_| Tok::Open));
-            t.push(Tok::Val(self.matches_cond(c)));
+            t.push(Tok::Val(if maybe && self.late.is_none() && is_late(c.field) { true } else { self.matches_cond(c) }));
             t.extend((0..c.close).map(|_| Tok::Close));
         }
         eval(&t, &mut 0)
@@ -631,38 +735,38 @@ pub fn samples() -> Vec<Macro> {
         Macro {
             name: "1号艇A1で本命".into(),
             conds: vec![c(Field::BoatGrade(0), Op::Eq, 0.0), c(Field::TopBoat, Op::Eq, 1.0), c(Field::TopWin, Op::Ge, 60.0)],
-            actions: Actions { list: true, notify: false, mark: true, tally: true },
+            actions: Actions { list: true, notify: false, mark: true, tally: true, notify_late: false },
         },
         Macro {
             name: "黄色の★".into(),
             conds: vec![c(Field::Yellow, Op::Eq, 1.0), c(Field::Star, Op::Ge, 3.0)],
-            actions: Actions { list: true, notify: false, mark: true, tally: true },
+            actions: Actions { list: true, notify: false, mark: true, tally: true, notify_late: false },
         },
         Macro {
             name: "17時以降★4".into(),
             conds: vec![c(Field::Hour, Op::Ge, 17.0), c(Field::Star, Op::Ge, 4.0)],
-            actions: Actions { list: true, notify: true, mark: true, tally: true },
+            actions: Actions { list: true, notify: true, mark: true, tally: true, notify_late: false },
         },
         // 当たりやすさの目安の例(4 艇が絞れているレースほど、ボックスは当たりやすい。回収率が上がる条件ではない)
         Macro {
             name: "4艇に絞れた黄色★".into(),
             conds: vec![c(Field::Yellow, Op::Eq, 1.0), c(Field::Spread45, Op::Ge, 20.0)],
-            actions: Actions { list: true, notify: false, mark: true, tally: true },
+            actions: Actions { list: true, notify: false, mark: true, tally: true, notify_late: false },
         },
         Macro {
             name: "上位3艇が1〜4号艇".into(),
             conds: vec![c(Field::InTop3, Op::Ne, 5.0), c(Field::InTop3, Op::Ne, 6.0)],
-            actions: Actions { list: true, notify: false, mark: true, tally: true },
+            actions: Actions { list: true, notify: false, mark: true, tally: true, notify_late: false },
         },
         Macro {
             name: "軸1号艇で絞れた".into(),
             conds: vec![c(Field::Axis, Op::Eq, 1.0), c(Field::Spread45, Op::Ge, 20.0)],
-            actions: Actions { list: true, notify: false, mark: true, tally: true },
+            actions: Actions { list: true, notify: false, mark: true, tally: true, notify_late: false },
         },
         Macro {
             name: "黄色★の目安が高め".into(),
             conds: vec![c(Field::Yellow, Op::Eq, 1.0), c(Field::YellowGuide, Op::Eq, 2.0)],
-            actions: Actions { list: true, notify: false, mark: true, tally: true },
+            actions: Actions { list: true, notify: false, mark: true, tally: true, notify_late: false },
         },
     ]
 }
@@ -739,6 +843,7 @@ const SHARE_PREFIX: &str = "KM1-";
 
 fn value_int(f: Field, v: f64) -> i32 {
     match kind(f) {
+        Kind::Num(_, _, s) if s < 0.1 => (v * 100.0).round() as i32,
         Kind::Num(_, _, s) if s < 1.0 => (v * 10.0).round() as i32,
         _ => v.round() as i32,
     }
@@ -746,6 +851,7 @@ fn value_int(f: Field, v: f64) -> i32 {
 
 fn value_from_int(f: Field, n: i32) -> f64 {
     match kind(f) {
+        Kind::Num(_, _, s) if s < 0.1 => n as f64 / 100.0,
         Kind::Num(_, _, s) if s < 1.0 => n as f64 / 10.0,
         _ => n as f64,
     }
@@ -755,7 +861,7 @@ pub fn share_code(m: &Macro) -> String {
     let fields = code_fields();
     let mut b: Vec<u8> = vec![1];
     let a = &m.actions;
-    b.push((a.list as u8) | (a.notify as u8) << 1 | (a.mark as u8) << 2 | (a.tally as u8) << 3);
+    b.push((a.list as u8) | (a.notify as u8) << 1 | (a.mark as u8) << 2 | (a.tally as u8) << 3 | (a.notify_late as u8) << 4);
     // 名前は UTF-8 のまま入れる(日本語も読める)。長いときは 60 バイトまでで、文字の途中では切らない。
     let mut name: Vec<u8> = vec![];
     for ch in m.name.trim().chars() {
@@ -833,7 +939,7 @@ pub fn from_share_code(code: &str) -> Result<Macro, &'static str> {
         return Err("この版では読めないコードです");
     }
     let a = take(1)?[0];
-    let actions = Actions { list: a & 1 != 0, notify: a & 2 != 0, mark: a & 4 != 0, tally: a & 8 != 0 };
+    let actions = Actions { list: a & 1 != 0, notify: a & 2 != 0, mark: a & 4 != 0, tally: a & 8 != 0, notify_late: a & 16 != 0 };
     let nl = take(1)?[0] as usize;
     let name = String::from_utf8(take(nl)?.to_vec()).map_err(|_| "名前が読めません")?;
     let nc = take(1)?[0] as usize;
@@ -925,7 +1031,7 @@ mod tests {
         let perms = crate::model::perms();
         let (r, p) = (race(), pred(&perms));
         let c = |f, op, value| Cond { field: f, op, value, or: false, open: 0, close: 0 };
-        let v = RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, day_level: Some(crate::model::Level::High), yellow_level: Some(crate::model::Level::Low) };
+        let v = RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, day_level: Some(crate::model::Level::High), yellow_level: Some(crate::model::Level::Low), late: None };
         // 4位 0.46、5位 0.20、6位 0.12: 差 26、4位と5・6位の平均 0.16 の差 30、5・6位の平均 16
         assert!(v.matches_cond(&c(Field::Spread45, Op::Ge, 26.0)) && !v.matches_cond(&c(Field::Spread45, Op::Ge, 28.0)));
         assert!(v.matches_cond(&c(Field::Spread4B, Op::Ge, 30.0)) && !v.matches_cond(&c(Field::Spread4B, Op::Ge, 32.0)));
@@ -942,12 +1048,12 @@ mod tests {
         assert!(v.matches_cond(&c(Field::DayGuide, Op::Eq, 2.0)) && !v.matches_cond(&c(Field::DayGuide, Op::Eq, 0.0)));
         assert!(v.matches_cond(&c(Field::YellowGuide, Op::Eq, 0.0)) && v.matches_cond(&c(Field::YellowGuide, Op::Ne, 2.0)));
         // 水準が分からない日(黄色の★が 5 本に満たない等)は、どちらの比べ方でも当てはまらない
-        let nv = RaceView { yellow_level: None, ..RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, day_level: None, yellow_level: None } };
+        let nv = RaceView { yellow_level: None, ..RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, day_level: None, yellow_level: None, late: None } };
         assert!(!nv.matches_cond(&c(Field::YellowGuide, Op::Eq, 1.0)) && !nv.matches_cond(&c(Field::YellowGuide, Op::Ne, 1.0)));
         // 欠場の艇がいる(下位が 2 艇に満たない)ときは、絞れ具合は分からない
         let mut q = pred(&perms);
         q.raw_top3[5] = 0.0;
-        let sv = RaceView { race: &r, pred: Some(&q), grade: "G1", perms: &perms, day_level: None, yellow_level: None };
+        let sv = RaceView { race: &r, pred: Some(&q), grade: "G1", perms: &perms, day_level: None, yellow_level: None, late: None };
         assert!(!sv.matches_cond(&c(Field::Spread45, Op::Ge, 0.0)));
     }
 
@@ -955,8 +1061,9 @@ mod tests {
     fn share_codes_keep_the_old_field_numbers_and_carry_the_new_fields() {
         let f = code_fields();
         assert_eq!((f[0], f[12], f[13], f[60]), (Field::Star, Field::InFour, Field::BoatGrade(0), Field::WinProb(5)), "今までの項目の番号は変えない");
-        assert_eq!(f.len(), 61 + NEW_FIELDS.len());
-        assert_eq!(&f[61..], &NEW_FIELDS);
+        assert_eq!(f.len(), 61 + NEW_FIELDS.len() + late_fields().len());
+        assert_eq!(&f[61..61 + NEW_FIELDS.len()], &NEW_FIELDS);
+        assert_eq!(&f[61 + NEW_FIELDS.len()..], &late_fields()[..], "直前情報の項目は、そのあとに続ける");
         // 画面の並びには、新しい項目が 4艇に入る艇番の次に入り、項目は全部で同じ
         let ui = all_fields();
         assert_eq!(ui.len(), f.len());
@@ -982,7 +1089,7 @@ mod tests {
     fn conditions_read_the_race_the_prediction_and_the_boats() {
         let perms = crate::model::perms();
         let (r, p) = (race(), pred(&perms));
-        let v = RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, day_level: None, yellow_level: None };
+        let v = RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, day_level: None, yellow_level: None, late: None };
         let c = |f, op, value| Cond { field: f, op, value, or: false, open: 0, close: 0 };
         assert!(v.matches_cond(&c(Field::Star, Op::Ge, 4.0)));
         assert!(!v.matches_cond(&c(Field::Star, Op::Ge, 5.0)));
@@ -1040,7 +1147,7 @@ mod tests {
         assert!(!v.matches(&mm(vec![p(t.clone(), 0, 1), p(t.clone(), 1, 0)])));
         assert!(parens_ok(&[p(t.clone(), 1, 0), p(t.clone(), 0, 1)]));
         // without a prediction, conditions on the prediction do not hold
-        let nv = RaceView { race: &r, pred: None, grade: "G1", perms: &perms, day_level: None, yellow_level: None };
+        let nv = RaceView { race: &r, pred: None, grade: "G1", perms: &perms, day_level: None, yellow_level: None, late: None };
         assert!(!nv.matches_cond(&c(Field::Star, Op::Ge, 1.0)));
         assert!(nv.matches_cond(&c(Field::RaceNo, Op::Eq, 11.0)));
     }
@@ -1057,7 +1164,7 @@ mod tests {
         assert_eq!(g.value_text(), "一般");
         let mut f = Cond::new(Field::Star);
         f.next_field(-1);
-        assert_eq!(f.field, Field::WinProb(5));
+        assert_eq!(f.field, Field::ExhRank(5));
         let mut o = Cond::new(Field::Yellow);
         o.next_op(1);
         assert_eq!(o.op, Op::Ne);
@@ -1074,7 +1181,7 @@ mod tests {
                 Cond { field: Field::NatWin(2), op: Op::Le, value: 5.5, or: false, open: 0, close: 0 },
                 Cond { field: Field::Venue, op: Op::Ne, value: 23.0, or: false, open: 0, close: 0 },
             ],
-            actions: Actions { list: true, notify: true, mark: false, tally: true },
+            actions: Actions { list: true, notify: true, mark: false, tally: true, notify_late: false },
         };
         let code = share_code(&m);
         assert!(code.starts_with("KM1-") && code.len() < 60, "{code}");
@@ -1185,5 +1292,61 @@ mod tests {
         assert_eq!(a.races, 4);
         assert!((a.line_roi() - 37.5).abs() < 1e-9);
         assert!((a.box_roi() - 31.25).abs() < 1e-9);
+    }
+
+    fn late_values() -> Late {
+        Late { et: [Some(6.80), Some(6.70), Some(6.75), Some(6.90), Some(6.70), Some(6.95)], wind: Some(5.0), wave: Some(8.0), stab: true, changed: false, pred: None, seq: 1 }
+    }
+
+    #[test]
+    fn late_fields_need_the_late_info_and_may_match_before_it() {
+        let perms = crate::model::perms();
+        let r = race();
+        let p = pred(&perms);
+        let c = |field, op, value| Cond { field, op, value, or: false, open: 0, close: 0 };
+        let m = Macro { name: "x".into(), conds: vec![c(Field::Star, Op::Ge, 4.0), c(Field::Wind, Op::Ge, 5.0), c(Field::Stab, Op::Eq, 1.0)], actions: Actions::default() };
+        // 直前情報がないレースは、条件を満たさない。ただし、取りに行く候補にはなる(「満たすかもしれない」)
+        let none = RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, day_level: None, yellow_level: None, late: None };
+        assert!(!none.matches(&m));
+        assert!(none.may_match(&m));
+        // 直前情報のない条件が合わなければ、候補にもならない
+        let low = Macro { conds: vec![c(Field::Star, Op::Ge, 5.0), c(Field::Wind, Op::Ge, 5.0)], ..m.clone() };
+        assert!(!none.may_match(&low));
+        // 取ったあとは、ふつうの判定
+        let l = late_values();
+        let got = RaceView { late: Some(&l), ..RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, day_level: None, yellow_level: None, late: None } };
+        assert!(got.matches(&m));
+        let calm = Macro { conds: vec![c(Field::Wind, Op::Le, 3.0)], ..m.clone() };
+        assert!(!got.matches(&calm) && !got.may_match(&calm));
+        // 展示タイム・順位(同じタイムは同じ順位)
+        assert!(got.matches_cond(&c(Field::Exh(1), Op::Le, 6.70)));
+        assert!(got.matches_cond(&c(Field::ExhRank(1), Op::Eq, 1.0)) && got.matches_cond(&c(Field::ExhRank(4), Op::Eq, 1.0)));
+        assert!(got.matches_cond(&c(Field::ExhRank(5), Op::Eq, 6.0)));
+        // 6 艇そろっていなければ順位は分からない
+        let mut part = late_values();
+        part.et[3] = None;
+        let pv = RaceView { late: Some(&part), ..RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, day_level: None, yellow_level: None, late: None } };
+        assert!(!pv.matches_cond(&c(Field::ExhRank(0), Op::Ge, 1.0)));
+        assert!(pv.matches_cond(&c(Field::Exh(0), Op::Ge, 6.0)));
+        assert!(m.uses_late() && !Macro::default().uses_late());
+    }
+
+    #[test]
+    fn share_code_carries_the_late_fields_the_two_decimals_and_the_late_notice() {
+        let m = Macro {
+            name: "直前".into(),
+            conds: vec![
+                Cond { field: Field::Exh(0), op: Op::Le, value: 6.75, or: false, open: 0, close: 0 },
+                Cond { field: Field::Stab, op: Op::Eq, value: 0.0, or: false, open: 0, close: 0 },
+                Cond { field: Field::DStar, op: Op::Ge, value: 4.0, or: true, open: 0, close: 0 },
+            ],
+            actions: Actions { list: true, notify: false, mark: true, tally: false, notify_late: true },
+        };
+        let back = from_share_code(&share_code(&m)).unwrap();
+        assert_eq!(back, m);
+        assert_eq!(back.conds[0].value_text(), "6.75");
+        // 前の版の保存(notify_late がない)も読める
+        let old: Actions = serde_json::from_str(r#"{"list":true,"notify":false,"mark":true,"tally":true}"#).unwrap();
+        assert!(!old.notify_late);
     }
 }
