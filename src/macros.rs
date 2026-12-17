@@ -811,17 +811,17 @@ pub fn samples() -> Vec<Macro> {
             conds: vec![c(Field::Star, Op::Ge, 5.0), c(Field::DStar, Op::Ge, 5.0)],
             actions: Actions { list: true, notify: false, mark: true, tally: true, notify_late: false },
         },
-        // OR とかっこで 1 つにまとめた例: 展示が最速(AND)で、特選か、モーターが強いか、前半(1〜8R)のどれか(OR)。
-        // ★5×★5 の 31.7%(3,127 レース)で、厳選の回収率は検証で約 99%。条件は結果を見て選んだので、偶然の分を含む。
+        // OR とかっこで 1 つにまとめた例: 展示が最速で、前半(1〜8R)で、特選か、モーターが強い(すべて AND。最後の 2 つだけ OR)。
+        // ★5×★5 の 6.4%(628 レース)で、厳選の回収率は検証で約 109%。条件は結果を見て選んだうえ、レースが少ないので、偶然の分が大きい。
         Macro {
-            name: "★5×★5展示最速+特選/モーター/前半R".into(),
+            name: "★5×★5展示最速+前半R+特選/モーター".into(),
             conds: vec![
                 c(Field::Star, Op::Ge, 5.0),
                 c(Field::DStar, Op::Ge, 5.0),
                 c(Field::ExhRank(0), Op::Eq, 1.0),
+                c(Field::RaceNo, Op::Le, 8.0),
                 Cond { field: Field::Class, op: Op::Eq, value: 2.0, or: false, open: 1, close: 0 },
-                Cond { field: Field::Motor2(0), op: Op::Ge, value: 40.0, or: true, open: 0, close: 0 },
-                Cond { field: Field::RaceNo, op: Op::Le, value: 8.0, or: true, open: 0, close: 1 },
+                Cond { field: Field::Motor2(0), op: Op::Ge, value: 40.0, or: true, open: 0, close: 1 },
             ],
             actions: Actions { list: true, notify: false, mark: true, tally: true, notify_late: false },
         },
@@ -1072,7 +1072,7 @@ mod tests {
         install_samples();
         let names: Vec<String> = list_named().into_iter().map(|(_, n)| n).collect();
         assert!(!names.contains(&"黄色の★".to_string()), "前の版で消したサンプルは戻さない");
-        for n in ["4艇に絞れた黄色★", "上位3艇が1〜4号艇", "軸1号艇で絞れた", "黄色★の目安が高め", "前日も直前も★5", "★5×★5展示最速+特選/モーター/前半R", "1号艇A1で本命", "17時以降★4", "mine"] {
+        for n in ["4艇に絞れた黄色★", "上位3艇が1〜4号艇", "軸1号艇で絞れた", "黄色★の目安が高め", "前日も直前も★5", "★5×★5展示最速+前半R+特選/モーター", "1号艇A1で本命", "17時以降★4", "mine"] {
             assert!(names.contains(&n.to_string()), "{n}");
         }
         assert_eq!(names.len(), 9);
@@ -1431,7 +1431,7 @@ mod tests {
     }
 
     #[test]
-    fn the_or_sample_needs_the_fastest_exhibition_and_any_one_of_the_rest() {
+    fn the_or_sample_needs_fastest_exhibition_early_race_and_either_special_or_strong_motor() {
         let perms = crate::model::perms();
         let m = samples().into_iter().find(|m| m.name.starts_with("★5×★5展示最速")).expect("サンプル");
         assert!(parens_ok(&m.conds));
@@ -1441,18 +1441,22 @@ mod tests {
         let mut late = Late { et: [Some(6.70), Some(6.72), Some(6.73), Some(6.74), Some(6.75), Some(6.76)], wind: None, wave: None, stab: false, changed: false, pred: Some(p.clone()), seq: 1 };
         late.pred.as_mut().unwrap().star = 5;
         let view = |r: &Race, p: &Prediction, l: &Late| RaceView { race: r, pred: Some(p), grade: "G1", perms: &perms, day_level: None, yellow_level: None, late: Some(l) }.matches(&m);
-        // 展示が最速(1号艇 6.70)で、ほかの条件(特選、モーター 40 以上、1〜8R)のどれにも当てはまらない: 外れる
-        r.rno = 10;
+        // 展示が最速で、5R、予選、モーター 30: 特選でもモーター 40 以上でもないので、外れる
+        r.rno = 5;
         r.name = "予選".into();
         r.boats[0].as_mut().unwrap().motor2 = 30.0;
         assert!(!view(&r, &p, &late));
-        // どれか 1 つで当てはまる
-        r.rno = 5;
-        assert!(view(&r, &p, &late));
-        r.rno = 10;
+        // モーター 40 以上、または特選のどちらかで、当てはまる
         r.boats[0].as_mut().unwrap().motor2 = 45.0;
         assert!(view(&r, &p, &late));
-        // 展示が最速でなければ、ほかが当てはまっても外れる
+        r.boats[0].as_mut().unwrap().motor2 = 30.0;
+        r.name = "特選".into();
+        assert!(view(&r, &p, &late));
+        // 10R は、後半なので外れる
+        r.rno = 10;
+        assert!(!view(&r, &p, &late));
+        // 展示が最速でなければ、外れる
+        r.rno = 5;
         let mut slow = late.clone();
         slow.et = [Some(6.80), Some(6.72), Some(6.73), Some(6.74), Some(6.75), Some(6.76)];
         assert!(!view(&r, &p, &slow));
