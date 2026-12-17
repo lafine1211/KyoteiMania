@@ -159,12 +159,14 @@ pub struct Input {
     pub tilt: [Option<f64>; 6],
     pub wind: Option<f64>,
     pub wave: Option<f64>,
+    /// 欠場の艇(直前情報のページに載っていない艇)。シミュレーションでは、いないものとして扱う。
+    pub absent: [bool; 6],
 }
 
 impl Input {
     /// 前日の予想(進入は枠なり、ST は引く)。
     pub fn pre_day(nw: [f64; 6], lw: [f64; 6], motor2: [f64; 6], boat2: [f64; 6], avg_st: [f64; 6]) -> Input {
-        Input { nw, lw, motor2, boat2, avg_st, course: [1, 2, 3, 4, 5, 6], st: [None; 6], et: [None; 6], tilt: [None; 6], wind: None, wave: None }
+        Input { nw, lw, motor2, boat2, avg_st, course: [1, 2, 3, 4, 5, 6], st: [None; 6], et: [None; 6], tilt: [None; 6], wind: None, wave: None, absent: [false; 6] }
     }
     /// 展示のあとの情報(展示タイム、チルト、風、波)があるか。
     pub fn has_direct(&self) -> bool {
@@ -301,8 +303,17 @@ pub fn simulate_with(p: &SimParams, inp: &Input, draws: usize) -> Output {
             base[i] += p.tilt.turn.coef * rel_tilt[i] / 0.5;
         }
     }
+    // 欠場の艇は、いないものとして、どの場面でも最後尾にする(得点を極端に低くして、確率はほぼ 0)
+    for i in 0..6 {
+        if inp.absent[i] {
+            base[i] = -60.0;
+            ability[i] = 0.0;
+            motor[i] = -60.0;
+            et_t[i] = -60.0;
+        }
+    }
     // 直線の伸び: 展示タイムが分かればそれ、なければモーター
-    let straight: [f64; 6] = std::array::from_fn(|i| if direct && et_eff[i].is_some() { et_t[i] } else { motor[i] });
+    let straight: [f64; 6] = std::array::from_fn(|i| if inp.absent[i] { -60.0 } else if direct && et_eff[i].is_some() { et_t[i] } else { motor[i] });
     let (slope, st_ref) = if direct { (p.score.st_slope, p.score.st_ref) } else { (p.score_base.st_slope, p.score_base.st_ref) };
 
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ (inp.course.iter().fold(7u64, |a, &c| a * 7 + c as u64)));
@@ -603,8 +614,7 @@ pub fn risk(inp: &Input) -> Risk {
         let bin = a.st_edges.iter().filter(|&&e| inp.avg_st[j] >= e).count();
         let at = |k: &AccKind, w: usize| -> f64 { k.waku.get(w).copied().unwrap_or(0.0) };
         let mul = |k: &AccKind| -> f64 { k.st.get(bin).copied().unwrap_or(1.0) };
-        let f = at(&a.f, j) * mul(&a.f);
-        let s = at(&a.s, j) * mul(&a.s) + at(&a.l, j);
+        let (f, s) = if inp.absent[j] { (0.0, 0.0) } else { (at(&a.f, j) * mul(&a.f), at(&a.s, j) * mul(&a.s) + at(&a.l, j)) };
         r.boats[j] = BoatRisk { f, s };
         nf *= 1.0 - f;
         ns *= 1.0 - s;
@@ -733,6 +743,14 @@ impl Session {
         let mut i = self.base.clone();
         i.course = self.effective_course(if self.use_direct { d } else { None });
         i.st = self.st;
+        // 欠場の艇は、直前の予想を使わないときも、いないものとして扱う
+        if let Some(d) = d {
+            for &j in &d.missing {
+                if j < 6 {
+                    i.absent[j] = true;
+                }
+            }
+        }
         if self.use_direct {
             if let Some(d) = d {
                 i.et = d.et;
@@ -937,5 +955,23 @@ mod tests {
         s.sel = 0;
         s.move_course(1, Some(&d));
         assert_eq!(s.input(Some(&d)).course, [3, 1, 2, 4, 5, 6]); // 展示では 1 号艇が 2 コース。外へ動かすと 3 コースの艇と入れ替わる
+    }
+
+    #[test]
+    fn an_absent_boat_is_left_out_of_the_race() {
+        let mut inp = even();
+        inp.absent[4] = true;
+        let o = simulate(&inp);
+        assert!(o.win[4] < 1e-6 && o.top3[4] < 1e-6, "欠場の艇は勝たず、3着以内にも入らない");
+        assert!((o.win.iter().sum::<f64>() - 1.0).abs() < 1e-6);
+        assert!((o.top3.iter().sum::<f64>() - 3.0).abs() < 1e-6);
+        for st in 0..3 {
+            assert_eq!(o.order(st)[5], 4, "どの場面でも最後尾");
+        }
+        let r = risk(&inp);
+        assert_eq!((r.boats[4].f, r.boats[4].s), (0.0, 0.0));
+        // 残りの艇は、欠場の艇がいないぶん、ほかの艇の確率が上がる
+        let all = simulate(&even());
+        assert!(o.win[0] > all.win[0]);
     }
 }

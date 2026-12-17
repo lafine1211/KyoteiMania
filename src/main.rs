@@ -1910,6 +1910,9 @@ fn draw_sim(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
     let ease = k * k * (3.0 - 2.0 * k);
     let from_stage = if matches!(cx.from_stage, 0 | 3) { cx.from_stage } else { sess.stage };
     for i in 0..6 {
+        if inp.absent[i] {
+            continue;
+        }
         let c = inp.course[i];
         let y = top + lane * (c as i32 - 1);
         let typed = inp.st[i].is_some();
@@ -2061,6 +2064,9 @@ fn draw_scene(fb: &mut Fb, t: &Text, inp: &sim::Input, o: &sim::Output, sess: &s
     // 艇: 道すじの上の位置と、道すじの向き
     let mut crown: Option<(f32, f32)> = None;
     for i in 0..6 {
+        if inp.absent[i] {
+            continue;
+        }
         let pos = order.iter().position(|&b| b == i).unwrap_or(0) as f32;
         let pts = path(rr[i]);
         let d = (d_lead - gap * pos - if i == lead { 0.0 } else { st_lag(i) }).max(0.0);
