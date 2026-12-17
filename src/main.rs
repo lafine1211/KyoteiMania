@@ -110,6 +110,21 @@ impl SimCtx {
 
 /// 直前情報を取る依頼(日付、場、レース番号)。画面のキーが入れ、取得の側(loader)が 1 件ずつ取る。
 static BEFORE_REQ: Mutex<Option<(String, u32, u32)>> = Mutex::new(None);
+/// 過去の日のレースの直前情報を自動で取った時刻(1 時間に 12 回まで)。
+static PAST_AUTO: Mutex<std::collections::VecDeque<Instant>> = Mutex::new(std::collections::VecDeque::new());
+
+fn past_auto_allowed() -> bool {
+    let Ok(mut q) = PAST_AUTO.lock() else { return false };
+    let now = Instant::now();
+    while q.front().is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(3600)) {
+        q.pop_front();
+    }
+    if q.len() >= 12 {
+        return false;
+    }
+    q.push_back(now);
+    true
+}
 
 /// How far back the days can be opened: a week before today.
 const PAST_DAYS: i64 = 7;
@@ -616,7 +631,10 @@ fn before_worker(store: Arc<Mutex<Store>>) {
             Ok(b) => {
                 // 展示の前に取ると、展示タイムが空。あとで再取得できるように、理由を残す
                 e.note = if b.complete() { None } else { Some("展示タイムがまだです。展示のあとに I で再取得できます".into()) };
-                save_before(&ymd, &b, &e_key);
+                // 保存するのは今日と昨日の分だけ(過去の日を手で開いて取った分は、メモリだけに置く)
+                if ymd.as_str() >= add_days(&jst_now().0, -1).as_str() {
+                    save_before(&ymd, &b, &e_key);
+                }
                 e.info = Some(b);
                 e.at = Some(Instant::now());
             }
@@ -1560,6 +1578,18 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                 }
             } else if let Some(it) = its.get(app.race_sel) {
                 let res = day.results.as_ref().and_then(|m| m.get(&(it.race.venue, it.race.rno)));
+                // 過去の日のレースは、詳細を開いたとき、直前情報を 1 度だけ自動で取る(取れなかったときは、I で取り直す)
+                if app.day_ofs < 0 && it.pred.is_some() {
+                    let key = format!("{ymd}-{}-{}", it.race.venue, it.race.rno);
+                    if !store.before.contains_key(&key) {
+                        if let Ok(mut g) = BEFORE_REQ.lock() {
+                            // 1 時間に 12 回まで(今日のレースを手で取る分を残す)
+                            if g.is_none() && past_auto_allowed() {
+                                *g = Some((ymd.clone(), it.race.venue, it.race.rno));
+                            }
+                        }
+                    }
+                }
                 let dp = direct_pred(it, store, &ymd, perms);
                 draw_detail(fb, t, app, &ymd, it, res, sod, pr, perms, venue_name(it.race.venue), dp);
             }
@@ -3372,9 +3402,9 @@ fn main() {
                 (Screen::Detail, KEY_RIGHT | KEY_C | KEY_DOWN | KEY_X) => app.race_sel += 1,
                 (Screen::Detail, KEY_B) => app.show_box = !app.show_box,
                 (Screen::Detail, KEY_I) => {
-                    // 直前情報(展示のあとのページ)。今日のレースだけ。取るのは、押したレースの 1 ページ
-                    if app.day_ofs != 0 {
-                        app.banner = Some(("直前情報は、今日のレースだけ取れます".into(), Instant::now()));
+                    // 直前情報(展示のあとのページ)。今日と過去のレース。取るのは、押したレースの 1 ページ
+                    if app.day_ofs > 0 {
+                        app.banner = Some(("明日以降のレースの直前情報は、まだありません".into(), Instant::now()));
                     } else {
                         let st = store.lock().unwrap();
                         if let Some(day) = st.days.get(&ymd) {
@@ -3468,14 +3498,14 @@ fn main() {
                     }
                 }
                 (Screen::Sim, KEY_D) => {
-                    // 直前情報を使う/使わない。まだ取っていなければ、取る(今日のレースだけ)
+                    // 直前情報を使う/使わない。まだ取っていなければ、取る(今日と過去のレース)
                     let st = store.lock().unwrap();
                     if let Some(cx) = app.sim.as_mut() {
                         let have = st.before.get(&cx.key).is_some_and(|b| b.info.is_some());
                         if have {
                             cx.sess.use_direct = !cx.sess.use_direct;
-                        } else if app.day_ofs != 0 {
-                            app.banner = Some(("直前情報は、今日のレースだけ取れます".into(), Instant::now()));
+                        } else if app.day_ofs > 0 {
+                            app.banner = Some(("明日以降のレースの直前情報は、まだありません".into(), Instant::now()));
                         } else {
                             cx.sess.use_direct = true;
                             let pending = st.before.get(&cx.key).is_some_and(|b| b.pending);
@@ -3492,8 +3522,8 @@ fn main() {
                     // 直前情報を再取得する(展示の前に取ったあとや、時間がたったあとに。再取得の間隔は取得の側で守る)
                     let st = store.lock().unwrap();
                     if let Some(cx) = app.sim.as_ref() {
-                        if app.day_ofs != 0 {
-                            app.banner = Some(("直前情報は、今日のレースだけ取れます".into(), Instant::now()));
+                        if app.day_ofs > 0 {
+                            app.banner = Some(("明日以降のレースの直前情報は、まだありません".into(), Instant::now()));
                         } else if st.before.get(&cx.key).is_some_and(|b| b.pending) {
                             app.banner = Some(("直前情報を取っています".into(), Instant::now()));
                         } else {

@@ -455,3 +455,17 @@ mod tests {
         assert!(!info.complete());
     }
 }
+
+#[cfg(test)]
+mod past_page_probe {
+    /// 過去の日の直前情報のページを読めるかを見る(環境変数 KM_BEFORE_HTML にファイルを指定して、手で動かす)。
+    #[test]
+    #[ignore]
+    fn probe() {
+        let Ok(p) = std::env::var("KM_BEFORE_HTML") else { return };
+        let html = std::fs::read_to_string(p).unwrap();
+        let i = super::parse(&html);
+        println!("{:?}", i.as_ref().map(|x| (x.complete(), x.weather.wind, x.weather.wave, x.weather.stabilizer, x.weather.as_of_race, x.start_exh.len())));
+        println!("{:?}", i.map(|x| x.boats.iter().map(|b| b.et).collect::<Vec<_>>()));
+    }
+}
