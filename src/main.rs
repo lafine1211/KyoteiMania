@@ -295,7 +295,7 @@ fn build_day(ymd: &str, prog_lzh: &[u8], fan: &HashMap<u32, Racer>, table: Optio
             let xf = model::features(&race, fan, ymd, table, fixed);
             let mut pred = xf.as_ref().map(|x| model::predict(pr, perms, x, x_b1.as_ref()));
             if let Some(p) = pred.as_mut() {
-                pr.restar(p, &race.name, race.venue, None);
+                pr.restar(p, &race.name, race.venue, race.rno, None);
             }
             let grade = table.map(|t| t.grade(ymd, race.venue).to_string()).unwrap_or_else(|| "Ippan".into());
             let avg_st = std::array::from_fn(|j| race.boats.get(j).and_then(|b| b.as_ref()).and_then(|b| fan.get(&b.toban)).and_then(|q| q.avg_st).unwrap_or(0.165));
@@ -1714,7 +1714,7 @@ fn direct_pred(it: &Item, store: &Store, ymd: &str, perms: &[[usize; 3]]) -> Opt
     let key = format!("{ymd}-{}-{}", it.race.venue, it.race.rno);
     let d = direct_of(store, &key)?;
     let mut p = direct_pred_from(it.x.as_ref()?, it.pred.as_ref().is_some_and(|p| p.b1), &d, perms)?;
-    model::params_direct().restar(&mut p, &it.race.name, it.race.venue, d.wave);
+    model::params_direct().restar(&mut p, &it.race.name, it.race.venue, it.race.rno, d.wave);
     Some(p)
 }
 
@@ -1781,7 +1781,7 @@ fn make_late(it: &Item, info: &before::BeforeInfo, seq: u32, perms: &[[usize; 3]
     let d = direct_of_info(info);
     let changed = d.course.is_some_and(|c| c.iter().enumerate().any(|(j, &k)| k != j + 1));
     let pred = it.x.as_ref().and_then(|x| direct_pred_from(x, it.pred.as_ref().is_some_and(|p| p.b1), &d, perms)).map(|mut p| {
-        model::params_direct().restar(&mut p, &it.race.name, it.race.venue, d.wave);
+        model::params_direct().restar(&mut p, &it.race.name, it.race.venue, it.race.rno, d.wave);
         p
     });
     macros::Late { et: d.et, wind: d.wind, wave: d.wave, stab: info.weather.stabilizer, changed, pred, seq }
@@ -2160,7 +2160,7 @@ fn half_bright(c: u16) -> u16 {
 }
 
 /// 厳選: 買い目の確率(補正後)がこれ以上の買い目。過去 1 年の回収率は、前日の予想で約 86%(全レースの約 25%)、直前版で約 SELECT_ROI_DIRECT%。
-const SELECT_TH: f64 = 0.12;
+const SELECT_TH: f64 = model::PICK_TH;
 /// 厳選に出す点数の上限。3 番目の買い目は、過去 1 年で的中が予測より低く、回収率が約 71% だったため出さない。
 const SELECT_MAX: usize = 2;
 const SELECT_ROI_PRE: u32 = 86;
