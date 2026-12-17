@@ -678,13 +678,19 @@ fn apply_before_info(st: &mut Store) {
     let perms = sim::perms();
     let Store { days, before, .. } = st;
     for (ymd, day) in days.iter_mut() {
-        for it in day.items.iter_mut() {
+        let (results, items) = (&day.results, &mut day.items);
+        for it in items.iter_mut() {
             // 直前情報の値(マクロ用)。取り直したとき(取得回数が変わったとき)だけ作り直す
             let key = format!("{ymd}-{}-{}", it.race.venue, it.race.rno);
             match before.get(&key).and_then(|b| b.info.as_ref().map(|i| (i, b.seq))) {
                 Some((info, seq)) if it.late.as_ref().map(|l| l.seq) != Some(seq) => it.late = Some(make_late(it, info, seq, perms)),
                 Some(_) => {}
-                None => it.late = None,
+                // ページを取っていなくても、終わったレースは、結果のファイルの展示タイム・進入・風・波から作る
+                None => match results.as_ref().and_then(|m| m.get(&(it.race.venue, it.race.rno))).and_then(direct_from_result) {
+                    Some(d) if it.late.as_ref().map(|l| l.seq) != Some(RESULT_SEQ) => it.late = Some(late_from(it, d, false, RESULT_SEQ, perms)),
+                    Some(_) => {}
+                    None => it.late = None,
+                },
             }
             let on = stab.contains(&format!("{ymd}-{}-{}", it.race.venue, it.race.rno));
             if let Some(p) = it.pred.as_mut() {
@@ -937,6 +943,8 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
                     if let Some(d) = st.days.get_mut(&ymd) {
                         d.results = Some(r);
                     }
+                    // 終わったレースの直前情報(マクロ用)を、結果から作る
+                    apply_before_info(&mut st);
                 }
                 _ => {
                     let ent = st.tries.entry(key).or_insert((0, None));
@@ -1837,13 +1845,19 @@ fn direct_of_info(info: &before::BeforeInfo) -> sim::Direct {
 
 /// 直前情報から、マクロの直前情報の項目に使う値を作る(直前の予想は、6 艇の展示タイムがそろったときだけ)。
 fn make_late(it: &Item, info: &before::BeforeInfo, seq: u32, perms: &[[usize; 3]]) -> macros::Late {
-    let d = direct_of_info(info);
+    late_from(it, direct_of_info(info), info.weather.stabilizer, seq, perms)
+}
+
+/// 結果のファイルから作った直前情報の目印(取り直しの回数とは別)。
+const RESULT_SEQ: u32 = u32::MAX;
+
+fn late_from(it: &Item, d: sim::Direct, stab: bool, seq: u32, perms: &[[usize; 3]]) -> macros::Late {
     let changed = d.course.is_some_and(|c| c.iter().enumerate().any(|(j, &k)| k != j + 1));
     let pred = it.x.as_ref().and_then(|x| direct_pred_from(x, it.pred.as_ref().is_some_and(|p| p.b1), &d, perms)).map(|mut p| {
         model::params_direct().restar(&mut p, &it.race.name, it.race.venue, it.race.rno, d.wave);
         p
     });
-    macros::Late { et: d.et, wind: d.wind, wave: d.wave, stab: info.weather.stabilizer, changed, pred, seq }
+    macros::Late { et: d.et, wind: d.wind, wave: d.wave, stab, changed, pred, seq }
 }
 
 #[allow(clippy::needless_range_loop)]
@@ -3872,6 +3886,30 @@ mod scratched_before_tests {
 
     fn boat(frame: u8, et: Option<f64>) -> before::BoatInfo {
         before::BoatInfo { frame, weight: None, adj_weight: None, et, tilt: None, propeller: None, parts: vec![] }
+    }
+
+    #[test]
+    fn a_finished_race_gets_the_late_values_for_macros_from_its_result() {
+        let perms = model::perms();
+        let boat = || Some(data::Boat { grade: "B1".into(), nw: 5.0, lw: 5.0, motor2: 35.0, boat2: 30.0, age: 30.0, weight: 52.0, ..Default::default() });
+        let race = Race { venue: 3, rno: 9, name: "予選".into(), deadline: "14:30".into(), day: 2, venue_zero: 0.0, boats: vec![boat(), boat(), boat(), boat(), boat(), boat()] };
+        let pred = Prediction { p: vec![0.01; 120], top3: [0.5; 6], four: vec![0, 1, 2, 3], line: vec![0, 1, 2, 3, 4, 5], p_line: 0.3, star: 3, ..Default::default() };
+        let item = Item { race, pred: Some(pred), grade: "Ippan".into(), day_level: None, yellow_level: None, avg_st: [0.165; 6], x: Some([[0.0; model::NF]; 6]), b1_off: false, late: None };
+        let mut r = data::RaceResult { wind: Some(4.0), wave: Some(6.0), ..Default::default() };
+        r.et = [Some(6.70), Some(6.72), Some(6.71), Some(6.69), Some(6.73), Some(6.74)];
+        r.course = [Some(1), Some(2), Some(3), Some(4), Some(5), Some(6)];
+        let mut st = Store::default();
+        let ymd = "20261217".to_string();
+        st.days.insert(ymd.clone(), Day { ymd: ymd.clone(), items: vec![item], results: Some(HashMap::from([((3, 9), r)])), ..Default::default() });
+        apply_before_info(&mut st);
+        let it = &st.days[&ymd].items[0];
+        let l = it.late.as_ref().expect("結果から直前情報が作られる");
+        assert_eq!((l.wind, l.wave, l.changed), (Some(4.0), Some(6.0), false));
+        assert!(l.pred.is_some(), "直前の予想の★をマクロで使える");
+        let v = macros::RaceView { race: &it.race, pred: it.pred.as_ref(), grade: &it.grade, perms: &perms, day_level: None, yellow_level: None, late: it.late.as_ref() };
+        let c = |f, op, value| macros::Cond { field: f, op, value, or: false, open: 0, close: 0 };
+        assert!(v.matches_cond(&c(macros::Field::DStar, macros::Op::Ge, 1.0)), "直前の予想の★で選べる");
+        assert!(v.matches_cond(&c(macros::Field::Wave, macros::Op::Ge, 5.0)));
     }
 
     #[test]
