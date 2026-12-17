@@ -1,0 +1,9 @@
+{
+  "app_version": "1.0.2",
+  "pre_version": "2026-12-16-cal-line120",
+  "direct_version": "2026-12-17-direct",
+  "check_period": "2025-12〜2026-11",
+  "check_races": 55935,
+  "line_hit_roi": { "pre": [38.7, 79.0], "direct": [39.5, 81.1] },
+  "pick_roi": { "pre": 86, "direct": 89 }
+}

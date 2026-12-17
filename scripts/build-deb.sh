@@ -22,7 +22,7 @@ run_in_arm64() {
 
 run_in_arm64 "
 set -euo pipefail
-cargo build --release
+cargo test --release about_info && cargo build --release
 
 STAGE=/tmp/${PKG_NAME}-deb-stage
 rm -rf \"\${STAGE}\"

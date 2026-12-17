@@ -50,11 +50,11 @@ CardputerZERO 用の、ボートレースの 3連単の予想アプリです。�
 
 ## ビルドと導入
 
-aarch64 の Linux 向けに、Docker でビルドします。
+aarch64 の Linux 向けに、Docker でビルドします。版やモデルを替えたときは、設定画面の「版・モデル・検証結果」(`model/about.json`)も更新します(試験 `about_info_matches_the_build` が確かめます)。
 
 ```sh
 docker run --rm --platform linux/arm64 -v "$PWD:/w" -w /w \
-  -e CARGO_TARGET_DIR=/w/target-arm64 rust:1-bookworm cargo build --release
+  -e CARGO_TARGET_DIR=/w/target-arm64 rust:1-bookworm sh -c 'cargo test --release about_info && cargo build --release'
 ```
 
 ssh で入れる場合(端末側で sudo が要ります):

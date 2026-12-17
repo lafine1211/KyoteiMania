@@ -16,6 +16,7 @@ mod ui;
 
 use data::{Race, Racer};
 use model::{Params, Prediction};
+use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -979,6 +980,7 @@ enum Screen {
     Sim,
     Help,
     Settings,
+    About,
     Macro,
     MacroLoad,
     MacroShare,
@@ -1024,6 +1026,7 @@ struct App {
     upcoming: bool, // by_time のとき true: 今の時刻以降のレースだけ
     only_b1: bool,  // by_time のとき true: 黄色の★のレースだけ(全日)
     settings_sel: usize, // 設定の画面で選んでいる項目
+    about_page: usize,
     mac: macros::Macro,      // 画面で組んでいるマクロ
     mac_stem: Option<String>, // SD に保存した・読み込んだときのファイル名
     mac_on: bool,            // マクロを使っている(絞り込み・印・通知・集計が働く)
@@ -1364,6 +1367,10 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
         draw_settings(fb, t, app);
         return;
     }
+    if app.screen == Screen::About {
+        draw_about(fb, t, app);
+        return;
+    }
     if matches!(app.screen, Screen::Macro | Screen::MacroLoad | Screen::MacroShare) {
         draw_macro(fb, t, app, store, perms, &ymd);
         return;
@@ -1595,7 +1602,7 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                 draw_detail(fb, t, app, &ymd, it, res, sod, pr, perms, venue_name(it.race.venue), dp, &page_scr);
             }
         }
-        Screen::Help | Screen::Settings | Screen::Macro | Screen::MacroLoad | Screen::MacroShare | Screen::Before | Screen::Sim => {}
+        Screen::Help | Screen::Settings | Screen::About | Screen::Macro | Screen::MacroLoad | Screen::MacroShare | Screen::Before | Screen::Sim => {}
     }
     draw_banner(fb, t, app);
 }
@@ -2353,13 +2360,78 @@ fn draw_detail(fb: &mut Fb, t: &Text, app: &App, ymd: &str, it: &Item, res: Opti
     footer(fb, t, "B本線/ボックス E展開 I直前情報 S締切通知 Z←C→前後 Esc戻る H説明");
 }
 
+/// 版・モデル・検証結果の画面のページ数。
+const ABOUT_PAGES: usize = 2;
+
+/// 版・モデル・検証結果の情報(`model/about.json`)。版やモデルを替えたら、ここも更新する(試験 `about_info_matches_the_build` が確かめる)。
+#[derive(Deserialize)]
+struct About {
+    /// 版の 3 つは、画面ではなく試験(いまのビルドと合っているか)で使う。
+    #[allow(dead_code)]
+    app_version: String,
+    #[allow(dead_code)]
+    pre_version: String,
+    #[allow(dead_code)]
+    direct_version: String,
+    check_period: String,
+    check_races: u32,
+    line_hit_roi: HashMap<String, [f64; 2]>,
+    pick_roi: HashMap<String, u32>,
+}
+
+fn about() -> &'static About {
+    static A: std::sync::OnceLock<About> = std::sync::OnceLock::new();
+    A.get_or_init(|| serde_json::from_str(include_str!("../model/about.json")).expect("about.json"))
+}
+
+/// 版・モデル・検証結果の文(1 度だけ作る)。★ごとの数字は、モデルのファイルの検証年の表から出す。
+fn about_pages() -> &'static Vec<Vec<String>> {
+    static P: std::sync::OnceLock<Vec<Vec<String>>> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        let a = about();
+        let pre = model::params();
+        let direct = model::params_direct();
+        let p1 = vec![
+            format!("KyoteiMania 版 {}", env!("CARGO_PKG_VERSION")),
+            "前日の予想のモデル".to_string(),
+            format!("  {}", pre.version),
+            "直前の予想のモデル".to_string(),
+            format!("  {}", direct.version),
+            "検証: 学習に使っていない1年".to_string(),
+            format!("  {}({}レース)", a.check_period, a.check_races),
+        ];
+        let star = |p: &Params, k: &str| p.stars.get("check").and_then(|m| m.get(k)).map(|s| format!("{:.0}/{:.0}", s.line_hit * 100.0, s.line_roi * 100.0)).unwrap_or_default();
+        let row = |p: &Params| (1..=5).map(|k| star(p, &k.to_string())).collect::<Vec<_>>().join(" ");
+        let lr = |k: &str| a.line_hit_roi.get(k).map(|v| format!("{:.0}/{:.0}", v[0], v[1])).unwrap_or_default();
+        let pr = |k: &str| a.pick_roi.get(k).copied().unwrap_or(0);
+        let p2 = vec![
+            "検証結果(的中% / 回収率%)".to_string(),
+            format!("本線 前日 {}  直前 {}", lr("pre"), lr("direct")),
+            "★1〜5 の本線(的中/回収)".to_string(),
+            format!("前日 {}", row(&pre)),
+            format!("直前 {}", row(direct)),
+            format!("厳選の回収率 前日{}% 直前{}%", pr("pre"), pr("direct")),
+            "どの買い方も、回収率は100%に届きません。".to_string(),
+        ];
+        vec![p1, p2]
+    })
+}
+
+fn draw_about(fb: &mut Fb, t: &Text, app: &App) {
+    header(fb, t, app, &format!("版・モデル・検証結果 {}/{}", app.about_page + 1, ABOUT_PAGES));
+    for (i, l) in about_pages()[app.about_page.min(ABOUT_PAGES - 1)].iter().enumerate() {
+        t.draw(fb, 6.0, 20.0 + i as f32 * 17.0, l, 12.0, if l.starts_with("  ") { HI } else { FG });
+    }
+    footer(fb, t, "Z←C→ ページ  Esc戻る");
+}
+
 fn draw_settings(fb: &mut Fb, t: &Text, app: &App) {
     header(fb, t, app, "設定");
     let cache = CACHE_SD.load(Ordering::SeqCst);
     let wifi = WIFI_RESET.load(Ordering::SeqCst);
     let sleep = SLEEP_SECS.load(Ordering::SeqCst);
     let onoff = |b: bool| if b { "する".to_string() } else { "しない".to_string() };
-    let rows = [("キャッシュをSDに残す", onoff(cache)), ("通信が続けて失敗したらWi-Fiをつなぎ直す", onoff(wifi)), ("画面を暗くするまで", sleep_label(sleep))];
+    let rows = [("キャッシュをSDに残す", onoff(cache)), ("通信が続けて失敗したらWi-Fiをつなぎ直す", onoff(wifi)), ("画面を暗くするまで", sleep_label(sleep)), ("版・モデル・検証結果", "Enter".to_string())];
     for (i, (name, val)) in rows.iter().enumerate() {
         let y = 18 + i as i32 * 17;
         if i == app.settings_sel {
@@ -2374,6 +2446,7 @@ fn draw_settings(fb: &mut Fb, t: &Text, app: &App) {
         format!("キーを{sleep}秒押さないと、画面を暗くします。")
     };
     let lines: [&str; 5] = match (app.settings_sel, cache, wifi) {
+        (3, _, _) => ["アプリの版、予想のモデルの版、", "学習に使っていない1年の検証結果を", "見られます。", "Enter で開き、Z←C→ でページを替えます。", ""],
         (2, _, _) => [
             sleep_text.as_str(),
             "Z←C→ で 15秒・30秒・60秒・90秒・120秒・",
@@ -2948,7 +3021,7 @@ fn main() {
         by_time: false,
         upcoming: false,
         only_b1: false,
-        settings_sel: 0,
+        settings_sel: 0, about_page: 0,
         mac: macros::Macro::default(),
         mac_stem: None,
         mac_on: false,
@@ -3110,7 +3183,14 @@ fn main() {
                 (Screen::Help, KEY_RIGHT | KEY_C) => app.help_page = (app.help_page + 1).min(HELP_PAGES - 1),
                 (Screen::Settings, KEY_ESC | KEY_BACKSPACE | KEY_P) => app.screen = app.back,
                 (Screen::Settings, KEY_UP | KEY_F) => app.settings_sel = app.settings_sel.saturating_sub(1),
-                (Screen::Settings, KEY_DOWN | KEY_X) => app.settings_sel = (app.settings_sel + 1).min(2),
+                (Screen::Settings, KEY_DOWN | KEY_X) => app.settings_sel = (app.settings_sel + 1).min(3),
+                (Screen::Settings, KEY_ENTER | KEY_RIGHT | KEY_C) if app.settings_sel == 3 => {
+                    app.about_page = 0;
+                    app.screen = Screen::About;
+                }
+                (Screen::About, KEY_ESC | KEY_BACKSPACE) => app.screen = Screen::Settings,
+                (Screen::About, KEY_LEFT | KEY_Z) => app.about_page = app.about_page.saturating_sub(1),
+                (Screen::About, KEY_RIGHT | KEY_C | KEY_ENTER) => app.about_page = (app.about_page + 1).min(ABOUT_PAGES - 1),
                 (Screen::Settings, KEY_ENTER | KEY_LEFT | KEY_RIGHT | KEY_Z | KEY_C) if app.settings_sel == 2 => {
                     let dir = if matches!(k, KEY_LEFT | KEY_Z) { -1 } else { 1 };
                     SLEEP_SECS.store(next_sleep(SLEEP_SECS.load(Ordering::SeqCst), dir), Ordering::SeqCst);
@@ -3755,6 +3835,22 @@ mod scratched_before_tests {
 }
 
 #[cfg(test)]
+mod about_info_tests {
+    use super::*;
+
+    /// 設定画面の「版・モデル・検証結果」(`model/about.json`)が、いまのビルドと合っているか。
+    /// 版やモデルを替えたら、about.json の版と、検証結果の数字(README の検証結果と同じ)を更新する。
+    #[test]
+    fn about_info_matches_the_build() {
+        let a = about();
+        assert_eq!(a.app_version, env!("CARGO_PKG_VERSION"), "アプリの版を替えたら、model/about.json も更新する");
+        assert_eq!(a.pre_version, model::params().version, "前日の予想のモデルを替えたら、model/about.json の版と検証結果を更新する");
+        assert_eq!(a.direct_version, model::params_direct().version, "直前の予想のモデルを替えたら、model/about.json の版と検証結果を更新する");
+        assert!(about_pages().iter().all(|p| p.iter().all(|l| !l.is_empty())));
+    }
+}
+
+#[cfg(test)]
 mod day_tests {
     use super::*;
 
@@ -3841,7 +3937,7 @@ mod day_tests {
         let mut app = App {
             screen: Screen::Venues, back: Screen::Venues, day_ofs: 0, venue_sel: 3, race_sel: 2, scroll: 1, show_box: false,
             marks: HashSet::new(), alerted: HashSet::new(), auto_try: HashMap::new(), jump_to: None, auto_hour: std::collections::VecDeque::new(), banner: None, before_race: None, sim: None, before_goto_sim: false, sim_refetch: None, muted: false, vol: 1, status: Status::default(), help_page: 0,
-            scratched: HashMap::new(), by_time: false, upcoming: false, only_b1: false, settings_sel: 0,
+            scratched: HashMap::new(), by_time: false, upcoming: false, only_b1: false, settings_sel: 0, about_page: 0,
             mac: macros::Macro::default(), mac_stem: None, mac_on: false, mac_sel: 0, mac_part: 0, mac_scroll: 0, only_mac: false,
             input: None, name_in: None, anthy: None, load_names: vec![], load_sel: 0, del_armed: None,
         };
@@ -3922,7 +4018,7 @@ mod preview {
         let mut app = App {
             screen: Screen::Macro, back: Screen::Venues, day_ofs: -1, venue_sel: 0, race_sel: 0, scroll: 0, show_box: false,
             marks: HashSet::new(), alerted: HashSet::new(), auto_try: HashMap::new(), jump_to: None, auto_hour: std::collections::VecDeque::new(), banner: None, before_race: None, sim: None, before_goto_sim: false, sim_refetch: None, muted: false, vol: 1, status: Status::default(), help_page: 7 - 1,
-            scratched: HashMap::new(), by_time: false, upcoming: false, only_b1: false, settings_sel: 0,
+            scratched: HashMap::new(), by_time: false, upcoming: false, only_b1: false, settings_sel: 0, about_page: 0,
             mac: macros::Macro { name: "A1in1".into(), conds: vec![
                 macros::Cond { field: macros::Field::Star, op: macros::Op::Ge, value: 3.0, or: false, open: 0, close: 0 },
                 macros::Cond { field: macros::Field::BoatGrade(0), op: macros::Op::Eq, value: 0.0, or: false, open: 1, close: 0 },
