@@ -624,15 +624,11 @@ pub fn win_without(o: &Output, j: usize) -> Vec<(usize, f64)> {
     v
 }
 
-/// 一致で評価した最終予想の 6 点: モデルの 4 艇の中の 24 通りから、モデルの確率と展開の確率の幾何平均が大きい 6 点。
-/// (どちらかが低いと下がる = 両方が高い買い目が上に来る)。戻りは (3連単の番号の並び、モデルの確率、展開の確率)。
-pub fn final_six(four: &[usize], model_p: &[f64], sim_p: &[f64]) -> Vec<(usize, f64, f64)> {
-    let mut v: Vec<(usize, f64, f64)> = Vec::new();
-    for (i, c) in perms().iter().enumerate() {
-        if c.iter().all(|j| four.contains(j)) {
-            v.push((i, model_p[i], sim_p[i]));
-        }
-    }
+/// 一致で評価した最終予想の 6 点: 120 通り全体から、モデルの確率と展開の確率の幾何平均が大きい 6 点。
+/// (どちらかが低いと下がる = 両方が高い買い目が上に来る。欠場の艇を含む買い目は、モデルの確率が 0 なので入らない)。
+/// 戻りは (3連単の番号の並び、モデルの確率、展開の確率)。
+pub fn final_six(model_p: &[f64], sim_p: &[f64]) -> Vec<(usize, f64, f64)> {
+    let mut v: Vec<(usize, f64, f64)> = (0..120).map(|i| (i, model_p[i], sim_p[i])).collect();
     v.sort_by(|a, b| (b.1 * b.2).sqrt().partial_cmp(&(a.1 * a.2).sqrt()).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
     v.truncate(6);
     v
@@ -821,15 +817,13 @@ mod tests {
         let o = simulate(&even());
         let sum: f64 = o.tri.iter().sum();
         assert!((sum - 1.0).abs() < 1e-9);
-        let four = [0usize, 1, 2, 3];
-        let six = final_six(&four, &o.tri, &o.tri);
+        let six = final_six(&o.tri, &o.tri);
         assert_eq!(six.len(), 6);
-        assert!(six.iter().all(|(i, _, _)| perms()[*i].iter().all(|j| four.contains(j))));
         // モデルが 0 の買い目は、展開が高くても上に来ない
         let mut m = o.tri.clone();
-        let top = final_six(&four, &o.tri, &o.tri)[0].0;
+        let top = final_six(&o.tri, &o.tri)[0].0;
         m[top] = 0.0;
-        assert!(final_six(&four, &m, &o.tri).iter().all(|x| x.0 != top));
+        assert!(final_six(&m, &o.tri).iter().all(|x| x.0 != top));
     }
 
     #[test]

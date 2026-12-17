@@ -1928,13 +1928,13 @@ fn draw_piece(fb: &mut Fb, t: &Text, cx: f32, cy: f32, ang: f32, len: f32, wid: 
     t.draw(fb, cx - w / 2.0 - 1.0, cy - 7.0, &n, 10.0, fg);
 }
 
-/// 一致で評価した最終予想の 6 点。モデルの 4 艇の中から、モデルの確率と展開の確率がどちらも高い買い目を選ぶ。
+/// 一致で評価した最終予想の 6 点。120 通り全体から、モデルの確率と展開の確率がどちらも高い買い目を選ぶ。
 fn draw_final_six(fb: &mut Fb, t: &Text, pred: Option<&model::Prediction>, o: &sim::Output) -> (usize, u8, bool) {
     let Some(p) = pred else {
         t.draw(fb, 8.0, 60.0, "このレースは番組表を読めなかったため予想がありません", 12.0, FG);
         return (0, 0, false);
     };
-    let six = sim::final_six(&p.four, &p.p, &o.tri);
+    let six = sim::final_six(&p.p, &o.tri);
     t.draw(fb, 70.0, 30.0, "モデル", 10.0, DIM);
     t.draw(fb, 128.0, 30.0, "展開", 10.0, DIM);
     t.draw(fb, 186.0, 30.0, "一致率", 10.0, DIM);
@@ -2003,8 +2003,8 @@ fn draw_risk(fb: &mut Fb, t: &Text, inp: &sim::Input, o: &sim::Output) {
     }
 }
 
-/// 総合評価の★ごとの、過去 1 年の的中率(%)。検証: 54,467 レース、モデルの 4 艇の中から選んだ 6 点。
-const FINAL_STAR_HIT: [u32; 5] = [26, 35, 43, 50, 58];
+/// 総合評価の★ごとの、過去 1 年の的中率(%)。検証: 54,467 レース、120 通り全体から選んだ 6 点。
+const FINAL_STAR_HIT: [u32; 5] = [25, 36, 43, 50, 59];
 
 /// 展開シミュレータの下の 1 行と、キーの案内。
 fn sim_bottom(fb: &mut Fb, t: &Text, sess: &sim::Session, o: &sim::Output, moving: bool, final6: Option<(usize, u8, bool)>, mode: &str) {
@@ -2033,7 +2033,7 @@ fn sim_bottom(fb: &mut Fb, t: &Text, sess: &sim::Session, o: &sim::Output, movin
     t.draw(fb, 2.0, if sess.stage == 4 { 131.0 } else { 135.0 }, &line, 11.0, FG);
     if sess.stage == 4 {
         let (n, _, yellow) = final6.unwrap_or((0, 0, false));
-        let note = if yellow { "黄色★: 過去1年の6点は的中33%・回収85%(検証中)".to_string() } else { format!("本線と同じ{n}点(4艇の中から選ぶ)。回収率は本線と同程度") };
+        let note = if yellow { "黄色★: 過去1年の6点は的中33%・回収81%(検証中)".to_string() } else { format!("本線と同じ{n}点。回収率は本線と同程度") };
         t.draw(fb, 2.0, 142.0, &note, 11.0, if yellow { HI } else { DIM });
     }
     if let Some(ty) = &sess.typing {
