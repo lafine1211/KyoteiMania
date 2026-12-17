@@ -1897,8 +1897,10 @@ fn draw_sim(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
             fb.rect(GOAL_X, yy, 3, 4, if (yy - top) / 4 % 2 == 0 { INK } else { WATER });
         }
     }
-    // 1着の艇の先端が、ゴールの線に届く位置に置く(艇の先端は、左端から 19 ほど右)
-    let rank_x = |r: f64| -> f32 { GOAL_X as f32 - 19.0 - (r as f32 - 1.0) * 42.0 };
+    // 艇の先端は、左端から 19 ほど右
+    // 平均順位がいちばん良い艇(いる艇のうち)を、線に届く位置にして、ほかの艇は順位の差ぶん左に置く
+    let best = (0..6).filter(|&i| !inp.absent[i]).map(|i| o.rank[2][i]).fold(f64::MAX, f64::min).min(6.0);
+    let rank_x = |r: f64| -> f32 { GOAL_X as f32 - 19.0 - (r as f32 - best as f32) * 42.0 };
     let x_at = |stage: usize, i: usize| -> f32 {
         if stage == 0 {
             (line_x - 340.0 * o.st[i] as f32).clamp(16.0, 300.0) - 7.0
