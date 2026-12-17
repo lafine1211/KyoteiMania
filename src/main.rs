@@ -2118,7 +2118,7 @@ fn draw_risk(fb: &mut Fb, t: &Text, inp: &sim::Input, o: &sim::Output) {
     }
 }
 
-/// 厳選: 確率(補正後)が 12% 以上の買い目を、確率の高い順に最大 3 点と、過去 1 年の回収率で出す。なければ「厳選なし」。
+/// 厳選: 確率(補正後)が 12% 以上の買い目を、確率の高い順に最大 SELECT_MAX 点(2 点)と、過去 1 年の回収率で出す。なければ「厳選なし」。
 fn draw_picks(fb: &mut Fb, t: &Text, x: f32, y: f32, p: &model::Prediction, perms: &[[usize; 3]], direct: bool) {
     let mut sel: Vec<(usize, f64)> = (0..120).filter(|&i| p.p[i] >= SELECT_TH).map(|i| (i, p.p[i])).collect();
     sel.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -2130,7 +2130,7 @@ fn draw_picks(fb: &mut Fb, t: &Text, x: f32, y: f32, p: &model::Prediction, perm
     let roi = if direct { SELECT_ROI_DIRECT } else { SELECT_ROI_PRE };
     let avail = fb.w as f32 - x - 4.0;
     let mut text = String::new();
-    for n in (1..=sel.len().min(3)).rev() {
+    for n in (1..=sel.len().min(SELECT_MAX)).rev() {
         let list: Vec<String> = sel.iter().take(n).map(|&(i, v)| format!("{} {:.0}%", combo_text(perms, i), v * 100.0)).collect();
         let base = format!("厳選 {}", list.join(" "));
         let with_roi = format!("{base} 回収約{roi}%");
@@ -2145,12 +2145,12 @@ fn draw_picks(fb: &mut Fb, t: &Text, x: f32, y: f32, p: &model::Prediction, perm
     t.draw(fb, x, y, &text, 10.0, HI);
 }
 
-/// 厳選の買い目か(確率が 12% 以上で、確率の高い順に 3 番目までの買い目)。
+/// 厳選の買い目か(確率が 12% 以上で、確率の高い順に SELECT_MAX 番目までの買い目)。
 fn is_pick(p: &model::Prediction, i: usize) -> bool {
     if p.p[i] < SELECT_TH {
         return false;
     }
-    (0..120).filter(|&j| p.p[j] > p.p[i] || (p.p[j] == p.p[i] && j < i)).count() < 3
+    (0..120).filter(|&j| p.p[j] > p.p[i] || (p.p[j] == p.p[i] && j < i)).count() < SELECT_MAX
 }
 
 /// RGB565 の色を 50% の明るさにする。
@@ -2161,6 +2161,8 @@ fn half_bright(c: u16) -> u16 {
 
 /// 厳選: 買い目の確率(補正後)がこれ以上の買い目。過去 1 年の回収率は、前日の予想で約 86%(全レースの約 25%)、直前版で約 SELECT_ROI_DIRECT%。
 const SELECT_TH: f64 = 0.12;
+/// 厳選に出す点数の上限。3 番目の買い目は、過去 1 年で的中が予測より低く、回収率が約 71% だったため出さない。
+const SELECT_MAX: usize = 2;
 const SELECT_ROI_PRE: u32 = 86;
 const SELECT_ROI_DIRECT: u32 = 88;
 
@@ -3657,8 +3659,8 @@ mod pick_dim_tests {
         v[8] = 0.05;
         let mut p = model::Prediction::default();
         p.p = v;
-        assert!(is_pick(&p, 5) && is_pick(&p, 9) && is_pick(&p, 3));
-        assert!(!is_pick(&p, 7), "4 番目は厳選に入らない");
+        assert!(is_pick(&p, 5) && is_pick(&p, 9));
+        assert!(!is_pick(&p, 3), "3 番目は厳選に入らない");
         assert!(!is_pick(&p, 8), "12% 未満は厳選に入らない");
     }
 }
