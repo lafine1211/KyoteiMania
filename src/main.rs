@@ -1132,11 +1132,6 @@ fn draw_guide_footer(fb: &mut Fb, t: &Text, app: &App, its: &[&Item], kind: Guid
 const VOLUMES: [f32; 3] = [0.3, 0.6, 1.0];
 
 
-/// 一覧に出す★: 直前の予想が出ているレースは、詳細の画面と同じ直前の予想の★。それ以外は前日の予想の★。
-fn shown_star(it: &Item) -> Option<u8> {
-    it.late.as_ref().and_then(|l| l.pred.as_ref()).or(it.pred.as_ref()).map(|p| p.star)
-}
-
 fn deadline_sec(r: &Race) -> Option<i64> {
     let (h, m) = r.deadline.split_once(':')?;
     Some(h.parse::<i64>().ok()? * 3600 + m.parse::<i64>().ok()? * 60)
@@ -1370,7 +1365,7 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                 }
                 let its: Vec<&Item> = day.items.iter().filter(|it| it.race.venue == *v).collect();
                 let next = its.iter().find(|it| app.day_ofs != 0 || deadline_sec(&it.race).map(|d| d - sod > -60).unwrap_or(false));
-                let n5 = its.iter().filter(|it| shown_star(it) == Some(5)).count();
+                let n5 = its.iter().filter(|it| it.pred.as_ref().map(|p| p.star == 5).unwrap_or(false)).count();
                 let yf = y as f32;
                 t.draw(fb, 4.0, yf, data::VENUES[(*v as usize).saturating_sub(1).min(23)], 13.0, FG);
                 let vt = day.results.as_ref().map(|_| tally(day, perms, Some(*v)));
@@ -1457,7 +1452,7 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                     }
                     match &it.pred {
                         Some(p) => {
-                            t.draw(fb, x_star, yf, &stars(shown_star(it).unwrap_or(p.star)), 12.0, if p.b1 { HI } else { STAR });
+                            t.draw(fb, x_star, yf, &stars(p.star), 12.0, if p.b1 { HI } else { STAR });
                             for (k, &b) in p.four.iter().enumerate() {
                                 boat_badge(fb, t, x_boat as i32 + k as i32 * 16, y + 2, b as u32 + 1, 13);
                             }
