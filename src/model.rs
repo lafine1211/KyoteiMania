@@ -4,6 +4,8 @@ use serde::Deserialize;
 use std::collections::HashMap;
 
 pub const NF: usize = 85;
+/// 展示のあとに分かる特徴の数(展示タイム、風と波、進入)。直前版の重みは、NF + NX 個を使う。
+pub const NX: usize = 16;
 const LANE_W: [f64; 6] = [0.55, 0.14, 0.12, 0.11, 0.05, 0.02];
 const LANE_P2: [f64; 6] = [0.72, 0.38, 0.33, 0.30, 0.17, 0.10];
 
@@ -127,6 +129,40 @@ pub fn band_from_means(means: &[f64]) -> Option<Band> {
 
 pub fn params() -> Params {
     serde_json::from_str(include_str!("../model/params.json")).expect("params.json")
+}
+
+/// 直前版の重み(前日までの NF 個に、展示のあとに分かる NX 個を足したもの)。展示タイムがそろった直前情報があるときに使う。
+pub fn params_direct() -> &'static Params {
+    static P: std::sync::OnceLock<Params> = std::sync::OnceLock::new();
+    P.get_or_init(|| serde_json::from_str(include_str!("../model/params-direct.json")).expect("params-direct.json"))
+}
+
+/// 展示のあとに分かる特徴(艇ごとに NX 個): 展示タイムの速さ d=(6 艇の平均-自分)×10 と、1号艇だけの d、風÷5 を艇番ごとの列に、波(cm)÷10 を艇番ごとの列に、
+/// 進入の動き(コース-枠、変わったか)。展示タイムが 6 艇ぶんそろわない(5 秒未満か 8.5 秒以上を含む)ときは d=0。重みの学習(make_direct.py)と同じ作り方。
+pub fn direct_extra(et: &[Option<f64>; 6], wind: Option<f64>, wave: Option<f64>, course: &[usize; 6]) -> [[f64; NX]; 6] {
+    let ets: Vec<f64> = et.iter().flatten().copied().collect();
+    let ok = ets.len() == 6 && ets.iter().all(|&e| e > 5.0 && e < 8.5);
+    let mean = if ok { ets.iter().sum::<f64>() / 6.0 } else { 0.0 };
+    let (wind, wave) = (wind.unwrap_or(0.0), wave.unwrap_or(0.0));
+    let mut out = [[0.0; NX]; 6];
+    for j in 0..6 {
+        let d = if ok { (mean - et[j].unwrap_or(mean)) * 10.0 } else { 0.0 };
+        out[j][0] = d;
+        out[j][1] = if j == 0 { d } else { 0.0 };
+        out[j][2 + j] = wind / 5.0;
+        out[j][8 + j] = wave / 10.0;
+        let c = course[j] as f64;
+        out[j][14] = c - (j as f64 + 1.0);
+        out[j][15] = if course[j] != j + 1 { 1.0 } else { 0.0 };
+    }
+    out
+}
+
+/// 直前版の予想: 前日までの特徴 `x` に、展示のあとの特徴 `ex` を足して、直前版の重みで出す。黄色の★の判定は、前日の予想のものを使う(呼ぶ側で写す)。
+pub fn predict_direct(perms: &[[usize; 3]], x: &[[f64; NF]; 6], ex: &[[f64; NX]; 6]) -> Prediction {
+    let pr = params_direct();
+    let p = trifecta_with(pr, perms, NF + NX, &|j, k| if k < NF { x[j][k] } else { ex[j][k - NF] });
+    select(pr, perms, p, &[])
 }
 
 /// The earlier weights (71 features), kept for the yellow star: a race is yellow only when both sets of weights
@@ -339,12 +375,18 @@ pub fn predict(pr: &Params, perms: &[[usize; 3]], x: &[[f64; NF]; 6], x_b1: Opti
 
 /// The 120 trifecta probabilities. The weights use the first `pr.mu.len()` features.
 fn trifecta(pr: &Params, perms: &[[usize; 3]], x: &[[f64; NF]; 6]) -> Vec<f64> {
-    let nf = pr.mu.len().min(NF);
+    trifecta_with(pr, perms, NF, &|j, k| x[j][k])
+}
+
+/// 特徴を取り出す関数 `get(艇, 特徴の番号)` から、3連単 120 通りの確率を出す(重みの特徴の数と `nf` の小さいほうを使う)。
+#[allow(clippy::needless_range_loop)]
+fn trifecta_with(pr: &Params, perms: &[[usize; 3]], nf: usize, get: &dyn Fn(usize, usize) -> f64) -> Vec<f64> {
+    let nf = pr.mu.len().min(nf);
     let mut e = [[0.0f64; 6]; 3];
     for (s, es) in e.iter_mut().enumerate() {
         let mut u = [0.0; 6];
         for j in 0..6 {
-            u[j] = (0..nf).map(|k| (x[j][k] - pr.mu[k]) / pr.sd[k] * pr.w[s][k]).sum();
+            u[j] = (0..nf).map(|k| (get(j, k) - pr.mu[k]) / pr.sd[k] * pr.w[s][k]).sum();
         }
         let m = u.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         for (ej, uj) in es.iter_mut().zip(u) {
@@ -615,5 +657,27 @@ mod calibration_tests {
         let pr = params();
         assert_eq!(pr.ratio.len(), 120);
         assert!(pr.ratio.iter().all(|&r| r > 0.0 && r < 10.0));
+    }
+
+    #[test]
+    fn direct_features_are_built_as_in_the_training() {
+        let et = [Some(6.70), Some(6.80), Some(6.80), Some(6.80), Some(6.80), Some(6.90)];
+        let ex = direct_extra(&et, Some(4.0), Some(5.0), &[2, 1, 3, 4, 5, 6]);
+        // 展示タイム: 平均 6.80 より 0.1 秒速い 1号艇は d = +1.0、遅い 6号艇は d = -1.0。1号艇だけの d の列は、1号艇にだけ入る
+        assert!((ex[0][0] - 1.0).abs() < 1e-9 && (ex[0][1] - 1.0).abs() < 1e-9);
+        assert!((ex[5][0] + 1.0).abs() < 1e-9 && ex[5][1] == 0.0);
+        // 風÷5 と 波÷10 は、艇番ごとの列に入る
+        assert!((ex[0][2] - 0.8).abs() < 1e-9 && ex[0][3] == 0.0 && (ex[0][8] - 0.5).abs() < 1e-9);
+        assert!((ex[5][7] - 0.8).abs() < 1e-9 && (ex[5][13] - 0.5).abs() < 1e-9);
+        // 進入: 1号艇が 2コース、2号艇が 1コースなら、動きは +1 と -1
+        assert_eq!((ex[0][14], ex[0][15]), (1.0, 1.0));
+        assert_eq!((ex[1][14], ex[1][15]), (-1.0, 1.0));
+        assert_eq!((ex[2][14], ex[2][15]), (0.0, 0.0));
+        // 展示タイムが 1 艇でも欠けたら、d は 0(風・波・進入だけ)
+        let mut miss = et;
+        miss[3] = None;
+        let ex = direct_extra(&miss, Some(4.0), None, &[1, 2, 3, 4, 5, 6]);
+        assert!(ex.iter().all(|r| r[0] == 0.0 && r[1] == 0.0));
+        assert!((ex[0][2] - 0.8).abs() < 1e-9 && ex[0][8] == 0.0);
     }
 }
