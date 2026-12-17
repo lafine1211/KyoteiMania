@@ -42,7 +42,8 @@ pub struct Params {
     #[serde(default)]
     pub star_shift: HashMap<String, f64>,
     /// 厳選の有無による★の補正。厳選のないレースは★を 1 つ下げる。厳選のあるレースは、条件(場、レース番号、レースの種類)ごとに、厳選の過去 3 年の回収率が 88% を超えれば +1、超えなければ −1(買い目が少ない条件は 0)。
-    /// 合計が正なら★を 1 つ上げ、負なら 1 つ下げる(★5 と★1 はそのまま)。ただし、当たりにくい条件(star_shift)に当てはまるレースは、上げない。キー: ven、rno、typ。
+    /// 合計が正なら★を 1 つ上げ、負なら 1 つ下げる(★5 と★1 はそのまま)。ただし、当たりにくい条件(star_shift)に当てはまるレースは、上げない。
+    /// このあと、外れやすい条件(10R、準優勝戦、一般戦、欠場のあるレース)は、さらに 1 つ下げる。キー: ven、rno、typ。
     #[serde(default)]
     pub pick_vote: HashMap<String, HashMap<String, i32>>,
 }
@@ -81,7 +82,7 @@ pub fn race_type(name: &str) -> &'static str {
 impl Params {
     /// 当たりにくい条件(優勝戦、江戸川、戸田、波の高さ)に当てはまるぶん、本線の確率をずらして★をつけ直す。
     /// 確率や買い目、的中の目安(日の水準)は変えない。波は直前情報があるときだけ(wave が None なら見ない)。
-    pub fn restar(&self, p: &mut Prediction, race_name: &str, venue: u32, rno: u32, wave: Option<f64>) {
+    pub fn restar(&self, p: &mut Prediction, race_name: &str, venue: u32, rno: u32, wave: Option<f64>, scratched: bool) {
         let g = |k: &str| self.star_shift.get(k).copied().unwrap_or(0.0);
         let mut s = 0.0;
         if race_name.contains("優勝") && !race_name.contains('準') {
@@ -114,6 +115,11 @@ impl Params {
             } else if net < 0 {
                 p.star = p.star.saturating_sub(1).max(1);
             }
+        }
+        // 外れやすい条件(10R、準優勝戦、一般戦、欠場のあるレース)は、さらに★を 1 つ下げる(★1 はそのまま)。
+        // 欠場は、直前情報(結果のファイル)で分かるので、直前の予想だけに効く
+        if !self.pick_vote.is_empty() && (rno == 10 || matches!(race_type(race_name), "準優" | "一般") || scratched) {
+            p.star = p.star.saturating_sub(1).max(1);
         }
     }
 
@@ -774,20 +780,20 @@ mod restar_tests {
         let c = pr.cuts[1];
         // 境界のすぐ上: 優勝戦なら 1 つ下がる。準優勝戦と、条件のない場では下がらない
         let mut a = pred(c + 0.005, 3);
-        pr.restar(&mut a, "優勝戦", 5, 7, None);
+        pr.restar(&mut a, "優勝戦", 5, 7, None, false);
         assert_eq!(a.star, 2);
         let mut b = pred(c + 0.005, 3);
-        pr.restar(&mut b, "準優勝戦", 5, 7, None);
+        pr.restar(&mut b, "準優勝戦", 5, 7, None, false);
         assert_eq!(b.star, 3);
         // 波は直前情報があるときだけ
         let mut d = pred(c + 0.005, 3);
-        pr.restar(&mut d, "予選", 5, 7, None);
+        pr.restar(&mut d, "予選", 5, 7, None, false);
         assert_eq!(d.star, 3);
-        pr.restar(&mut d, "予選", 5, 7, Some(6.0));
+        pr.restar(&mut d, "予選", 5, 7, Some(6.0), false);
         assert_eq!(d.star, 2);
         // 境界から離れていれば変わらない
         let mut e = pred(c + 0.05, 3);
-        pr.restar(&mut e, "優勝戦", 5, 7, Some(12.0));
+        pr.restar(&mut e, "優勝戦", 5, 7, Some(12.0), false);
         assert_eq!(e.star, 3);
     }
 
@@ -798,7 +804,7 @@ mod restar_tests {
         pr.pick_vote = [
             ("ven".to_string(), [("24".to_string(), 1), ("4".to_string(), -1)].into_iter().collect()),
             ("rno".to_string(), [("7".to_string(), 1), ("4".to_string(), -1)].into_iter().collect()),
-            ("typ".to_string(), [("予選".to_string(), 1), ("一般".to_string(), -1)].into_iter().collect()),
+            ("typ".to_string(), [("予選".to_string(), 1), ("一般".to_string(), -1), ("特選".to_string(), -1)].into_iter().collect()),
         ]
         .into_iter()
         .collect();
@@ -810,36 +816,36 @@ mod restar_tests {
         };
         // 票の合計が正なら 1 つ上がる。★5 はそのまま
         let mut a = with_pick(3);
-        pr.restar(&mut a, "予選", 24, 7, None);
+        pr.restar(&mut a, "予選", 24, 7, None, false);
         assert_eq!(a.star, 4);
         let mut a = with_pick(5);
-        pr.restar(&mut a, "予選", 24, 7, None);
+        pr.restar(&mut a, "予選", 24, 7, None, false);
         assert_eq!(a.star, 5);
         // 負なら 1 つ下がる。★1 はそのまま
         let mut a = with_pick(3);
-        pr.restar(&mut a, "一般戦", 4, 4, None);
+        pr.restar(&mut a, "予選", 4, 4, None, false);
         assert_eq!(a.star, 2);
         let mut a = with_pick(1);
-        pr.restar(&mut a, "一般戦", 4, 4, None);
+        pr.restar(&mut a, "予選", 4, 4, None, false);
         assert_eq!(a.star, 1);
         // 合計が 0 なら変わらない(場が +1、種類が −1)
         let mut a = with_pick(3);
-        pr.restar(&mut a, "一般戦", 24, 1, None);
+        pr.restar(&mut a, "特選", 24, 1, None, false);
         assert_eq!(a.star, 3);
         // 厳選のないレースは、条件にかかわらず★が 1 つ下がる。★1 はそのまま
         let mut a = pred(0.3, 3);
         a.p = vec![0.01; 120];
-        pr.restar(&mut a, "予選", 24, 7, None);
+        pr.restar(&mut a, "予選", 24, 7, None, false);
         assert_eq!(a.star, 2);
         let mut a = pred(0.3, 1);
         a.p = vec![0.01; 120];
-        pr.restar(&mut a, "予選", 24, 7, None);
+        pr.restar(&mut a, "予選", 24, 7, None, false);
         assert_eq!(a.star, 1);
         // 票の表が空なら(検証に通らなかったとき)、厳選の有無でも変えない
         pr.pick_vote.clear();
         let mut a = pred(0.3, 3);
         a.p = vec![0.01; 120];
-        pr.restar(&mut a, "予選", 24, 7, None);
+        pr.restar(&mut a, "予選", 24, 7, None, false);
         assert_eq!(a.star, 3);
         assert_eq!(race_type("準優勝戦"), "準優");
         assert_eq!(race_type("優勝戦"), "優勝");
@@ -858,16 +864,16 @@ mod restar_tests {
         };
         // 江戸川(当たりにくい条件)は、票が +1 でも、★は上がらない(確率から付け直した★のまま。p_line 0.3 は★2)
         let mut a = with_pick(3);
-        pr.restar(&mut a, "予選", 3, 7, None);
+        pr.restar(&mut a, "予選", 3, 7, None, false);
         assert_eq!(a.star, 2);
         // 条件のない場は、票で上がる
         let mut a = with_pick(3);
-        pr.restar(&mut a, "予選", 24, 7, None);
+        pr.restar(&mut a, "予選", 24, 7, None, false);
         assert_eq!(a.star, 4);
         // 票が負なら、当たりにくい条件のレースでも下がる
         pr.pick_vote = [("ven".to_string(), [("3".to_string(), -1)].into_iter().collect())].into_iter().collect();
         let mut a = with_pick(3);
-        pr.restar(&mut a, "予選", 3, 7, None);
+        pr.restar(&mut a, "予選", 3, 7, None, false);
         assert_eq!(a.star, 1);
     }
 
@@ -889,7 +895,7 @@ mod restar_tests {
                 let mut a = pred(pl, base);
                 a.p = p;
                 let wave = v["wave"].as_f64();
-                pr.restar(&mut a, v["name"].as_str().unwrap(), v["ven"].as_u64().unwrap() as u32, v["rno"].as_u64().unwrap() as u32, wave);
+                pr.restar(&mut a, v["name"].as_str().unwrap(), v["ven"].as_u64().unwrap() as u32, v["rno"].as_u64().unwrap() as u32, wave, v["miss"].as_bool().unwrap_or(false));
                 n += 1;
                 if a.star as u64 != v["star"].as_u64().unwrap() {
                     bad += 1;
@@ -901,5 +907,39 @@ mod restar_tests {
             eprintln!("{file}: {n} レース、不一致 {bad}");
             assert_eq!(bad, 0, "{file}");
         }
+    }
+
+    #[test]
+    fn the_losing_conditions_take_one_more_star() {
+        let mut pr = params().clone();
+        pr.star_shift.clear();
+        pr.pick_vote = [("ven".to_string(), [("24".to_string(), 0)].into_iter().collect())].into_iter().collect();
+        let with_pick = |star: u8| {
+            let mut a = pred(0.3, star);
+            a.p = vec![0.01; 120];
+            a.p[0] = 0.2;
+            a
+        };
+        // 10R、準優勝戦、一般戦は、★が 1 つ下がる(★1 はそのまま)
+        for (name, rno) in [("予選", 10), ("準優勝戦", 7), ("一般戦", 7)] {
+            let mut a = with_pick(4);
+            pr.restar(&mut a, name, 24, rno, None, false);
+            assert_eq!(a.star, 3, "{name} {rno}R");
+        }
+        let mut a = with_pick(1);
+        pr.restar(&mut a, "一般戦", 24, 10, None, false);
+        assert_eq!(a.star, 1);
+        // 欠場のあるレースも下がる。ほかの条件がなければ、そのまま
+        let mut a = with_pick(4);
+        pr.restar(&mut a, "予選", 24, 7, None, true);
+        assert_eq!(a.star, 3);
+        let mut a = with_pick(4);
+        pr.restar(&mut a, "予選", 24, 7, None, false);
+        assert_eq!(a.star, 4);
+        // 票の表が空(検証に通らなかったとき)なら、下げない
+        pr.pick_vote.clear();
+        let mut a = with_pick(4);
+        pr.restar(&mut a, "予選", 24, 10, None, true);
+        assert_eq!(a.star, 4);
     }
 }
