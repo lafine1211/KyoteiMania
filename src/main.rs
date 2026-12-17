@@ -2745,7 +2745,7 @@ fn draw_macro(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, perms: &[[usi
     }
     for (i, l) in lines.iter().enumerate() {
         let col = if l.starts_with("かっこ") { HI } else if l.starts_with("過去") { DIM } else { FG };
-        t.draw(fb, 4.0, 106.0 + i as f32 * 14.0, l, 11.0, col);
+        t.draw(fb, 4.0, 105.0 + i as f32 * 13.0, l, 10.5, col);
     }
     if let Some(ni) = &app.name_in {
         draw_name_input(fb, t, ni);
