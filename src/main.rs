@@ -605,6 +605,7 @@ fn before_worker(store: Arc<Mutex<Store>>) {
             }
         }
         let mut st = store.lock().unwrap();
+        let e_key = key.clone();
         let e = st.before.entry(key).or_default();
         e.pending = false;
         e.seq += 1;
@@ -615,6 +616,7 @@ fn before_worker(store: Arc<Mutex<Store>>) {
             Ok(b) => {
                 // 展示の前に取ると、展示タイムが空。あとで再取得できるように、理由を残す
                 e.note = if b.complete() { None } else { Some("展示タイムがまだです。展示のあとに I で再取得できます".into()) };
+                save_before(&ymd, &b, &e_key);
                 e.info = Some(b);
                 e.at = Some(Instant::now());
             }
@@ -622,6 +624,47 @@ fn before_worker(store: Arc<Mutex<Store>>) {
         }
         apply_before_info(&mut st);
     }
+}
+
+/// 取れた直前情報を置く(アプリを入れ直したり、再起動したりしても、締切後のレースがマクロの一覧から消えないように)。
+/// 置くのは今日と昨日の分だけ(古い日のファイルは、書くときに消す)。
+fn before_dir() -> std::path::PathBuf {
+    cache_dir().join("before")
+}
+
+fn save_before(ymd: &str, info: &before::BeforeInfo, key: &str) {
+    let d = before_dir();
+    let _ = std::fs::create_dir_all(&d);
+    let keep_from = add_days(ymd, -1);
+    if let Ok(rd) = std::fs::read_dir(&d) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.len() >= 8 && n[..8].chars().all(|c| c.is_ascii_digit()) && n[..8] < *keep_from {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    if let Ok(j) = serde_json::to_vec(info) {
+        let _ = std::fs::write(d.join(format!("{key}.json")), j);
+    }
+}
+
+/// 置いてある今日の直前情報を読む(レースのキー → 直前情報)。
+fn load_before(ymd: &str) -> HashMap<String, BeforeState> {
+    let mut out = HashMap::new();
+    if let Ok(rd) = std::fs::read_dir(before_dir()) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            let Some(key) = n.strip_suffix(".json") else { continue };
+            if !key.starts_with(ymd) {
+                continue;
+            }
+            if let Some(info) = std::fs::read(e.path()).ok().and_then(|b| serde_json::from_slice::<before::BeforeInfo>(&b).ok()) {
+                out.insert(key.to_string(), BeforeState { info: Some(info), ..Default::default() });
+            }
+        }
+    }
+    out
 }
 
 /// 安定板を使うレース(直前情報にある)では、黄色の★をはずす。使わないと分かったら戻す。
@@ -2798,6 +2841,7 @@ fn main() {
     let perms = model::perms();
     let mut keys = Keys::open();
     let store = Arc::new(Mutex::new(Store::default()));
+    store.lock().unwrap().before = load_before(&jst_now().0);
     let refresh = Arc::new(AtomicBool::new(false));
     {
         let (s, r) = (store.clone(), refresh.clone());

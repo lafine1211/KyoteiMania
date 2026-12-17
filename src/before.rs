@@ -4,13 +4,13 @@
 //! (サイトポリシーは、大量のアクセスなど、運営に支障を与える行為を禁じている)。公式のページは、同梱も再配布もしない。
 //! 読み取るのは、艇ごとの 体重・調整重量・展示タイム・チルト・プロペラ・部品交換と、スタート展示(コースの並びと ST)、水面気象。
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BoatInfo {
     /// 枠(艇番)1〜6。
     pub frame: u8,
@@ -23,7 +23,7 @@ pub struct BoatInfo {
     pub parts: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StartExh {
     pub boat: u8,
     /// 展示で並んだコース(上から 1、2、…)。
@@ -34,7 +34,7 @@ pub struct StartExh {
     pub flag: Option<char>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Weather {
     pub as_of_race: Option<u32>,
     pub weather: Option<String>,
@@ -47,7 +47,7 @@ pub struct Weather {
     pub stabilizer: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BeforeInfo {
     pub boats: Vec<BoatInfo>,
     pub start_exh: Vec<StartExh>,
@@ -328,6 +328,13 @@ mod tests {
 </div></div>"#;
         }
         h
+    }
+
+    #[test]
+    fn a_saved_before_info_reads_back_the_same() {
+        let b = parse(&page(true, true)).unwrap();
+        let back: BeforeInfo = serde_json::from_slice(&serde_json::to_vec(&b).unwrap()).unwrap();
+        assert_eq!(back, b);
     }
 
     #[test]
