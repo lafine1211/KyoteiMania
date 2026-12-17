@@ -1468,8 +1468,8 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                 }
                 _ => {
                     let all: Vec<&Item> = day.items.iter().collect();
-                    let plain = "F↑X↓ Enter選択 Tab時間順 Z←C→日付 T今日 A明日";
-                    draw_guide_footer(fb, t, app, &all, GuideKind::All, day.day_ref, "Enter Tab Z←C→ T A", plain);
+                    let plain = "F↑X↓ Enter選択 Tab時間順 N アプリ Z←C→日付 T今日 A明日";
+                    draw_guide_footer(fb, t, app, &all, GuideKind::All, day.day_ref, "Enter Tab N Z←C→ T A", plain);
                 }
             }
         }
@@ -1577,11 +1577,11 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                         GuideKind::All
                     };
                     let plain = if app.by_time {
-                        "F↑X↓ Enter詳細 Tab切替 S締切 G マクロ Z←C→日付 T今日"
+                        "F↑X↓ Enter詳細 Tab切替 S締切 G マクロ N アプリ Z←C→日付 T今日"
                     } else {
-                        "F↑X↓ Enter詳細 Tab時間順 S締切 G マクロ Z←C→日付 T今日"
+                        "F↑X↓ Enter詳細 Tab時間順 S締切 G マクロ N アプリ Z←C→日付 T今日"
                     };
-                    draw_guide_footer(fb, t, app, if upcoming { &whole_day } else { &its }, kind, day.day_ref, "Enter Tab Z←C→ T", plain);
+                    draw_guide_footer(fb, t, app, if upcoming { &whole_day } else { &its }, kind, day.day_ref, "Enter Tab N Z←C→ T", plain);
                 }
             } else if let Some(it) = its.get(app.race_sel) {
                 let res = day.results.as_ref().and_then(|m| m.get(&(it.race.venue, it.race.rno)));
@@ -2357,7 +2357,7 @@ fn draw_detail(fb: &mut Fb, t: &Text, app: &App, ymd: &str, it: &Item, res: Opti
         "欠場の艇を除いて予想し直しました(★は目安)".to_string()
     };
     t.draw(fb, 2.0, 124.0, &format!("{}  {}", r.name, note), 11.0, DIM);
-    footer(fb, t, "B本線/ボックス E展開 I直前情報 S締切通知 Z←C→前後 Esc戻る H説明");
+    footer(fb, t, "B本線/ボックス E展開 I直前情報 S締切通知 N アプリ Z←C→前後 Esc戻る H説明");
 }
 
 /// 版・モデル・検証結果の画面のページ数。
@@ -2379,6 +2379,20 @@ struct About {
     pick_roi: HashMap<String, u32>,
 }
 
+/// 3 桁ごとにカンマを入れる(55935 → 55,935)。
+#[allow(unknown_lints, clippy::manual_is_multiple_of)]
+fn with_commas(n: u32) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn about() -> &'static About {
     static A: std::sync::OnceLock<About> = std::sync::OnceLock::new();
     A.get_or_init(|| serde_json::from_str(include_str!("../model/about.json")).expect("about.json"))
@@ -2398,7 +2412,7 @@ fn about_pages() -> &'static Vec<Vec<String>> {
             "直前の予想のモデル".to_string(),
             format!("  {}", direct.version),
             "検証: 学習に使っていない1年".to_string(),
-            format!("  {}({}レース)", a.check_period, a.check_races),
+            format!("  {}({}レース)", a.check_period, with_commas(a.check_races)),
         ];
         let star = |p: &Params, k: &str| p.stars.get("check").and_then(|m| m.get(k)).map(|s| format!("{:.0}/{:.0}", s.line_hit * 100.0, s.line_roi * 100.0)).unwrap_or_default();
         let row = |p: &Params| (1..=5).map(|k| star(p, &k.to_string())).collect::<Vec<_>>().join(" ");
@@ -2418,11 +2432,11 @@ fn about_pages() -> &'static Vec<Vec<String>> {
 }
 
 fn draw_about(fb: &mut Fb, t: &Text, app: &App) {
-    header(fb, t, app, &format!("版・モデル・検証結果 {}/{}", app.about_page + 1, ABOUT_PAGES));
+    header(fb, t, app, &format!("アプリについて {}/{}", app.about_page + 1, ABOUT_PAGES));
     for (i, l) in about_pages()[app.about_page.min(ABOUT_PAGES - 1)].iter().enumerate() {
         t.draw(fb, 6.0, 20.0 + i as f32 * 17.0, l, 12.0, if l.starts_with("  ") { HI } else { FG });
     }
-    footer(fb, t, "Z←C→ ページ  Esc戻る");
+    footer(fb, t, "Z←C→ ページ  Esc または N で戻る");
 }
 
 fn draw_settings(fb: &mut Fb, t: &Text, app: &App) {
@@ -2431,7 +2445,7 @@ fn draw_settings(fb: &mut Fb, t: &Text, app: &App) {
     let wifi = WIFI_RESET.load(Ordering::SeqCst);
     let sleep = SLEEP_SECS.load(Ordering::SeqCst);
     let onoff = |b: bool| if b { "する".to_string() } else { "しない".to_string() };
-    let rows = [("キャッシュをSDに残す", onoff(cache)), ("通信が続けて失敗したらWi-Fiをつなぎ直す", onoff(wifi)), ("画面を暗くするまで", sleep_label(sleep)), ("版・モデル・検証結果", "Enter".to_string())];
+    let rows = [("キャッシュをSDに残す", onoff(cache)), ("通信が続けて失敗したらWi-Fiをつなぎ直す", onoff(wifi)), ("画面を暗くするまで", sleep_label(sleep))];
     for (i, (name, val)) in rows.iter().enumerate() {
         let y = 18 + i as i32 * 17;
         if i == app.settings_sel {
@@ -2446,7 +2460,6 @@ fn draw_settings(fb: &mut Fb, t: &Text, app: &App) {
         format!("キーを{sleep}秒押さないと、画面を暗くします。")
     };
     let lines: [&str; 5] = match (app.settings_sel, cache, wifi) {
-        (3, _, _) => ["アプリの版、予想のモデルの版、", "学習に使っていない1年の検証結果を", "見られます。", "Enter で開き、Z←C→ でページを替えます。", ""],
         (2, _, _) => [
             sleep_text.as_str(),
             "Z←C→ で 15秒・30秒・60秒・90秒・120秒・",
@@ -2767,6 +2780,7 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "S: 締切の5分前と3分前に、音と表示で知らせる".into(),
             "1〜6: 欠場の艇を入れて、予想し直す".into(),
             "M: 音  V: 音量  R: 再取得  P: 設定".into(),
+            "N: アプリについて(版・モデル・検証結果)".into(),
         ],
         vec![
             "展開ボード(詳細で E。I は直前情報→展開へ)".into(),
@@ -3183,12 +3197,8 @@ fn main() {
                 (Screen::Help, KEY_RIGHT | KEY_C) => app.help_page = (app.help_page + 1).min(HELP_PAGES - 1),
                 (Screen::Settings, KEY_ESC | KEY_BACKSPACE | KEY_P) => app.screen = app.back,
                 (Screen::Settings, KEY_UP | KEY_F) => app.settings_sel = app.settings_sel.saturating_sub(1),
-                (Screen::Settings, KEY_DOWN | KEY_X) => app.settings_sel = (app.settings_sel + 1).min(3),
-                (Screen::Settings, KEY_ENTER | KEY_RIGHT | KEY_C) if app.settings_sel == 3 => {
-                    app.about_page = 0;
-                    app.screen = Screen::About;
-                }
-                (Screen::About, KEY_ESC | KEY_BACKSPACE) => app.screen = Screen::Settings,
+                (Screen::Settings, KEY_DOWN | KEY_X) => app.settings_sel = (app.settings_sel + 1).min(2),
+                (Screen::About, KEY_ESC | KEY_BACKSPACE | KEY_N) => app.screen = app.back,
                 (Screen::About, KEY_LEFT | KEY_Z) => app.about_page = app.about_page.saturating_sub(1),
                 (Screen::About, KEY_RIGHT | KEY_C | KEY_ENTER) => app.about_page = (app.about_page + 1).min(ABOUT_PAGES - 1),
                 (Screen::Settings, KEY_ENTER | KEY_LEFT | KEY_RIGHT | KEY_Z | KEY_C) if app.settings_sel == 2 => {
@@ -3379,6 +3389,11 @@ fn main() {
                 (s @ (Screen::Venues | Screen::Races | Screen::Detail), KEY_G) => {
                     app.back = s;
                     app.screen = Screen::Macro;
+                }
+                (s @ (Screen::Venues | Screen::Races | Screen::Detail), KEY_N) => {
+                    app.back = s;
+                    app.about_page = 0;
+                    app.screen = Screen::About;
                 }
                 (s, KEY_P) => {
                     app.back = s;
@@ -3847,6 +3862,7 @@ mod about_info_tests {
         assert_eq!(a.pre_version, model::params().version, "前日の予想のモデルを替えたら、model/about.json の版と検証結果を更新する");
         assert_eq!(a.direct_version, model::params_direct().version, "直前の予想のモデルを替えたら、model/about.json の版と検証結果を更新する");
         assert!(about_pages().iter().all(|p| p.iter().all(|l| !l.is_empty())));
+        assert_eq!((with_commas(55935), with_commas(999), with_commas(1000)), ("55,935".to_string(), "999".to_string(), "1,000".to_string()));
     }
 }
 
