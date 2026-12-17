@@ -2398,43 +2398,86 @@ fn about() -> &'static About {
     A.get_or_init(|| serde_json::from_str(include_str!("../model/about.json")).expect("about.json"))
 }
 
-/// 版・モデル・検証結果の文(1 度だけ作る)。★ごとの数字は、モデルのファイルの検証年の表から出す。
-fn about_pages() -> &'static Vec<Vec<String>> {
-    static P: std::sync::OnceLock<Vec<Vec<String>>> = std::sync::OnceLock::new();
+/// アプリについての 1 ページ目の文(1 度だけ作る)。
+fn about_page1() -> &'static Vec<String> {
+    static P: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     P.get_or_init(|| {
         let a = about();
-        let pre = model::params();
-        let direct = model::params_direct();
-        let p1 = vec![
-            format!("KyoteiMania 版 {}", env!("CARGO_PKG_VERSION")),
+        vec![
+            format!("KyoteiMania Ver. {}", env!("CARGO_PKG_VERSION")),
             "前日の予想のモデル".to_string(),
-            format!("  {}", pre.version),
+            format!("  {}", model::params().version),
             "直前の予想のモデル".to_string(),
-            format!("  {}", direct.version),
-            "検証: 学習に使っていない1年".to_string(),
+            format!("  {}", model::params_direct().version),
+            "検証期間".to_string(),
             format!("  {}({}レース)", a.check_period, with_commas(a.check_races)),
-        ];
-        let star = |p: &Params, k: &str| p.stars.get("check").and_then(|m| m.get(k)).map(|s| format!("{:.0}/{:.0}", s.line_hit * 100.0, s.line_roi * 100.0)).unwrap_or_default();
-        let row = |p: &Params| (1..=5).map(|k| star(p, &k.to_string())).collect::<Vec<_>>().join(" ");
-        let lr = |k: &str| a.line_hit_roi.get(k).map(|v| format!("{:.0}/{:.0}", v[0], v[1])).unwrap_or_default();
-        let pr = |k: &str| a.pick_roi.get(k).copied().unwrap_or(0);
-        let p2 = vec![
-            "検証結果(的中% / 回収率%)".to_string(),
-            format!("本線 前日 {}  直前 {}", lr("pre"), lr("direct")),
-            "★1〜5 の本線(的中/回収)".to_string(),
-            format!("前日 {}", row(&pre)),
-            format!("直前 {}", row(direct)),
-            format!("厳選の回収率 前日{}% 直前{}%", pr("pre"), pr("direct")),
-            "どの買い方も、回収率は100%に届きません。".to_string(),
-        ];
-        vec![p1, p2]
+        ]
+    })
+}
+
+/// 検証結果の表の行: (見出し, [前日の的中, 前日の回収率, 直前の的中, 直前の回収率])。★ごとはモデルのファイルの検証年の表から、全体は about.json から出す。
+fn about_rows() -> &'static Vec<(String, [String; 4])> {
+    static R: std::sync::OnceLock<Vec<(String, [String; 4])>> = std::sync::OnceLock::new();
+    R.get_or_init(|| {
+        let a = about();
+        let (pre, direct) = (model::params(), model::params_direct());
+        let cell = |p: &Params, k: &str| -> [String; 2] {
+            p.stars.get("check").and_then(|m| m.get(k)).map(|s| [format!("{:.1}", s.line_hit * 100.0), format!("{:.1}", s.line_roi * 100.0)]).unwrap_or_default()
+        };
+        let mut rows: Vec<(String, [String; 4])> = (1..=5)
+            .map(|k| {
+                let (p, d) = (cell(&pre, &k.to_string()), cell(direct, &k.to_string()));
+                (format!("★{k}"), [p[0].clone(), p[1].clone(), d[0].clone(), d[1].clone()])
+            })
+            .collect();
+        let all = |k: &str| a.line_hit_roi.get(k).map(|v| [format!("{:.1}", v[0]), format!("{:.1}", v[1])]).unwrap_or_default();
+        let (p, d) = (all("pre"), all("direct"));
+        rows.push(("全体".to_string(), [p[0].clone(), p[1].clone(), d[0].clone(), d[1].clone()]));
+        rows
     })
 }
 
 fn draw_about(fb: &mut Fb, t: &Text, app: &App) {
-    header(fb, t, app, &format!("アプリについて {}/{}", app.about_page + 1, ABOUT_PAGES));
-    for (i, l) in about_pages()[app.about_page.min(ABOUT_PAGES - 1)].iter().enumerate() {
-        t.draw(fb, 6.0, 20.0 + i as f32 * 17.0, l, 12.0, if l.starts_with("  ") { HI } else { FG });
+    let page = app.about_page.min(ABOUT_PAGES - 1);
+    header(fb, t, app, &format!("アプリについて {}/{}", page + 1, ABOUT_PAGES));
+    if page == 0 {
+        let mut y = 20.0;
+        for (i, l) in about_page1().iter().enumerate() {
+            // 先頭(アプリの名前と版)は、大きな文字で出す
+            if i == 0 {
+                t.draw(fb, 6.0, y, l, 19.0, HI);
+                y += 27.0;
+            } else {
+                t.draw(fb, 6.0, y, l, 12.0, if l.starts_with("  ") { HI } else { FG });
+                y += 17.0;
+            }
+        }
+    } else {
+        // 検証結果の表(本線 6 点の的中と回収率)。数字は、右端をそろえて出す
+        let (x_pre_hit, x_pre_roi, x_dir_hit, x_dir_roi) = (112.0_f32, 164.0_f32, 228.0_f32, 284.0_f32);
+        let sz = 11.0;
+        t.draw(fb, 4.0, 18.0, "本線6点", sz, FG);
+        t.draw(fb, 96.0, 18.0, "前日の予想", sz, HI);
+        t.draw(fb, 212.0, 18.0, "直前の予想", sz, HI);
+        t.draw(fb, 4.0, 31.0, "自信度", sz, DIM);
+        for (x, s) in [(x_pre_hit, "的中%"), (x_pre_roi, "回収率%"), (x_dir_hit, "的中%"), (x_dir_roi, "回収率%")] {
+            t.draw_right(fb, x, 31.0, s, sz, DIM);
+        }
+        fb.rect(0, 45, fb.w as i32, 1, DIM);
+        fb.rect(68, 18, 1, 106, DIM);
+        fb.rect(176, 18, 1, 106, DIM);
+        for (i, (name, v)) in about_rows().iter().enumerate() {
+            let y = 47.0 + i as f32 * 13.0;
+            if name == "全体" {
+                fb.rect(0, y as i32 - 1, fb.w as i32, 1, DIM);
+            }
+            t.draw(fb, 4.0, y, name, sz, FG);
+            for (x, s) in [(x_pre_hit, &v[0]), (x_pre_roi, &v[1]), (x_dir_hit, &v[2]), (x_dir_roi, &v[3])] {
+                t.draw_right(fb, x, y, s, sz, FG);
+            }
+        }
+        t.draw(fb, 4.0, 127.0, &format!("厳選の回収率 前日 {}%  直前 {}%", about().pick_roi.get("pre").copied().unwrap_or(0), about().pick_roi.get("direct").copied().unwrap_or(0)), sz, FG);
+        t.draw(fb, 4.0, 140.0, "どの買い方も、回収率は100%に届きません。", sz, DIM);
     }
     footer(fb, t, "Z←C→ ページ  Esc または N で戻る");
 }
@@ -2747,7 +2790,7 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "3着以内に入りやすい4艇と、1着になりやすい".into(),
             "上位4艇が同じで、順位の差が大きいレースです。".into(),
             "新旧2つの重みの両方で当てはまるものだけです。".into(),
-            "学習に使っていない1年のボックスの回収率は、".into(),
+            "検証期間のボックスの回収率は、".into(),
             "黄色が約79%、それ以外が約73%でした。".into(),
             "どちらも100%には届かず、検証中です。".into(),
             "展開ボードの「予想」にも、同じ基準で出します。".into(),
@@ -2765,7 +2808,7 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "下の行の「本日の的中の目安」".into(),
             "その一覧のレースの、本線が当たる確率の平均です。".into(),
             "高め・低めは、過去1年の普段と比べた上位・下位2割".into(),
-            "です。学習に使っていない1年では、高めの日は低め".into(),
+            "です。検証期間では、高めの日は低め".into(),
             "の日より的中率が、全レースで約3ポイント、黄色の".into(),
             "★で約9ポイント高く、回収率の差は見えません。".into(),
             "マクロは、28日分の記録がたまると比べます。".into(),
@@ -3861,7 +3904,9 @@ mod about_info_tests {
         assert_eq!(a.app_version, env!("CARGO_PKG_VERSION"), "アプリの版を替えたら、model/about.json も更新する");
         assert_eq!(a.pre_version, model::params().version, "前日の予想のモデルを替えたら、model/about.json の版と検証結果を更新する");
         assert_eq!(a.direct_version, model::params_direct().version, "直前の予想のモデルを替えたら、model/about.json の版と検証結果を更新する");
-        assert!(about_pages().iter().all(|p| p.iter().all(|l| !l.is_empty())));
+        assert!(about_page1().iter().all(|l| !l.is_empty()));
+        assert_eq!(about_rows().len(), 6);
+        assert!(about_rows().iter().all(|(_, v)| v.iter().all(|c| !c.is_empty())));
         assert_eq!((with_commas(55935), with_commas(999), with_commas(1000)), ("55,935".to_string(), "999".to_string(), "1,000".to_string()));
     }
 }
