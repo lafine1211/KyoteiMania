@@ -1653,13 +1653,23 @@ fn draw_sim(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
         "前日の予想".to_string()
     };
     // 場面の見出し(いまの場面を黄色)
-    let tabs = ["スタート", "1M", "2M", "ゴール", "予想"];
+    let tabs = ["スタート", "1M", "2M", "ゴール", "予想", "もし", "事故"];
     let mut x = 3.0;
     for (i, name) in tabs.iter().enumerate() {
         x = t.draw(fb, x, 15.0, name, 12.0, if i == sess.stage { HI } else { DIM }) + 8.0;
     }
-    let what = ["STの棒(線は10〜90%の幅)", "最も多い展開(王冠は先頭)", "向正面の伸び足の順(伸1が最も伸びる)", "1着の確率(線は順位の幅)", "最終6点(モデル×展開)"][sess.stage];
+    let what = ["STの棒(線は10〜90%の幅)", "最も多い展開(王冠は先頭)", "向正面の伸び足の順(伸1が最も伸びる)", "1着の確率(線は順位の幅)", "最終6点(モデル×展開)", "展開の可能性", "事故の可能性"][sess.stage];
     t.draw_right(fb, 318.0, 15.0, what, 11.0, DIM);
+    if sess.stage == 5 {
+        draw_if(fb, t, &inp, cx.pred.as_ref(), &o);
+        sim_bottom(fb, t, sess, &o, false, None, &mode);
+        return;
+    }
+    if sess.stage == 6 {
+        draw_risk(fb, t, &inp, &o);
+        sim_bottom(fb, t, sess, &o, false, None, &mode);
+        return;
+    }
     if sess.stage == 4 {
         let ns = draw_final_six(fb, t, cx.pred.as_ref(), &o);
         sim_bottom(fb, t, sess, &o, false, Some(ns), &mode);
@@ -1954,8 +1964,47 @@ fn draw_final_six(fb: &mut Fb, t: &Text, pred: Option<&model::Prediction>, o: &s
     (six.iter().filter(|x| p.line.contains(&x.0)).count(), star, p.b1)
 }
 
+/// 展開の「もし」: いちばん多い展開と、ほかの艇が 1着になる展開(外の艇の展開を含む)を、起きたときの 2着・3着の偏りと一緒に出す。
+/// 可能性の試算で、予想の確率を変えるものではない。
+fn draw_if(fb: &mut Fb, t: &Text, inp: &sim::Input, pred: Option<&model::Prediction>, o: &sim::Output) {
+    let base: &[f64] = pred.map(|p| &p.p[..]).unwrap_or(&o.tri[..]);
+    let all = sim::branches(inp, o, base);
+    let picked = sim::pick_branches(inp, &all);
+    let perms = sim::perms();
+    let names = |v: &[(usize, f64)]| -> String { v.iter().take(2).map(|(j, p)| format!("{}号艇{:.0}%", j + 1, p * 100.0)).collect::<Vec<_>>().join(" ") };
+    for (i, b) in picked.iter().enumerate() {
+        let y = 30 + i as i32 * 25;
+        boat_badge(fb, t, 2, y + 1, b.winner as u32 + 1, 12);
+        let tag = if i == 0 { "最も多い" } else { "もし" };
+        let p = if b.prob < 0.1 { format!("{:.1}%", b.prob * 100.0) } else { format!("{:.0}%", b.prob * 100.0) };
+        let col = if i == 0 { FG } else if inp.course[b.winner] >= 4 { ORANGE } else { HI };
+        t.draw(fb, 18.0, y as f32, &format!("{tag} {}号艇が{} {p}", b.winner + 1, sim::KIM[b.kim]), 12.0, col);
+        if let Some(&(idx, cp)) = b.combos.first() {
+            let c = perms[idx];
+            t.draw_right(fb, 318.0, y as f32, &format!("{}-{}-{} {:.0}%", c[0] + 1, c[1] + 1, c[2] + 1, cp * 100.0), 12.0, FG);
+        }
+        t.draw(fb, 18.0, y as f32 + 12.0, &format!("2着 {}  3着 {}", names(&b.second), names(&b.third)), 10.0, DIM);
+    }
+}
+
+/// 事故の可能性: フライング・落水・転覆・失格などの割合と、その艇が脱落したときの 1着の見込み。
+fn draw_risk(fb: &mut Fb, t: &Text, inp: &sim::Input, o: &sim::Output) {
+    let r = sim::risk(inp);
+    t.draw(fb, 4.0, 30.0, &format!("どれかの事故 {:.1}%  (F {:.1}%  落水・転覆・失格など {:.1}%)", r.any * 100.0, r.any_f * 100.0, r.any_s * 100.0), 11.0, FG);
+    let mut idx = [0usize, 1, 2, 3, 4, 5];
+    idx.sort_by(|&a, &b| (r.boats[b].f + r.boats[b].s).partial_cmp(&(r.boats[a].f + r.boats[a].s)).unwrap_or(std::cmp::Ordering::Equal));
+    for (row, &j) in idx.iter().take(4).enumerate() {
+        let y = 45 + row as i32 * 22;
+        boat_badge(fb, t, 2, y + 1, j as u32 + 1, 12);
+        t.draw(fb, 18.0, y as f32, &format!("F {:.1}%  事故 {:.1}%", r.boats[j].f * 100.0, r.boats[j].s * 100.0), 12.0, FG);
+        let w = sim::win_without(o, j);
+        let rest = w.iter().map(|(i, p)| format!("{}号艇{:.0}%", i + 1, p * 100.0)).collect::<Vec<_>>().join(" ");
+        t.draw(fb, 18.0, y as f32 + 11.0, &format!("{}号艇が抜けたら 1着は {rest}", j + 1), 10.0, DIM);
+    }
+}
+
 /// 総合評価の★ごとの、過去 1 年の的中率(%)。検証: 54,467 レース、モデルの 4 艇の中から選んだ 6 点。
-const FINAL_STAR_HIT: [u32; 5] = [24, 34, 41, 47, 56];
+const FINAL_STAR_HIT: [u32; 5] = [26, 35, 43, 50, 58];
 
 /// 展開シミュレータの下の 1 行と、キーの案内。
 fn sim_bottom(fb: &mut Fb, t: &Text, sess: &sim::Session, o: &sim::Output, moving: bool, final6: Option<(usize, u8, bool)>, mode: &str) {
@@ -1967,6 +2016,10 @@ fn sim_bottom(fb: &mut Fb, t: &Text, sess: &sim::Session, o: &sim::Output, movin
         } else {
             format!("総合評価 {}{}  過去1年の的中 約{}%", "★".repeat(star as usize), "☆".repeat(5 - star as usize), FINAL_STAR_HIT[star as usize - 1])
         }
+    } else if sess.stage == 5 {
+        "可能性の試算です(1M・2Mと同じく、結果では検証できていません)".to_string()
+    } else if sess.stage == 6 {
+        "過去の結果の割合。F・出遅れは舟券が返還、落水・転覆・失格ははずれ".to_string()
     } else if matches!(sess.stage, 1 | 2) {
         let mut ks: Vec<usize> = (0..6).filter(|&k| o.kim_p[k] >= 0.005).collect();
         ks.sort_by(|&a, &b| o.kim_p[b].partial_cmp(&o.kim_p[a]).unwrap_or(std::cmp::Ordering::Equal));
@@ -1980,7 +2033,7 @@ fn sim_bottom(fb: &mut Fb, t: &Text, sess: &sim::Session, o: &sim::Output, movin
     t.draw(fb, 2.0, if sess.stage == 4 { 131.0 } else { 135.0 }, &line, 11.0, FG);
     if sess.stage == 4 {
         let (n, _, yellow) = final6.unwrap_or((0, 0, false));
-        let note = if yellow { "黄色★: 過去1年の6点は的中33%・回収85%(検証中)".to_string() } else { format!("本線と同じ{n}点。回収率79%は本線と同程度") };
+        let note = if yellow { "黄色★: 過去1年の6点は的中33%・回収85%(検証中)".to_string() } else { format!("本線と同じ{n}点(4艇の中から選ぶ)。回収率は本線と同程度") };
         t.draw(fb, 2.0, 142.0, &note, 11.0, if yellow { HI } else { DIM });
     }
     if let Some(ty) = &sess.typing {
@@ -2352,7 +2405,7 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "番組表・期別成績・グレード・前日までの成績".into(),
             "当日の展示・気象・オッズは使いません。".into(),
             "4艇: 3着以内に入る確率の高い4艇".into(),
-            "本線: 4艇の中で確率の高い6点".into(),
+            "本線: 確率の高い3連単6点(4艇の外も入る)".into(),
             "★: 本線が当たる見込みの5段階".into(),
             "場の一覧の★×N: その場の★5のレースの数".into(),
             "Z← C→: 1週間前から明日まで。過去は結果と的中".into(),
@@ -2387,8 +2440,8 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
         ],
         vec![
             "日付の横の ↑".into(),
-            "黄色の★のレースの本線で、直近7日の回収率が".into(),
-            "直近28日を上回っている日です。".into(),
+            "黄色の★のレースの、4艇の中の上位6点(以前の".into(),
+            "本線)で、直近7日の回収率が直近28日を上回る日".into(),
             "検証中の印で、おすすめではありません。".into(),
             "回収率は100%に届かない見込みです。".into(),
             "印がない日は、上回っていない日か、".into(),
@@ -2399,8 +2452,8 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "その一覧のレースの、本線が当たる確率の平均です。".into(),
             "高め・低めは、過去1年の普段と比べた上位・下位2割".into(),
             "です。学習に使っていない1年では、高めの日は低め".into(),
-            "の日より的中率が、全レースで約2ポイント、黄色の".into(),
-            "★で約12ポイント高く、回収率の差は見えません。".into(),
+            "の日より的中率が、全レースで約3ポイント、黄色の".into(),
+            "★で約9ポイント高く、回収率の差は見えません。".into(),
             "マクロは、28日分の記録がたまると比べます。".into(),
             "5本に満たない一覧は、高め・低めを付けません。".into(),
         ],
@@ -2420,8 +2473,8 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "ゴールの並びを出します。進入(F↑X↓)や ST(S)を".into(),
             "入力すると出し直し、なければ平均STから引きます。".into(),
             "D: 直前情報(展示タイム・チルト・風・波)を反映。".into(),
-            "「予想」: 両方が高い6点と、総合評価の★です。".into(),
-            "過去1年は本線と同程度で、上回りません。".into(),
+            "「予想」: 両方が高い6点と総合評価の★(回収率は同程度)".into(),
+            "「もし」「事故」: 展開と事故の可能性の試算です。".into(),
             "1M・2Mの展開は推定です。".into(),
         ],
         vec![
@@ -3093,13 +3146,13 @@ fn main() {
                 }
                 (Screen::Sim, KEY_LEFT | KEY_Z) => {
                     if let Some(cx) = app.sim.as_mut() {
-                        let n = (cx.sess.stage + 4) % 5;
+                        let n = (cx.sess.stage + 6) % 7;
                         cx.go(n);
                     }
                 }
                 (Screen::Sim, KEY_RIGHT | KEY_C | KEY_TAB) => {
                     if let Some(cx) = app.sim.as_mut() {
-                        let n = (cx.sess.stage + 1) % 5;
+                        let n = (cx.sess.stage + 1) % 7;
                         cx.go(n);
                     }
                 }

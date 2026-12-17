@@ -79,6 +79,32 @@ pub struct SimParams {
     /// 1着になった艇のコース別の決まり手の割合(KIM の並び)。
     #[serde(default)]
     pub kimarite: std::collections::HashMap<String, std::collections::HashMap<String, f64>>,
+    /// 1着のコース → 決まり手(と、全体の "all")→ (2着のコース、3着のコース)の割合(6x6)。
+    #[serde(default)]
+    pub accident: Accident,
+    #[serde(default)]
+    pub kim_order: std::collections::HashMap<String, std::collections::HashMap<String, Vec<Vec<f64>>>>,
+}
+
+/// 事故(フライング F、落水・転覆・失格などの S、出遅れ L)の割合。1 艇 1 レースあたり。枠ごと(waku)と、平均 ST の帯ごとの倍率(st)。
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct AccKind {
+    #[serde(default)]
+    pub waku: Vec<f64>,
+    #[serde(default)]
+    pub st: Vec<f64>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct Accident {
+    #[serde(default)]
+    pub st_edges: Vec<f64>,
+    #[serde(default, rename = "F")]
+    pub f: AccKind,
+    #[serde(default, rename = "S")]
+    pub s: AccKind,
+    #[serde(default, rename = "L")]
+    pub l: AccKind,
 }
 
 /// 決まり手の並び。
@@ -169,6 +195,8 @@ pub struct Output {
     pub tri: Vec<f64>,
     /// 決まり手ごとの割合(KIM の並び)
     pub kim_p: [f64; 6],
+    /// (先頭の艇, 1着の艇) ごとの割合(1着の確率の補正に合わせた重み)。
+    pub pair_w: [[f64; 6]; 6],
     pub scene: Scene,
     pub direct: bool,
 }
@@ -441,8 +469,159 @@ pub fn simulate_with(p: &SimParams, inp: &Input, draws: usize) -> Output {
     // その展開で最も多い決まり手(逃げ・差し・まくり・まくり差し。先頭の艇が抜かれたときは抜き)
     let r = kim_of(bl, bw);
     let kim = (0..6).max_by(|&a, &b| r[a].partial_cmp(&r[b]).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0);
+    out.pair_w = weight;
     out.scene = Scene { leader: bl, winner: bw, kim, prob: weight[bl][bw], order1m: sorted(0), order2m: sorted(1) };
     out
+}
+
+/// 「もし」の 1 本: ある艇が、ある決まり手で 1着になったとき。
+#[derive(Clone, Debug)]
+pub struct Branch {
+    pub winner: usize,
+    /// KIM の添字(恵まれは抜きに含める)
+    pub kim: usize,
+    /// その展開になる割合
+    pub prob: f64,
+    /// そのとき 2着・3着に来やすい艇(艇, 割合)の上位 3 つ
+    pub second: Vec<(usize, f64)>,
+    pub third: Vec<(usize, f64)>,
+    /// そのときの 3連単の上位 3 つ(perms() の添字, その展開が起きたときの割合)
+    pub combos: Vec<(usize, f64)>,
+}
+
+/// 展開の分かれ方(1着の艇 × 決まり手)ごとの割合と、そのときの 2着・3着の偏りを出す。
+/// `base` は 3連単 120 通りの確率(モデルのもの。なければ展開自身のもの)。2着・3着の強さはこれに従い、
+/// 決まり手ごとのコースの偏り(過去の結果の割合 ÷ そのコースの全体の割合)だけを掛ける。
+#[allow(clippy::needless_range_loop)]
+pub fn branches(inp: &Input, o: &Output, base: &[f64]) -> Vec<Branch> {
+    let p = params();
+    let mut prob = [[0.0f64; 5]; 6];
+    for w in 0..6 {
+        let tab = p.kimarite.get(&inp.course[w].clamp(1, 6).to_string());
+        let get = |k: usize| tab.and_then(|t| t.get(KIM[k])).copied().unwrap_or(0.0);
+        let tot: f64 = (0..4).map(get).sum();
+        for l in 0..6 {
+            let wt = o.pair_w[l][w];
+            if l == w {
+                for k in 0..4 {
+                    prob[w][k] += wt * if tot > 0.0 { get(k) / tot } else if k == 0 { 1.0 } else { 0.0 };
+                }
+            } else {
+                prob[w][4] += wt;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let perm = perms();
+    for w in 0..6 {
+        let cw = inp.course[w].clamp(1, 6).to_string();
+        let Some(tabs) = p.kim_order.get(&cw) else { continue };
+        let Some(avg) = tabs.get("all") else { continue };
+        for k in 0..5 {
+            if prob[w][k] < 0.002 {
+                continue;
+            }
+            let Some(mat) = tabs.get(KIM[k]) else { continue };
+            let mut v: Vec<(usize, f64)> = Vec::new();
+            for (i, c) in perm.iter().enumerate() {
+                if c[0] != w {
+                    continue;
+                }
+                let (cs, ct) = (inp.course[c[1]].clamp(1, 6) - 1, inp.course[c[2]].clamp(1, 6) - 1);
+                let ratio = mat[cs][ct] / avg[cs][ct].max(1e-6);
+                v.push((i, base[i].max(1e-12) * ratio));
+            }
+            let z: f64 = v.iter().map(|x| x.1).sum();
+            if z <= 0.0 {
+                continue;
+            }
+            for x in v.iter_mut() {
+                x.1 /= z;
+            }
+            let mut sec = [0.0f64; 6];
+            let mut thi = [0.0f64; 6];
+            for &(i, c) in &v {
+                sec[perm[i][1]] += c;
+                thi[perm[i][2]] += c;
+            }
+            let top3 = |a: &[f64; 6]| -> Vec<(usize, f64)> {
+                let mut r: Vec<(usize, f64)> = (0..6).map(|j| (j, a[j])).filter(|x| x.1 > 0.0).collect();
+                r.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                r.truncate(3);
+                r
+            };
+            v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            v.truncate(3);
+            out.push(Branch { winner: w, kim: k, prob: prob[w][k], second: top3(&sec), third: top3(&thi), combos: v });
+        }
+    }
+    out.sort_by(|a, b| b.prob.partial_cmp(&a.prob).unwrap_or(std::cmp::Ordering::Equal));
+    out
+}
+
+/// 画面に出す「もし」を選ぶ(最大 4 本)。いちばん多い展開と、外の艇(4〜6コース)が 1着になる展開(まくりとまくり差しなど、同じ艇の別の決まり手も)を先に、
+/// 残りは、ほかの艇が 1着になる展開の上位。割合の大きい順に並べる。
+pub fn pick_branches(inp: &Input, all: &[Branch]) -> Vec<Branch> {
+    let Some(first) = all.first() else { return vec![] };
+    let mut v = vec![first.clone()];
+    let outer = |b: &Branch| inp.course[b.winner] >= 4;
+    for b in all.iter().skip(1).filter(|b| b.winner != first.winner && outer(b) && b.prob >= 0.01).take(2) {
+        v.push(b.clone());
+    }
+    for b in all.iter().skip(1).filter(|b| b.winner != first.winner && !outer(b) && b.prob >= 0.01) {
+        if v.len() >= 4 {
+            break;
+        }
+        v.push(b.clone());
+    }
+    v.sort_by(|a, b| b.prob.partial_cmp(&a.prob).unwrap_or(std::cmp::Ordering::Equal));
+    v
+}
+
+/// 艇ごとの事故の割合。f = フライング(舟券は返還)、s = 落水・転覆・失格・出遅れなど(舟券ははずれ。出遅れだけは返還)。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BoatRisk {
+    pub f: f64,
+    pub s: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Risk {
+    pub boats: [BoatRisk; 6],
+    /// フライングが 1 艇でもある、事故が 1 艇でもある、どちらかがある割合
+    pub any_f: f64,
+    pub any_s: f64,
+    pub any: f64,
+}
+
+/// 事故の起きる割合(2023-12〜2026-11 の結果から。平均 ST が速い艇ほどフライングが多く、遅い艇ほど落水などが多い)。
+pub fn risk(inp: &Input) -> Risk {
+    let a = &params().accident;
+    let mut r = Risk::default();
+    let (mut nf, mut ns) = (1.0f64, 1.0f64);
+    for j in 0..6 {
+        let bin = a.st_edges.iter().filter(|&&e| inp.avg_st[j] >= e).count();
+        let at = |k: &AccKind, w: usize| -> f64 { k.waku.get(w).copied().unwrap_or(0.0) };
+        let mul = |k: &AccKind| -> f64 { k.st.get(bin).copied().unwrap_or(1.0) };
+        let f = at(&a.f, j) * mul(&a.f);
+        let s = at(&a.s, j) * mul(&a.s) + at(&a.l, j);
+        r.boats[j] = BoatRisk { f, s };
+        nf *= 1.0 - f;
+        ns *= 1.0 - s;
+    }
+    r.any_f = 1.0 - nf;
+    r.any_s = 1.0 - ns;
+    r.any = 1.0 - nf * ns;
+    r
+}
+
+/// ある艇が脱落したとき(残りの艇だけで争うとき)の、1着の確率の上位 2 つ。
+pub fn win_without(o: &Output, j: usize) -> Vec<(usize, f64)> {
+    let rest = (1.0 - o.win[j]).max(1e-9);
+    let mut v: Vec<(usize, f64)> = (0..6).filter(|&i| i != j).map(|i| (i, o.win[i] / rest)).collect();
+    v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    v.truncate(2);
+    v
 }
 
 /// 一致で評価した最終予想の 6 点: モデルの 4 艇の中の 24 通りから、モデルの確率と展開の確率の幾何平均が大きい 6 点。
@@ -651,6 +830,42 @@ mod tests {
         let top = final_six(&four, &o.tri, &o.tri)[0].0;
         m[top] = 0.0;
         assert!(final_six(&four, &m, &o.tri).iter().all(|x| x.0 != top));
+    }
+
+    #[test]
+    fn branches_cover_the_race() {
+        let o = simulate(&even());
+        let all = branches(&even(), &o, &o.tri);
+        // 割合は、すべての (1着の艇 × 決まり手) を足して、ほぼ 1(0.2% 未満の枝を除く)
+        let sum: f64 = all.iter().map(|b| b.prob).sum();
+        assert!(sum > 0.97 && sum < 1.0001, "{sum}");
+        let b = &all[0];
+        assert_eq!(b.winner, 0);
+        assert_eq!(KIM[b.kim], "逃げ");
+        assert_eq!(b.combos.len(), 3);
+        let c: f64 = b.second.iter().map(|x| x.1).sum();
+        assert!(c > 0.5 && c <= 1.0001);
+        // 外の艇の展開(まくりなど)は、決まり手ごとの 2着の偏りで、外の隣の艇が連れて来る
+        let picked = pick_branches(&even(), &all);
+        assert!(picked.len() >= 2 && picked.iter().any(|b| even().course[b.winner] >= 4));
+    }
+
+    #[test]
+    fn accidents_are_rare_and_ordered() {
+        let r = risk(&even());
+        assert!(r.any > 0.02 && r.any < 0.2, "{}", r.any);
+        assert!(r.any >= r.any_f && r.any >= r.any_s);
+        // 1号艇はフライングが多く、外の艇は落水などが多い(過去の結果のとおり)
+        assert!(r.boats[0].f > r.boats[1].f);
+        assert!(r.boats[0].s < r.boats[5].s);
+        // 平均 ST が速い艇ほど、フライングが多い
+        let mut fast = even();
+        fast.avg_st[2] = 0.11;
+        assert!(risk(&fast).boats[2].f > r.boats[2].f);
+        let o = simulate(&even());
+        let w = win_without(&o, 0);
+        assert_eq!(w.len(), 2);
+        assert!(w[0].1 > o.win[w[0].0]); // 1号艇が抜けると、残りの艇の割合は上がる
     }
 
     #[test]

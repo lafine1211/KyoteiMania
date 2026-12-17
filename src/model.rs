@@ -398,9 +398,10 @@ pub fn select(pr: &Params, perms: &[[usize; 3]], mut p: Vec<f64>, scratched: &[u
     let mut boats: Vec<usize> = (0..6).filter(|j| !scratched.contains(j)).collect();
     boats.sort_by(|&a, &b| top3[b].partial_cmp(&top3[a]).unwrap().then(a.cmp(&b)));
     let four: Vec<usize> = boats[..4.min(boats.len())].to_vec();
-    let mut inside: Vec<usize> = (0..120).filter(|&i| perms[i].iter().all(|j| four.contains(j))).collect();
-    inside.sort_by(|&a, &b| p[b].partial_cmp(&p[a]).unwrap().then(a.cmp(&b)));
-    let line: Vec<usize> = inside[..6.min(inside.len())].to_vec();
+    // 本線は、120 通り全体の確率の高い 6 点(2026-12-17 から。それまでは 4 艇の中の 6 点)。4 艇とボックス(24 点)はそのまま
+    let mut ranked: Vec<usize> = (0..120).collect();
+    ranked.sort_by(|&a, &b| p[b].partial_cmp(&p[a]).unwrap().then(a.cmp(&b)));
+    let line: Vec<usize> = ranked[..6].to_vec();
     let (agree, dist) = agreement(perms, &p, &top3);
     let b1 = scratched.is_empty() && agree && dist >= B1_MIN_DIST;
     // 画面に出す確率は、補正したもの
