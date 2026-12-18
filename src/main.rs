@@ -3505,11 +3505,15 @@ fn main() {
                     app.screen = Screen::About;
                 }
                 (s, KEY_P) => {
-                    app.back = s;
+                    if !matches!(s, Screen::Help | Screen::Settings | Screen::About) {
+                        app.back = s;
+                    }
                     app.screen = Screen::Settings;
                 }
                 (s, KEY_H) => {
-                    app.back = s;
+                    if !matches!(s, Screen::Help | Screen::Settings | Screen::About) {
+                        app.back = s;
+                    }
                     app.screen = Screen::Help;
                     app.help_page = 0;
                 }
