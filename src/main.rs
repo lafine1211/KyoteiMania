@@ -296,7 +296,7 @@ fn build_day(ymd: &str, prog_lzh: &[u8], fan: &HashMap<u32, Racer>, table: Optio
             let xf = model::features(&race, fan, ymd, table, fixed);
             let mut pred = xf.as_ref().map(|x| model::predict(pr, perms, x, x_b1.as_ref()));
             if let Some(p) = pred.as_mut() {
-                pr.restar(p, &race.name, race.venue, race.rno, None, false);
+                pr.restar(p, &race.name, race.venue, race.rno, None);
             }
             let grade = table.map(|t| t.grade(ymd, race.venue).to_string()).unwrap_or_else(|| "Ippan".into());
             let avg_st = std::array::from_fn(|j| race.boats.get(j).and_then(|b| b.as_ref()).and_then(|b| fan.get(&b.toban)).and_then(|q| q.avg_st).unwrap_or(0.165));
@@ -1761,7 +1761,7 @@ fn direct_pred(it: &Item, store: &Store, ymd: &str, perms: &[[usize; 3]]) -> Opt
     let key = format!("{ymd}-{}-{}", it.race.venue, it.race.rno);
     let d = direct_of(store, &key)?;
     let mut p = direct_pred_from(it.x.as_ref()?, it.pred.as_ref().is_some_and(|p| p.b1), &d, perms)?;
-    model::params_direct().restar(&mut p, &it.race.name, it.race.venue, it.race.rno, d.wave, !d.missing.is_empty());
+    model::params_direct().restar(&mut p, &it.race.name, it.race.venue, it.race.rno, d.wave);
     Some(p)
 }
 
@@ -1882,7 +1882,7 @@ const RESULT_SEQ: u32 = u32::MAX;
 fn late_from(it: &Item, d: sim::Direct, stab: bool, seq: u32, perms: &[[usize; 3]]) -> macros::Late {
     let changed = d.course.is_some_and(|c| c.iter().enumerate().any(|(j, &k)| k != j + 1));
     let pred = it.x.as_ref().and_then(|x| direct_pred_from(x, it.pred.as_ref().is_some_and(|p| p.b1), &d, perms)).map(|mut p| {
-        model::params_direct().restar(&mut p, &it.race.name, it.race.venue, it.race.rno, d.wave, !d.missing.is_empty());
+        model::params_direct().restar(&mut p, &it.race.name, it.race.venue, it.race.rno, d.wave);
         p
     });
     macros::Late { et: d.et, wind: d.wind, wave: d.wave, stab, changed, pred, seq }
@@ -2825,7 +2825,7 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "当日の展示・気象・オッズは使いません。".into(),
             "4艇: 3着以内に入る確率の高い4艇".into(),
             "本線: 確率の高い3連単6点(4艇の外も入る)".into(),
-            "★: 本線が当たる見込みの5段階".into(),
+            "★: 厳選の回収率の見込み。厳選なしは★1".into(),
             "場の一覧の★×N: その場の★5のレースの数".into(),
             "Z← C→: 1週間前から明日まで。過去は結果と的中".into(),
         ],
