@@ -184,9 +184,10 @@ pub struct Keys {
     held: Option<(u16, std::time::Instant, std::time::Instant)>,
 }
 
-/// リピートするキー。Enter・Esc・文字は、押しっぱなしで繰り返すと誤操作になるので除く
+/// リピートするキー(カーソルの役のキーと Backspace)。Enter・Esc・そのほかの文字は、
+/// 押しっぱなしで繰り返すと誤操作になるので除く
 fn repeats(code: u16) -> bool {
-    matches!(code, KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT | KEY_BACKSPACE)
+    matches!(code, KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT | KEY_BACKSPACE | KEY_F | KEY_X | KEY_Z | KEY_C)
 }
 const REPEAT_DELAY_MS: u128 = 400;
 const REPEAT_EVERY_MS: u128 = 70;
