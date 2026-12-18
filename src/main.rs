@@ -1105,7 +1105,7 @@ fn mac_filter<'a>(app: &'a App, perms: &'a [[usize; 3]]) -> Option<(&'a macros::
 /// その日のマクロの成績(当てはまるレースで、本線とボックスを 100 円ずつ)。
 fn macro_day_result(app: &App, day: &Day, perms: &[[usize; 3]]) -> macros::DayResult {
     let its: Vec<&Item> = day.items.iter().filter(|it| mac_match(&app.mac, it, perms)).collect();
-    let tl = tally_items(day, perms, &its);
+    let tl = tally_items(day, perms, &its, app.mac.uses_late());
     macros::DayResult { races: tl.races, line_hits: tl.line_hits, line_ret: tl.line_ret, box_hits: tl.box_hits, box_ret: tl.box_ret, p_sum: tl.p_sum, pick_races: tl.pick_races, pick_hits: tl.pick_hits, pick_tickets: tl.pick_tickets, pick_ret: tl.pick_ret }
 }
 
@@ -1541,7 +1541,7 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                     t.draw(fb, 8.0, 60.0, msg, 14.0, FG);
                 }
                 // 結果のある日は、この一覧のレースの成績(会場一覧と同じ形)
-                let tl = tally_items(day, perms, &its);
+                let tl = tally_items(day, perms, &its, app.only_mac && app.mac_on && app.mac.uses_late());
                 if tl.races > 0 {
                     footer(fb, t, &tl.line());
                 } else {
@@ -1623,15 +1623,17 @@ impl Tally {
 /// Day (or one venue) results of the main line and the box, 100 yen per combo.
 fn tally(day: &Day, perms: &[[usize; 3]], venue: Option<u32>) -> Tally {
     let its: Vec<&Item> = day.items.iter().filter(|it| venue.map(|v| it.race.venue == v).unwrap_or(true)).collect();
-    tally_items(day, perms, &its)
+    tally_items(day, perms, &its, false)
 }
 
 /// The same for the races of a list (a venue, the races by time, the yellow stars, a macro).
-fn tally_items(day: &Day, perms: &[[usize; 3]], its: &[&Item]) -> Tally {
+/// `direct`: 直前情報を使うマクロの一覧。買う予想は直前の予想なので、直前の予想(なければ前日の予想)で数える。
+fn tally_items(day: &Day, perms: &[[usize; 3]], its: &[&Item], direct: bool) -> Tally {
     let mut tl = Tally::default();
     let Some(res) = &day.results else { return tl };
     for it in its.iter().copied() {
-        let (Some(p), Some(r)) = (&it.pred, res.get(&(it.race.venue, it.race.rno))) else { continue };
+        let pred = if direct { it.late.as_ref().and_then(|l| l.pred.as_ref()).or(it.pred.as_ref()) } else { it.pred.as_ref() };
+        let (Some(p), Some(r)) = (pred, res.get(&(it.race.venue, it.race.rno))) else { continue };
         let bx = model::box_combos(perms, &p.four);
         tl.races += 1;
         tl.p_sum += p.p_line;
@@ -3967,6 +3969,26 @@ mod scratched_before_tests {
         // 厳選のないレースだけなら、厳選の項は付けない
         day.items[0].pred.as_mut().unwrap().p = vec![0.001; 120];
         assert!(!tally(&day, &perms, None).line().contains("厳選"));
+    }
+
+    #[test]
+    fn a_macro_with_direct_info_is_tallied_by_the_direct_prediction() {
+        let perms = model::perms();
+        let boat = || Some(data::Boat { grade: "B1".into(), nw: 5.0, ..Default::default() });
+        let race = Race { venue: 3, rno: 9, name: "予選".into(), deadline: "14:30".into(), day: 2, venue_zero: 0.0, boats: vec![boat(), boat(), boat(), boat(), boat(), boat()] };
+        let mk = |hot: usize| {
+            let mut p = vec![0.001; 120];
+            p[hot] = 0.30;
+            Prediction { p, top3: [0.5; 6], four: vec![0, 1, 2, 3], line: vec![hot], p_line: 0.5, star: 3, ..Default::default() }
+        };
+        // 前日の予想は 1-2-4、直前の予想は 1-2-3。結果は 1-2-3
+        let late = macros::Late { et: [None; 6], wind: None, wave: None, stab: false, changed: false, pred: Some(mk(0)), seq: 0 };
+        let item = Item { race, pred: Some(mk(1)), grade: "Ippan".into(), day_level: None, yellow_level: None, avg_st: [0.165; 6], x: None, b1_off: false, late: Some(late) };
+        let r = data::RaceResult { combo: Some([0, 1, 2]), yen: 500, ..Default::default() };
+        let day = Day { ymd: "20261217".into(), items: vec![item], results: Some(HashMap::from([((3, 9), r)])), ..Default::default() };
+        let its: Vec<&Item> = day.items.iter().collect();
+        assert_eq!(tally_items(&day, &perms, &its, false).pick_hits, 0);
+        assert_eq!(tally_items(&day, &perms, &its, true).pick_hits, 1);
     }
 
     #[test]
