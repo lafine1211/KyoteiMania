@@ -180,7 +180,16 @@ pub fn boat_badge(fb: &mut Fb, t: &Text, x: i32, y: i32, boat: u32, size: i32) {
 
 pub struct Keys {
     pub file: Option<File>,
+    /// 押しっぱなしのキー(このドライバはリピートを出さないので、こちらで作る)
+    held: Option<(u16, std::time::Instant, std::time::Instant)>,
 }
+
+/// リピートするキー。Enter・Esc・文字は、押しっぱなしで繰り返すと誤操作になるので除く
+fn repeats(code: u16) -> bool {
+    matches!(code, KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT | KEY_BACKSPACE)
+}
+const REPEAT_DELAY_MS: u128 = 400;
+const REPEAT_EVERY_MS: u128 = 70;
 
 pub fn find_keyboard() -> Option<String> {
     let s = std::fs::read_to_string("/proc/bus/input/devices").ok()?;
@@ -200,7 +209,7 @@ impl Keys {
     pub fn open() -> Keys {
         let file = find_keyboard()
             .and_then(|p| OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(p).ok());
-        Keys { file }
+        Keys { file, held: None }
     }
     /// Key codes pressed (or auto-repeated) since the last call.
     pub fn poll(&mut self) -> Vec<u16> {
@@ -213,6 +222,22 @@ impl Keys {
             let val = i32::from_le_bytes([ev[20], ev[21], ev[22], ev[23]]);
             if typ == 1 && (val == 1 || val == 2) {
                 out.push(code);
+            }
+            if typ == 1 && val == 1 {
+                let now = std::time::Instant::now();
+                self.held = repeats(code).then_some((code, now, now));
+            }
+            if typ == 1 && val == 0 && self.held.is_some_and(|h| h.0 == code) {
+                self.held = None;
+            }
+        }
+        if let Some((code, since, last)) = self.held.as_mut() {
+            let now = std::time::Instant::now();
+            if now.duration_since(*since).as_millis() >= REPEAT_DELAY_MS
+                && now.duration_since(*last).as_millis() >= REPEAT_EVERY_MS
+            {
+                *last = now;
+                out.push(*code);
             }
         }
         out
