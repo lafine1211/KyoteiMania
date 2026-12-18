@@ -991,6 +991,8 @@ struct App {
     day_ofs: i64, // -7 (a week ago) to -1 yesterday, 0 today, 1 tomorrow
     venue_sel: usize,
     race_sel: usize,
+    /// 詳細を開いている間、「これから」の一覧の基準の時刻を固める(締切が過ぎても、見ているレースの並びを変えない)。
+    frozen_from: Option<i64>,
     scroll: usize,
     show_box: bool,
     marks: HashSet<String>,
@@ -1248,7 +1250,7 @@ fn mac_match(m: &macros::Macro, it: &Item, perms: &[[usize; 3]]) -> bool {
 /// 時間順の一覧が「これから」だけのとき、今の時刻を返す(今日だけ)。
 fn from_now(app: &App, sod: i64) -> Option<i64> {
     if app.by_time && app.upcoming && !app.only_b1 && !app.only_mac && app.day_ofs == 0 {
-        Some(sod)
+        Some(app.frozen_from.unwrap_or(sod))
     } else {
         None
     }
@@ -1463,6 +1465,9 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
         }
         Screen::Races | Screen::Detail => {
             let v = vs[app.venue_sel];
+            if app.screen == Screen::Races {
+                app.frozen_from = None;
+            }
             let its = race_list_m(day, app.by_time, from_now(app, sod), app.only_b1, Some(v), mac_filter(app, perms));
             app.race_sel = app.race_sel.min(its.len().saturating_sub(1));
             let vname = venue_name(v);
@@ -3077,6 +3082,7 @@ fn jump_to_notified(app: &mut App, store: &Store, perms: &[[usize; 3]]) {
     app.only_b1 = false;
     app.upcoming = false;
     app.race_sel = i;
+    app.frozen_from = None;
     app.screen = Screen::Detail;
 }
 
@@ -3120,6 +3126,7 @@ fn main() {
         day_ofs: 0,
         venue_sel: 0,
         race_sel: 0,
+        frozen_from: None,
         scroll: 0,
         show_box: false,
         marks: HashSet::new(),
@@ -3620,7 +3627,10 @@ fn main() {
                 }
                 (Screen::Races, KEY_UP | KEY_F) => app.race_sel = app.race_sel.saturating_sub(1),
                 (Screen::Races, KEY_DOWN | KEY_X) => app.race_sel += 1,
-                (Screen::Races, KEY_ENTER) => app.screen = Screen::Detail,
+                (Screen::Races, KEY_ENTER) => {
+                    app.frozen_from = from_now(&app, jst_now().1);
+                    app.screen = Screen::Detail;
+                }
                 (Screen::Detail, KEY_ESC | KEY_BACKSPACE) => app.screen = Screen::Races,
                 (Screen::Detail, KEY_LEFT | KEY_Z | KEY_UP | KEY_F) => app.race_sel = app.race_sel.saturating_sub(1),
                 (Screen::Detail, KEY_RIGHT | KEY_C | KEY_DOWN | KEY_X) => app.race_sel += 1,
@@ -4136,7 +4146,7 @@ mod day_tests {
     fn days_go_from_a_week_ago_to_tomorrow() {
         let st = Store::default();
         let mut app = App {
-            screen: Screen::Venues, back: Screen::Venues, day_ofs: 0, venue_sel: 3, race_sel: 2, scroll: 1, show_box: false,
+            screen: Screen::Venues, back: Screen::Venues, day_ofs: 0, venue_sel: 3, race_sel: 2, frozen_from: None, scroll: 1, show_box: false,
             marks: HashSet::new(), alerted: HashSet::new(), auto_try: HashMap::new(), jump_to: None, auto_hour: std::collections::VecDeque::new(), banner: None, before_race: None, sim: None, before_goto_sim: false, sim_refetch: None, muted: false, vol: 1, status: Status::default(), help_page: 0,
             scratched: HashMap::new(), by_time: false, upcoming: false, only_b1: false, settings_sel: 0, about_page: 0,
             mac: macros::Macro::default(), mac_stem: None, mac_on: false, mac_sel: 0, mac_part: 0, mac_scroll: 0, only_mac: false,
@@ -4217,7 +4227,7 @@ mod preview {
         let mut store = Store::default();
         store.days.insert(ymd.clone(), Day { ymd: ymd.clone(), prog: vec![], table_asof: String::new(), trend: false, day_ref: None, items, results: Some(results) });
         let mut app = App {
-            screen: Screen::Macro, back: Screen::Venues, day_ofs: -1, venue_sel: 0, race_sel: 0, scroll: 0, show_box: false,
+            screen: Screen::Macro, back: Screen::Venues, day_ofs: -1, venue_sel: 0, race_sel: 0, frozen_from: None, scroll: 0, show_box: false,
             marks: HashSet::new(), alerted: HashSet::new(), auto_try: HashMap::new(), jump_to: None, auto_hour: std::collections::VecDeque::new(), banner: None, before_race: None, sim: None, before_goto_sim: false, sim_refetch: None, muted: false, vol: 1, status: Status::default(), help_page: 7 - 1,
             scratched: HashMap::new(), by_time: false, upcoming: false, only_b1: false, settings_sel: 0, about_page: 0,
             mac: macros::Macro { name: "A1in1".into(), conds: vec![
