@@ -2606,6 +2606,15 @@ fn toggle_action(a: &mut macros::Actions, i: usize) {
     }
 }
 
+/// サンプルは条件を直せないが、通知などの設定は変えられる。変えたらそのサンプルのファイルへすぐ残す。
+fn save_sample_actions(app: &mut App) {
+    if let Some(stem) = app.mac_stem.clone().filter(|s| macros::is_sample(s)) {
+        if let Err(e) = macros::save_as(&app.mac, &stem) {
+            app.banner = Some((format!("保存できません: {e}"), Instant::now()));
+        }
+    }
+}
+
 fn draw_macro(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, perms: &[[usize; 3]], ymd: &str) {
     match app.screen {
         Screen::MacroLoad => {
@@ -2754,7 +2763,7 @@ fn draw_macro(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, perms: &[[usi
     match &app.input {
         Some((Input::Code, s)) => footer(fb, t, &format!("共有コード: {s}_  Enter 読む  Esc やめる")),
         None if app.mac_stem.as_deref().is_some_and(macros::is_sample) => {
-            footer(fb, t, "サンプル(編集不可) L→C でコピー  G使う K共有 E新規")
+            footer(fb, t, "サンプル 条件は L→C でコピーして直す  Enter 通知等の切替")
         }
         None => footer(fb, t, "Enter 切替 ZC 変更 A足す D消す W保存 L読込 E新規 G使う H 他"),
     }
@@ -3175,9 +3184,10 @@ fn main() {
                 && app.input.is_none()
                 && app.name_in.is_none()
                 && app.mac_stem.as_deref().is_some_and(macros::is_sample)
-                && matches!(k, KEY_A | KEY_D | KEY_N | KEY_O | KEY_9 | KEY_0 | KEY_W | KEY_Z | KEY_C | KEY_LEFT | KEY_RIGHT | KEY_ENTER)
+                && (matches!(k, KEY_A | KEY_D | KEY_N | KEY_O | KEY_9 | KEY_0 | KEY_W)
+                    || (matches!(k, KEY_Z | KEY_C | KEY_LEFT | KEY_RIGHT | KEY_ENTER) && app.mac_sel < app.mac.conds.len()))
             {
-                app.banner = Some(("サンプルは編集できません。L の一覧で C でコピーしてから直します".into(), Instant::now()));
+                app.banner = Some(("サンプルの条件は直せません。L の一覧で C でコピーしてから直します(通知などの設定は直せます)".into(), Instant::now()));
                 continue;
             }
             dirty = true;
@@ -3378,6 +3388,7 @@ fn main() {
                         app.mac_part = match app.mac_part { 0 => 2, 2 => 1, _ => 0 }; // 項目 → 値 → 比べ方(画面の並び)
                     } else {
                         toggle_action(&mut app.mac.actions, app.mac_sel - nc);
+                        save_sample_actions(&mut app);
                     }
                 }
                 (Screen::Macro, KEY_LEFT | KEY_Z | KEY_RIGHT | KEY_C) => {
@@ -3392,6 +3403,7 @@ fn main() {
                         }
                     } else if app.mac_sel >= nc {
                         toggle_action(&mut app.mac.actions, app.mac_sel - nc);
+                        save_sample_actions(&mut app);
                     }
                 }
                 (Screen::Macro, KEY_A) => {
