@@ -812,14 +812,14 @@ pub fn samples() -> Vec<Macro> {
             actions: Actions { list: true, notify: false, mark: true, tally: true, notify_late: false },
         },
         // 厳選が 2 点のレースだけを抜き出す例(直前の予想の厳選の点数。2 点のレースは、的中が 1 点のレースの約 2 倍になるが、回収率は同じ)。
-        // 前日も直前も★5 のうち、2 点のレースは、過去 3 年の検証で、1 週間に約 16 レース。厳選の回収率は約 96%。
+        // 前日も直前も★5 のうち、2 点のレースは、過去 3 年の検証で、1 週間に約 12 レース。厳選の回収率は約 96%(README の表)。
         Macro {
             name: "前日も直前も★5で厳選2点".into(),
             conds: vec![c(Field::Star, Op::Ge, 5.0), c(Field::DStar, Op::Ge, 5.0), c(Field::DPicks, Op::Ge, 2.0)],
             actions: Actions { list: true, notify: false, mark: true, tally: true, notify_late: false },
         },
         // OR とかっこで 1 つにまとめた例: 展示が最速で、前半(1〜8R)で、特選か、モーターが強い(すべて AND。最後の 2 つだけ OR)。
-        // ★5×★5 の 6.4%(628 レース)で、厳選の回収率は検証で約 109%。条件は結果を見て選んだうえ、レースが少ないので、偶然の分が大きい。
+        // 過去 3 年の検証で、1 週間に約 2 レース。厳選の回収率は約 91%で、年ごとに 75%・74%・107% と大きく動く。条件は結果を見て選んだうえ、レースが少ないので、偶然の分が大きい。
         Macro {
             name: "★5×★5展示最速+前半R+特選/モーター".into(),
             conds: vec![
