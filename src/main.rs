@@ -1611,7 +1611,7 @@ struct Tally {
 }
 
 impl Tally {
-    /// 画面下の成績の行。本線、ボックス、厳選(厳選のあるレースがあるときだけ)。
+    /// 画面下の成績の行。本線、ボックス、厳選(厳選のあるレースがなければ「該当なし」)。
     fn line(&self) -> String {
         let mut s = format!(
             "本線 的中{}/{} 回収{:.0}%  ボックス 的中{}/{} 回収{:.0}%",
@@ -1620,6 +1620,9 @@ impl Tally {
         );
         if self.pick_tickets > 0 {
             s.push_str(&format!("  厳選 的中{}/{} 回収{:.0}%", self.pick_hits, self.pick_races, self.pick_ret / self.pick_tickets as f64 * 100.0));
+        } else {
+            // 黄色の★の一覧のように、厳選のあるレースが少ない一覧でも、項目が消えて見えないようにする
+            s.push_str("  厳選 該当なし");
         }
         s
     }
@@ -3980,9 +3983,9 @@ mod scratched_before_tests {
         let tl = tally(&day, &perms, None);
         assert_eq!((tl.pick_races, tl.pick_hits, tl.pick_tickets), (1, 1, 2));
         assert!(tl.line().ends_with("厳選 的中1/1 回収250%"), "{}", tl.line());
-        // 厳選のないレースだけなら、厳選の項は付けない
+        // 厳選のないレースだけなら、「厳選 該当なし」と出す(黄色の★の一覧は、厳選のあるレースが少ない)
         day.items[0].pred.as_mut().unwrap().p = vec![0.001; 120];
-        assert!(!tally(&day, &perms, None).line().contains("厳選"));
+        assert!(tally(&day, &perms, None).line().ends_with("厳選 該当なし"));
     }
 
     #[test]
