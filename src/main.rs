@@ -956,7 +956,7 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
 
 // ---------- screens ----------
 
-#[derive(PartialEq, Clone, Copy)]
+#[derive(PartialEq, Clone, Copy, Debug)]
 enum Screen {
     Venues,
     Races,
@@ -994,6 +994,8 @@ const TEXT_IN_MAX: usize = 300;
 struct App {
     screen: Screen,
     back: Screen,
+    /// 説明(H)と設定(P)を開いた元の画面(Esc で戻る先)。`back`(マクロの画面から一覧へ戻る先など)は、これでは書き換えない。
+    overlay_back: Screen,
     day_ofs: i64, // -7 (a week ago) to -1 yesterday, 0 today, 1 tomorrow
     venue_sel: usize,
     race_sel: usize,
@@ -1032,6 +1034,8 @@ struct App {
     ncfg: notify::Config,               // 通知の設定
     notify_sel: usize,                  // 通知の送り先の画面で選んでいる項目
     text_in: Option<TextIn>,            // 通知の設定の文字の入力
+    banner_origin: Option<Screen>,      // 下に出している知らせが、キー操作で出た画面(締切の通知など、操作で出たのでない知らせは None)
+    banner_seen: Option<Instant>,       // 最後に調べた知らせの時刻(新しい知らせかどうかの判断用)
     mac: macros::Macro,      // 画面で組んでいるマクロ
     mac_stem: Option<String>, // SD に保存した・読み込んだときのファイル名
     mac_on: bool,            // マクロを使っている(絞り込み・印・通知・集計が働く)
@@ -2709,7 +2713,7 @@ fn footer_hint(fb: &mut Fb, t: &Text, s: &str) {
 /// マクロに当てはまるレースの行の地の色。
 const MAC_BG: u16 = rgb(16, 56, 34);
 
-const ACTION_NAMES: [&str; 5] = ["当てはまるレースの一覧(Tab)", "締切の通知を自動で付ける", "一覧で印を付ける", "成績を集計してSDに残す", "直前情報を自動で取り、当てはまったら通知"];
+const ACTION_NAMES: [&str; 5] = ["当てはまるレースの一覧(Tab)", "当てはまるレースの締切5分前・3分前に通知", "一覧で印を付ける", "成績を集計してSDに残す", "直前情報を自動で取り、当てはまったら通知"];
 
 fn action_value(a: &macros::Actions, i: usize) -> bool {
     [a.list, a.notify, a.mark, a.tally, a.notify_late][i]
@@ -2897,8 +2901,9 @@ fn draw_name_input(fb: &mut Fb, t: &Text, ni: &name_input::NameInput) {
     let mut x = 4.0;
     t.draw(fb, x, y as f32, &format!("名前[{badge}]"), size, HI);
     x += t.width(&format!("名前[{badge}]"), size) + 6.0;
-    t.draw(fb, x, y as f32, &ni.text, size, FG);
-    x += t.width(&ni.text, size);
+    let (before, after) = ni.before_after();
+    t.draw(fb, x, y as f32, &before, size, FG);
+    x += t.width(&before, size);
     let (kana, segs, cur) = ni.preedit();
     if !kana.is_empty() {
         let w = t.width(&kana, size);
@@ -2917,10 +2922,13 @@ fn draw_name_input(fb: &mut Fb, t: &Text, ni: &name_input::NameInput) {
     }
     if segs.is_empty() {
         t.draw(fb, x, y as f32, "_", size, FG);
+        x += t.width("_", size);
     }
+    // カーソルより後ろの文字
+    t.draw(fb, x, y as f32, &after, size, FG);
     let hint = match ni.candidate() {
         Some((i, n)) => format!("候補 {i}/{n}  Space次 ↑前 ←→文節 ZC文節の長さ Enter確定 Esc戻す"),
-        None => "Tab あ/A  Space 変換  Enter 決定  BS 消す  Esc やめる".into(),
+        None => "Ctrl+J/Tab あ/A  ←→ 動く  Space 変換  Enter 決定・保存  Esc やめる".into(),
     };
     footer(fb, t, &hint);
 }
@@ -2966,7 +2974,7 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "2%で4つ、1%で5つです。厳選なしは付きません。".into(),
             "前日と直前の予想は、それぞれの得点で同じ割合。".into(),
             "安定板のレースは、黄色にせず灰色の★です。".into(),
-            "マクロは「前日の黄色の★の数」「当日の黄色の★".into(),
+            "マクロは「前日の黄色の★の数」「直前の黄色の★".into(),
             "の数」で選びます。".into(),
             "100%を超えるとは言えず、検証中です。".into(),
         ],
@@ -3023,9 +3031,9 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "マクロ(G): 条件でレースを絞り込みます".into(),
             "Enter: 項目→値→比べ方  Z C: 変える".into(),
             "A: 足す D: 消す O: AND/OR 9: ( 0: ) G: 使う".into(),
-            "N: 名前(Tab かな/英数  Space 漢字に変換)".into(),
-            "W: 保存(上書き) E: 新規 L: 読込・コピー・消す".into(),
-            "K: 共有  I: コードを打込".into(),
+            "N: 名前(Ctrl+J かな/英数 ←→ 動く Space 変換)".into(),
+            "W: 保存(上書き。名前を決めても保存) E: 新規".into(),
+            "L: 読込・コピー・消す K: 共有 I: コード".into(),
             "動き: 一覧・締切の通知・印・成績の集計".into(),
             format!("Lの一覧に例が{}(条件は直せません)", macros::samples().len()),
         ],
@@ -3058,13 +3066,86 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
     footer(fb, t, &format!("Z←C→ ページ {}/{}  Esc戻る", app.help_page + 1, pages.len()));
 }
 
+/// 同じ種類の画面(知らせを出したままにしてよい範囲): 一覧の 3 画面、マクロの 3 画面、設定と通知の送り先。
+fn screen_group(s: Screen) -> u8 {
+    match s {
+        Screen::Venues | Screen::Races | Screen::Detail => 0,
+        Screen::Macro | Screen::MacroLoad | Screen::MacroShare => 1,
+        Screen::Settings | Screen::Notify => 2,
+        Screen::Help => 3,
+        Screen::About => 4,
+        Screen::Before | Screen::Sim => 5,
+    }
+}
+
+/// キー操作で出た知らせ(「SDに保存しました」など)は、その種類の画面にいる間だけ出す。Esc で別の種類の画面に出たら消す。
+/// 締切の通知のように、操作で出たのでない知らせは、どの画面でも出す。
+fn settle_banner(app: &mut App, round_screen: Screen, had_keys: bool) {
+    let now = app.banner.as_ref().map(|b| b.1);
+    if now != app.banner_seen {
+        app.banner_origin = if had_keys && now.is_some() { Some(round_screen) } else { None };
+        app.banner_seen = now;
+    }
+    if let Some(o) = app.banner_origin {
+        if screen_group(o) != screen_group(app.screen) {
+            app.banner = None;
+            app.banner_origin = None;
+            app.banner_seen = None;
+        }
+    }
+}
+
+/// 説明(H)か設定(P)を開くとき、いまの画面を、Esc で戻る先として覚える(説明・設定・アプリについてから開くときは、そのまま)。
+/// マクロの画面の「戻る先」(一覧)は、ここでは書き換えない。書き換えると、マクロの画面で Esc を押しても同じ画面のままになる。
+fn remember_overlay_origin(app: &mut App, from: Screen) {
+    if !matches!(from, Screen::Help | Screen::Settings | Screen::About) {
+        app.overlay_back = from;
+    }
+}
+
+/// 組んでいるマクロを SD に保存する(W と、名前を決めたとき)。
+/// 読み込んだマクロ(サンプル以外)は同じファイルに上書き。新しいマクロとサンプルを直したものは、名前から新しいファイルにする。
+fn save_macro(app: &mut App) {
+    let own = app.mac_stem.clone().filter(|s| !macros::is_sample(s));
+    let target = own.clone().or_else(|| macros::file_stem(&app.mac.name));
+    if app.mac.name.trim().is_empty() || target.is_none() {
+        app.name_in = Some(name_input::NameInput::new(""));
+        app.banner = Some(("名前を付けてから保存します".into(), Instant::now()));
+    } else if own.is_none() && target.as_deref().is_some_and(macros::is_sample) {
+        app.name_in = Some(name_input::NameInput::new(&app.mac.name));
+        app.banner = Some(("サンプルは書き換えません。別の名前を付けて保存します".into(), Instant::now()));
+    } else if own.is_none() && target.as_deref().is_some_and(macros::exists) {
+        app.name_in = Some(name_input::NameInput::new(&app.mac.name));
+        app.banner = Some(("同じ名前のマクロがあります。別の名前を付けてください".into(), Instant::now()));
+    } else {
+        let stem = target.unwrap_or_default();
+        match macros::save_as(&app.mac, &stem) {
+            Ok(_) => {
+                let stem = Some(stem);
+                app.mac_stem = stem.clone();
+                if app.mac_on {
+                    save_active_macro(stem.as_deref());
+                }
+                app.banner = Some((format!("SDに保存しました: {}", app.mac.name), Instant::now()));
+            }
+            Err(e) => app.banner = Some((format!("保存できません: {e}"), Instant::now())),
+        }
+    }
+}
+
+/// マクロの画面を開いている間は、マクロを直している途中。途中の条件(値を回している間など)で通知を出さない。
+/// 通知は、画面を出てから、直したあとの条件で出す。
+fn editing_macro(app: &App) -> bool {
+    matches!(app.screen, Screen::Macro | Screen::MacroLoad | Screen::MacroShare)
+}
+
 fn check_alerts(app: &mut App, store: &Store, perms: &[[usize; 3]]) {
     let (today, sod) = jst_now();
     let Some(day) = store.days.get(&today) else { return };
     for it in &day.items {
         let key = race_key(&today, &it.race);
-        // 手で付けた通知と、マクロの「締切の通知を自動で付ける」に当てはまるレース
-        let by_macro = app.mac_on && app.mac.actions.notify && mac_match(&app.mac, it, perms);
+        // 手で付けた通知と、マクロの動き「締切5分前・3分前に通知」に当てはまるレース
+        let by_macro = app.mac_on && app.mac.actions.notify && !editing_macro(app) && mac_match(&app.mac, it, perms);
         if !app.marks.contains(&key) && !by_macro {
             continue;
         }
@@ -3172,7 +3253,7 @@ fn auto_before(app: &mut App, store: &Store, perms: &[[usize; 3]]) {
 
 /// 直前情報を取ったレースが、マクロの条件に当てはまったら、通知する(締切の前だけ。1 レースに 1 回)。
 fn check_late_alerts(app: &mut App, store: &Store, perms: &[[usize; 3]]) {
-    if !(app.mac_on && app.mac.actions.notify_late) || !app.mac.uses_late() {
+    if !(app.mac_on && app.mac.actions.notify_late) || !app.mac.uses_late() || editing_macro(app) {
         return;
     }
     let (today, sod) = jst_now();
@@ -3267,6 +3348,7 @@ fn main() {
     let mut app = App {
         screen: Screen::Venues,
         back: Screen::Venues,
+        overlay_back: Screen::Venues,
         day_ofs: 0,
         venue_sel: 0,
         race_sel: 0,
@@ -3286,7 +3368,7 @@ fn main() {
         upcoming: false,
         only_b1: false,
         settings_sel: 0, about_page: 0,
-        notifier: Some(notify::Notifier::start()), ncfg: notify::Config::load(), notify_sel: 0, text_in: None,
+        notifier: Some(notify::Notifier::start()), ncfg: notify::Config::load(), notify_sel: 0, text_in: None, banner_origin: None, banner_seen: None,
         mac: macros::Macro::default(),
         mac_stem: None,
         mac_on: false,
@@ -3319,6 +3401,7 @@ fn main() {
     while !STOP.load(Ordering::SeqCst) {
         let mut dirty = false;
         let mut pressed = keys.poll();
+        let (round_screen, had_keys) = (app.screen, !pressed.is_empty());
         if !pressed.is_empty() {
             last_input = Instant::now();
             if asleep {
@@ -3388,7 +3471,7 @@ fn main() {
                     KEY_ESC => Some(NK::Esc),
                     KEY_BACKSPACE => Some(NK::Back),
                     KEY_ENTER => Some(NK::Enter),
-                    KEY_TAB => Some(NK::Tab),
+                    KEY_TAB | KEY_CTRL_J => Some(NK::Tab),
                     KEY_SPACE => Some(NK::Space),
                     KEY_LEFT => Some(NK::Left),
                     KEY_RIGHT => Some(NK::Right),
@@ -3406,6 +3489,8 @@ fn main() {
                             app.name_in = None;
                             if !name.is_empty() {
                                 app.mac.name = name;
+                                // 名前を決めたら、そのまま保存する(W を押さなくてよい)
+                                save_macro(&mut app);
                             }
                         }
                     }
@@ -3478,10 +3563,10 @@ fn main() {
                     }
                 }
                 (sc, KEY_R) if sc != Screen::Before && sc != Screen::Sim => refresh.store(true, Ordering::SeqCst),
-                (Screen::Help, KEY_ESC | KEY_BACKSPACE | KEY_H) => app.screen = app.back,
+                (Screen::Help, KEY_ESC | KEY_BACKSPACE | KEY_H) => app.screen = app.overlay_back,
                 (Screen::Help, KEY_LEFT | KEY_Z) => app.help_page = app.help_page.saturating_sub(1),
                 (Screen::Help, KEY_RIGHT | KEY_C) => app.help_page = (app.help_page + 1).min(HELP_PAGES - 1),
-                (Screen::Settings, KEY_ESC | KEY_BACKSPACE | KEY_P) => app.screen = app.back,
+                (Screen::Settings, KEY_ESC | KEY_BACKSPACE | KEY_P) => app.screen = app.overlay_back,
                 (Screen::Settings, KEY_UP | KEY_F) => app.settings_sel = app.settings_sel.saturating_sub(1),
                 (Screen::Settings, KEY_DOWN | KEY_X) => app.settings_sel = (app.settings_sel + 1).min(3),
                 (Screen::Settings, KEY_ENTER | KEY_LEFT | KEY_RIGHT | KEY_Z | KEY_C) if app.settings_sel == 3 => {
@@ -3629,34 +3714,7 @@ fn main() {
                 (Screen::Macro, KEY_N) => app.name_in = Some(name_input::NameInput::new(&app.mac.name)),
                 (Screen::Macro, KEY_I) => app.input = Some((Input::Code, String::new())),
                 (Screen::Macro, KEY_K) => app.screen = Screen::MacroShare,
-                (Screen::Macro, KEY_W) => {
-                    // 読み込んだマクロ(サンプル以外)は同じファイルに上書き。新しいマクロとサンプルを直したものは、名前から新しいファイルにする
-                    let own = app.mac_stem.clone().filter(|s| !macros::is_sample(s));
-                    let target = own.clone().or_else(|| macros::file_stem(&app.mac.name));
-                    if app.mac.name.trim().is_empty() || target.is_none() {
-                        app.name_in = Some(name_input::NameInput::new(""));
-                        app.banner = Some(("名前を付けてから保存します".into(), Instant::now()));
-                    } else if own.is_none() && target.as_deref().is_some_and(macros::is_sample) {
-                        app.name_in = Some(name_input::NameInput::new(&app.mac.name));
-                        app.banner = Some(("サンプルは書き換えません。別の名前を付けて保存します".into(), Instant::now()));
-                    } else if own.is_none() && target.as_deref().is_some_and(macros::exists) {
-                        app.name_in = Some(name_input::NameInput::new(&app.mac.name));
-                        app.banner = Some(("同じ名前のマクロがあります。別の名前を付けてください".into(), Instant::now()));
-                    } else {
-                        let stem = target.unwrap_or_default();
-                        match macros::save_as(&app.mac, &stem) {
-                            Ok(_) => {
-                                let stem = Some(stem);
-                                app.mac_stem = stem.clone();
-                                if app.mac_on {
-                                    save_active_macro(stem.as_deref());
-                                }
-                                app.banner = Some((format!("SDに保存しました: {}", app.mac.name), Instant::now()));
-                            }
-                            Err(e) => app.banner = Some((format!("保存できません: {e}"), Instant::now())),
-                        }
-                    }
-                }
+                (Screen::Macro, KEY_W) => save_macro(&mut app),
                 (Screen::Macro, KEY_O) => {
                     // 2 つ目からの条件: 前の条件と AND / OR のどちらでつなぐか
                     if app.mac_sel > 0 && app.mac_sel < app.mac.conds.len() {
@@ -3705,15 +3763,11 @@ fn main() {
                     app.screen = Screen::About;
                 }
                 (s, KEY_P) => {
-                    if !matches!(s, Screen::Help | Screen::Settings | Screen::About | Screen::Notify) {
-                        app.back = s;
-                    }
+                    remember_overlay_origin(&mut app, s);
                     app.screen = Screen::Settings;
                 }
                 (s, KEY_H) => {
-                    if !matches!(s, Screen::Help | Screen::Settings | Screen::About) {
-                        app.back = s;
-                    }
+                    remember_overlay_origin(&mut app, s);
                     app.screen = Screen::Help;
                     app.help_page = 0;
                 }
@@ -4020,6 +4074,7 @@ fn main() {
         let mut st = store.lock().unwrap();
         // the day on screen, after this round's keys: the loader fetches a past day only while it is shown
         st.view = add_days(&jst_now().0, app.day_ofs);
+        settle_banner(&mut app, round_screen, had_keys);
         let before = app.banner.as_ref().map(|b| b.1);
         check_alerts(&mut app, &st, &perms);
         check_late_alerts(&mut app, &st, &perms);
@@ -4243,6 +4298,106 @@ mod scratched_before_tests {
         assert!(alert_body(&item, Some(&pred), &perms, None, true).contains(&format!("約{}%", SELECT_ROI_DIRECT)));
     }
 
+    /// 画面の状態だけの App(試験用)。
+    fn bare_app() -> App {
+        App {
+            screen: Screen::Macro, back: Screen::Races, overlay_back: Screen::Venues, day_ofs: 0, venue_sel: 0, race_sel: 0, frozen_from: None, scroll: 0, show_box: false,
+            marks: HashSet::new(), alerted: HashSet::new(), auto_try: HashMap::new(), jump_to: None, auto_hour: std::collections::VecDeque::new(), banner: None, before_race: None, sim: None, before_goto_sim: false, sim_refetch: None, muted: false, vol: 1, status: Status::default(), help_page: 0,
+            scratched: HashMap::new(), by_time: false, upcoming: false, only_b1: false, settings_sel: 0, about_page: 0, notifier: None, ncfg: notify::Config::default(), notify_sel: 0, text_in: None, banner_origin: None, banner_seen: None,
+            mac: macros::Macro::default(), mac_stem: None, mac_on: false, mac_sel: 0, mac_part: 0, mac_scroll: 0, only_mac: false, input: None,
+            name_in: None, anthy: None, load_names: vec![], load_sel: 0, del_armed: None,
+        }
+    }
+
+    #[test]
+    fn naming_a_macro_saves_it_and_renaming_a_saved_one_overwrites_its_file() {
+        let _g = macros::HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!("km-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::env::set_var("HOME", &home);
+        let mut app = bare_app();
+        app.mac = macros::Macro { name: "新しい".into(), conds: vec![macros::Cond::new(macros::Field::Star)], actions: macros::Actions::default() };
+        save_macro(&mut app);
+        let first = app.mac_stem.clone().expect("名前を決めると保存される");
+        assert!(macros::exists(&first));
+        assert_eq!(macros::load(&first).unwrap().name, "新しい");
+        // 保存したマクロの名前を変えて決めると、同じファイルに上書きする(増えない)
+        let before = macros::list().len();
+        app.mac.name = "変えた名前".into();
+        save_macro(&mut app);
+        assert_eq!(app.mac_stem.as_deref(), Some(first.as_str()));
+        assert_eq!(macros::load(&first).unwrap().name, "変えた名前");
+        assert_eq!(macros::list().len(), before);
+        assert!(app.banner.as_ref().is_some_and(|(m, _)| m.contains("変えた名前")), "保存したことが画面に出る");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn macro_alerts_wait_until_the_macro_screen_is_closed() {
+        let perms = model::perms();
+        let (today, _) = jst_now();
+        let boat = || Some(data::Boat { grade: "B1".into(), nw: 5.0, ..Default::default() });
+        let race = Race { venue: 9, rno: 12, name: "予選".into(), deadline: "23:59".into(), day: 2, venue_zero: 0.0, boats: vec![boat(), boat(), boat(), boat(), boat(), boat()] };
+        let pred = Prediction { p: vec![0.01; 120], top3: [0.5; 6], four: vec![0, 1, 2, 3], line: vec![0, 1, 2, 3, 4, 5], p_line: 0.3, star: 3, ..Default::default() };
+        let late = macros::Late { et: [None; 6], wind: None, wave: None, stab: false, changed: false, pred: Some(pred.clone()), seq: 1 };
+        let item = Item { race, pred: Some(pred), grade: "Ippan".into(), day_level: None, avg_st: [0.165; 6], x: None, late: Some(late), yellow_off: 0 };
+        let mut st = Store::default();
+        st.days.insert(today.clone(), Day { ymd: today.clone(), items: vec![item], ..Default::default() });
+        let mut app = bare_app();
+        // 直前の予想の★が 1 以上のレースに、直前情報で通知するマクロ。マクロの画面で直している途中
+        app.mac = macros::Macro {
+            name: "x".into(),
+            conds: vec![macros::Cond { field: macros::Field::DStar, op: macros::Op::Ge, value: 1.0, or: false, open: 0, close: 0 }],
+            actions: macros::Actions { notify_late: true, ..macros::Actions::default() },
+        };
+        app.mac_on = true;
+        app.screen = Screen::Macro;
+        check_late_alerts(&mut app, &st, &perms);
+        assert!(app.alerted.is_empty() && app.banner.is_none(), "直している間は通知しない");
+        // 画面を出たら、いまの条件で通知する
+        app.screen = Screen::Races;
+        check_late_alerts(&mut app, &st, &perms);
+        assert_eq!(app.alerted.len(), 1);
+        assert!(app.banner.is_some());
+    }
+
+    #[test]
+    fn a_note_from_the_macro_screen_goes_when_the_screen_changes_but_an_alert_stays() {
+        let mut app = bare_app();
+        // マクロの画面で保存した知らせ
+        app.banner = Some(("SDに保存しました: x".into(), Instant::now()));
+        settle_banner(&mut app, Screen::Macro, true);
+        assert!(app.banner.is_some());
+        // 同じ種類の画面(マクロの一覧)に移っても、残る
+        app.screen = Screen::MacroLoad;
+        settle_banner(&mut app, Screen::Macro, true);
+        assert!(app.banner.is_some());
+        // Esc で一覧に出たら消える
+        app.screen = Screen::Races;
+        settle_banner(&mut app, Screen::MacroLoad, true);
+        assert!(app.banner.is_none());
+        // 締切の通知(キー操作で出たのでない知らせ)は、画面が変わっても残る
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        app.banner = Some(("5分前 戸田 9R".into(), Instant::now()));
+        settle_banner(&mut app, Screen::Macro, false);
+        app.screen = Screen::Venues;
+        settle_banner(&mut app, Screen::Races, false);
+        assert!(app.banner.is_some());
+    }
+
+    #[test]
+    fn help_and_settings_return_to_where_they_were_opened_and_keep_the_macro_parent() {
+        let mut app = bare_app();
+        // マクロの画面から P(設定)を開いて Esc で戻っても、マクロの画面の Esc は一覧へ戻れる
+        remember_overlay_origin(&mut app, Screen::Macro);
+        assert_eq!((app.overlay_back, app.back), (Screen::Macro, Screen::Races));
+        // 設定からさらに説明を開いても、戻る先は変わらない
+        remember_overlay_origin(&mut app, Screen::Settings);
+        assert_eq!(app.overlay_back, Screen::Macro);
+        remember_overlay_origin(&mut app, Screen::Detail);
+        assert_eq!(app.overlay_back, Screen::Detail);
+    }
+
     #[test]
     fn the_result_line_carries_the_picks() {
         let perms = model::perms();
@@ -4418,9 +4573,9 @@ mod day_tests {
     fn days_go_from_a_week_ago_to_tomorrow() {
         let st = Store::default();
         let mut app = App {
-            screen: Screen::Venues, back: Screen::Venues, day_ofs: 0, venue_sel: 3, race_sel: 2, frozen_from: None, scroll: 1, show_box: false,
+            screen: Screen::Venues, back: Screen::Venues, overlay_back: Screen::Venues, day_ofs: 0, venue_sel: 3, race_sel: 2, frozen_from: None, scroll: 1, show_box: false,
             marks: HashSet::new(), alerted: HashSet::new(), auto_try: HashMap::new(), jump_to: None, auto_hour: std::collections::VecDeque::new(), banner: None, before_race: None, sim: None, before_goto_sim: false, sim_refetch: None, muted: false, vol: 1, status: Status::default(), help_page: 0,
-            scratched: HashMap::new(), by_time: false, upcoming: false, only_b1: false, settings_sel: 0, about_page: 0, notifier: None, ncfg: notify::Config::default(), notify_sel: 0, text_in: None,
+            scratched: HashMap::new(), by_time: false, upcoming: false, only_b1: false, settings_sel: 0, about_page: 0, notifier: None, ncfg: notify::Config::default(), notify_sel: 0, text_in: None, banner_origin: None, banner_seen: None,
             mac: macros::Macro::default(), mac_stem: None, mac_on: false, mac_sel: 0, mac_part: 0, mac_scroll: 0, only_mac: false,
             input: None, name_in: None, anthy: None, load_names: vec![], load_sel: 0, del_armed: None,
         };
@@ -4499,9 +4654,9 @@ mod preview {
         let mut store = Store::default();
         store.days.insert(ymd.clone(), Day { ymd: ymd.clone(), prog: vec![], table_asof: String::new(), day_ref: None, items, results: Some(results) });
         let mut app = App {
-            screen: Screen::Macro, back: Screen::Venues, day_ofs: -1, venue_sel: 0, race_sel: 0, frozen_from: None, scroll: 0, show_box: false,
+            screen: Screen::Macro, back: Screen::Venues, overlay_back: Screen::Macro, day_ofs: -1, venue_sel: 0, race_sel: 0, frozen_from: None, scroll: 0, show_box: false,
             marks: HashSet::new(), alerted: HashSet::new(), auto_try: HashMap::new(), jump_to: None, auto_hour: std::collections::VecDeque::new(), banner: None, before_race: None, sim: None, before_goto_sim: false, sim_refetch: None, muted: false, vol: 1, status: Status::default(), help_page: 7 - 1,
-            scratched: HashMap::new(), by_time: false, upcoming: false, only_b1: false, settings_sel: 0, about_page: 0, notifier: None, ncfg: notify::Config::default(), notify_sel: 0, text_in: None,
+            scratched: HashMap::new(), by_time: false, upcoming: false, only_b1: false, settings_sel: 0, about_page: 0, notifier: None, ncfg: notify::Config::default(), notify_sel: 0, text_in: None, banner_origin: None, banner_seen: None,
             mac: macros::Macro { name: "A1in1".into(), conds: vec![
                 macros::Cond { field: macros::Field::Star, op: macros::Op::Ge, value: 3.0, or: false, open: 0, close: 0 },
                 macros::Cond { field: macros::Field::BoatGrade(0), op: macros::Op::Eq, value: 0.0, or: false, open: 1, close: 0 },

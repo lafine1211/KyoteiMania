@@ -1,7 +1,7 @@
 //! マクロ: 利用者が端末の画面で組む条件と、条件に合ったレースへの動き。SD に名前を付けて保存し、読み込む。
 //!
 //! 条件は「項目・比べ方・値」の組で、すべてを満たすレースが当てはまる(AND)。項目は前日に分かる情報だけ
-//! (番組表、予想、節のグレード)。動きは、一覧の絞り込み、締切の通知の自動登録、一覧の印、成績の集計。
+//! (番組表、予想、節のグレード)。動きは、一覧の絞り込み、当てはまるレースの締切前の通知、一覧の印、成績の集計。
 use crate::data::Race;
 use crate::model::Prediction;
 use serde::{Deserialize, Serialize};
@@ -136,7 +136,7 @@ pub fn all_fields() -> Vec<Field> {
     v.extend(late_fields());
     let at = v.iter().position(|f| *f == Field::DPLine).map(|i| i + 1).unwrap_or(v.len());
     v.insert(at, Field::DPicks);
-    // 当日(直前)の黄色の★の数は、直前の予想の★の数の次
+    // 直前の黄色の★の数は、直前の★の数の次
     let at = v.iter().position(|f| *f == Field::DStar).map(|i| i + 1).unwrap_or(v.len());
     v.insert(at, Field::DYellowN);
     v
@@ -205,7 +205,7 @@ pub fn field_name(f: Field) -> String {
     use Field::*;
     let lane = |l: Lane| format!("{}号艇の", l + 1);
     match f {
-        Star => "★の数".into(),
+        Star => "前日の★の数".into(),
         Yellow => "黄色の★".into(),
         Venue => "会場".into(),
         RaceNo => "レース番号".into(),
@@ -213,7 +213,7 @@ pub fn field_name(f: Field) -> String {
         Grade => "節のグレード".into(),
         Class => "レースの種類".into(),
         Day => "節の日目".into(),
-        PLine => "本線の確率(%)".into(),
+        PLine => "前日の本線の確率(%)".into(),
         PBox => "ボックスの確率(%)".into(),
         TopWin => "本命の1着確率(%)".into(),
         TopBoat => "本命の艇番".into(),
@@ -240,12 +240,12 @@ pub fn field_name(f: Field) -> String {
         Wave => "波高(cm)・直前".into(),
         Stab => "安定板使用・直前".into(),
         Changed => "進入が枠なりでない・直前".into(),
-        DStar => "直前の予想の★の数".into(),
-        DPLine => "直前の予想の本線の確率(%)".into(),
-        Picks => "厳選の点数(0 は厳選なし)".into(),
-        DPicks => "直前の予想の厳選の点数".into(),
+        DStar => "直前の★の数".into(),
+        DPLine => "直前の本線の確率(%)".into(),
+        Picks => "前日の厳選の点数(0 は厳選なし)".into(),
+        DPicks => "直前の厳選の点数".into(),
         YellowN => "前日の黄色の★の数(0 はなし)".into(),
-        DYellowN => "当日の黄色の★の数・直前".into(),
+        DYellowN => "直前の黄色の★の数".into(),
     }
 }
 
@@ -800,6 +800,10 @@ pub fn record(stem: &str, ymd: &str, r: &DayResult) {
     }
 }
 
+/// 試験で HOME を差し替える間の鍵(HOME はプロセスで 1 つ)。
+#[cfg(test)]
+pub static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 // ---------- サンプル ----------
 
 /// 使い方の例のマクロ(回収率が上がる条件ではない)。それぞれ、別の項目や使い方の例にしてある。
@@ -813,7 +817,7 @@ pub fn samples() -> Vec<Macro> {
             conds: vec![c(Field::BoatGrade(0), Op::Eq, 0.0), c(Field::TopBoat, Op::Eq, 1.0), c(Field::TopWin, Op::Ge, 60.0)],
             actions: act(false),
         },
-        // 時刻と★の項目と、動き「締切の通知を自動で付ける」
+        // 時刻と★の項目と、動き「当てはまるレースの締切5分前・3分前に通知」
         Macro {
             name: "17時以降★4".into(),
             conds: vec![c(Field::Hour, Op::Ge, 17.0), c(Field::Star, Op::Ge, 4.0)],
@@ -825,21 +829,21 @@ pub fn samples() -> Vec<Macro> {
             conds: vec![c(Field::YellowN, Op::Ge, 3.0)],
             actions: act(false),
         },
-        // 前日の黄色の★の数と、当日(直前情報のあと)の黄色の★の数を、両方使う例
+        // 前日の黄色の★の数と、直前(直前情報のあと)の黄色の★の数を、両方使う例
         Macro {
-            name: "前日も当日も黄色の★".into(),
+            name: "前日も直前も黄色の★".into(),
             conds: vec![c(Field::YellowN, Op::Ge, 1.0), c(Field::DYellowN, Op::Ge, 1.0)],
             actions: act(false),
         },
-        // 前日も当日も、黄色の★が 3 つ以上(★の得点が全レースの上位 3% 以内)
+        // 前日も直前も、黄色の★が 3 つ以上(★の得点が全レースの上位 3% 以内)
         Macro {
-            name: "前日も当日も黄色の★3つ以上".into(),
+            name: "前日も直前も黄色の★3つ以上".into(),
             conds: vec![c(Field::YellowN, Op::Ge, 3.0), c(Field::DYellowN, Op::Ge, 3.0)],
             actions: act(false),
         },
         // 4R を除く例。レース番号に「以外」はないので、「3R 以下」か「5R 以上」を、かっこで 1 つにまとめる
         Macro {
-            name: "前日も当日も黄色の★3つ以上・4R除く".into(),
+            name: "前日も直前も黄色の★3つ以上・4R除く".into(),
             conds: vec![
                 c(Field::YellowN, Op::Ge, 3.0),
                 c(Field::DYellowN, Op::Ge, 3.0),
@@ -897,6 +901,9 @@ fn retired_samples() -> Vec<(&'static str, SampleConds)> {
         ("黄色★の目安が高め", vec![(Field::YellowN, Op::Ge, 1.0), (Field::YellowN, Op::Ge, 1.0)]),
         ("黄色の★", vec![(Field::YellowN, Op::Ge, 1.0), (Field::Star, Op::Ge, 3.0)]),
         ("4艇に絞れた黄色★", vec![(Field::YellowN, Op::Ge, 1.0), (Field::Spread45, Op::Ge, 20.0)]),
+        ("前日も当日も黄色の★", vec![(Field::YellowN, Op::Ge, 1.0), (Field::DYellowN, Op::Ge, 1.0)]),
+        ("前日も当日も黄色の★3つ以上", vec![(Field::YellowN, Op::Ge, 3.0), (Field::DYellowN, Op::Ge, 3.0)]),
+        ("前日も当日も黄色の★3つ以上・4R除く", vec![(Field::YellowN, Op::Ge, 3.0), (Field::DYellowN, Op::Ge, 3.0), (Field::RaceNo, Op::Le, 3.0), (Field::RaceNo, Op::Ge, 5.0)]),
     ]
 }
 
@@ -1105,7 +1112,6 @@ mod tests {
     use super::*;
 
     /// The tests that point HOME at a scratch folder run one at a time.
-    static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use crate::data::Boat;
 
     fn race() -> Race {
@@ -1156,7 +1162,7 @@ mod tests {
         install_samples();
         let names: Vec<String> = list_named().into_iter().map(|(_, n)| n).collect();
         assert!(!names.contains(&"黄色の★".to_string()), "前の版で消したサンプルは戻さない");
-        for n in ["黄色の★3つ以上", "前日も当日も黄色の★", "前日も当日も黄色の★3つ以上", "前日も当日も黄色の★3つ以上・4R除く", "上位3艇が1〜4号艇", "軸1号艇で絞れた", "前日も直前も★5", "前日も直前も★5で厳選2点", "★5×★5展示最速+前半R+特選/モーター", "1号艇A1で本命", "17時以降★4", "mine"] {
+        for n in ["黄色の★3つ以上", "前日も直前も黄色の★", "前日も直前も黄色の★3つ以上", "前日も直前も黄色の★3つ以上・4R除く", "上位3艇が1〜4号艇", "軸1号艇で絞れた", "前日も直前も★5", "前日も直前も★5で厳選2点", "★5×★5展示最速+前半R+特選/モーター", "1号艇A1で本命", "17時以降★4", "mine"] {
             assert!(names.contains(&n.to_string()), "{n}");
         }
         assert_eq!(names.len(), 12);
@@ -1370,15 +1376,15 @@ mod tests {
     fn the_sample_with_three_yellow_stars_on_both_days_needs_both() {
         let perms = crate::model::perms();
         let (r, mut p) = (race(), pred(&perms));
-        let m = samples().into_iter().find(|m| m.name == "前日も当日も黄色の★3つ以上").expect("サンプル");
+        let m = samples().into_iter().find(|m| m.name == "前日も直前も黄色の★3つ以上").expect("サンプル");
         p.yellow = 3;
         let mut l = Late { et: [None; 6], wind: None, wave: None, stab: false, changed: false, pred: Some(p.clone()), seq: 1 };
         let view = |pre: &Prediction, late: &Late| RaceView { race: &r, pred: Some(pre), grade: "G1", perms: &perms, day_level: None, late: Some(late) }.matches(&m);
-        assert!(view(&p, &l), "前日も当日も 3");
+        assert!(view(&p, &l), "前日も直前も 3");
         let mut day_of = p.clone();
         day_of.yellow = 2;
         l.pred = Some(day_of);
-        assert!(!view(&p, &l), "当日が 2 なら当てはまらない");
+        assert!(!view(&p, &l), "直前が 2 なら当てはまらない");
         l.pred = Some(p.clone());
         let mut day_before = p.clone();
         day_before.yellow = 2;
@@ -1392,7 +1398,7 @@ mod tests {
         let perms = crate::model::perms();
         let (mut r, mut p) = (race(), pred(&perms));
         p.yellow = 3;
-        let m = samples().into_iter().find(|m| m.name == "前日も当日も黄色の★3つ以上・4R除く").expect("サンプル");
+        let m = samples().into_iter().find(|m| m.name == "前日も直前も黄色の★3つ以上・4R除く").expect("サンプル");
         let l = Late { et: [None; 6], wind: None, wave: None, stab: false, changed: false, pred: Some(p.clone()), seq: 1 };
         let mut hits = vec![];
         for rno in 1..=12 {
@@ -1409,6 +1415,27 @@ mod tests {
     }
 
     #[test]
+    fn samples_renamed_to_say_before_the_race_replace_the_old_names() {
+        let _g = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!("km-samples-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::env::set_var("HOME", &home);
+        std::fs::create_dir_all(dir()).unwrap();
+        let c = |field, op, value| Cond { field, op, value, or: false, open: 0, close: 0 };
+        // 前の版が入れた名前のサンプル(直していない)と、利用者が直したもの
+        let old = |name: &str, conds: Vec<Cond>| Macro { name: name.into(), conds, actions: Actions::default() };
+        save_as(&old("前日も当日も黄色の★", vec![c(Field::YellowN, Op::Ge, 1.0), c(Field::DYellowN, Op::Ge, 1.0)]), &file_stem("前日も当日も黄色の★").unwrap()).unwrap();
+        save_as(&old("前日も当日も黄色の★3つ以上", vec![c(Field::YellowN, Op::Ge, 3.0), c(Field::DYellowN, Op::Ge, 2.0)]), &file_stem("前日も当日も黄色の★3つ以上").unwrap()).unwrap();
+        install_samples();
+        assert!(!exists(&file_stem("前日も当日も黄色の★").unwrap()), "直していない古い名前は消す");
+        assert!(exists(&file_stem("前日も当日も黄色の★3つ以上").unwrap()), "直したものは残す");
+        for n in ["前日も直前も黄色の★", "前日も直前も黄色の★3つ以上", "前日も直前も黄色の★3つ以上・4R除く"] {
+            assert!(exists(&file_stem(n).unwrap()), "{n}");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn the_yellow_count_fields_read_the_day_before_and_the_day_of() {
         let perms = crate::model::perms();
         let (r, mut p) = (race(), pred(&perms));
@@ -1417,7 +1444,7 @@ mod tests {
         let c = |f, op, value| Cond { field: f, op, value, or: false, open: 0, close: 0 };
         assert!(v.matches_cond(&c(Field::YellowN, Op::Ge, 3.0)) && !v.matches_cond(&c(Field::YellowN, Op::Ge, 4.0)) && v.matches_cond(&c(Field::YellowN, Op::Eq, 3.0)));
         assert_eq!(field_name(Field::YellowN), "前日の黄色の★の数(0 はなし)");
-        assert_eq!(field_name(Field::DYellowN), "当日の黄色の★の数・直前");
+        assert_eq!(field_name(Field::DYellowN), "直前の黄色の★の数");
         assert!(is_late(Field::DYellowN) && !is_late(Field::YellowN));
     }
 

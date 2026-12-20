@@ -177,8 +177,16 @@ pub fn boat_badge(fb: &mut Fb, t: &Text, x: i32, y: i32, boat: u32, size: i32) {
 
 // ---------- keyboard ----------
 
+/// Ctrl を押しながら J(かな・英数字の切り替え)。キーボードの Ctrl の状態を覚えて、J の代わりにこの値を返す。
+pub const KEY_CTRL_J: u16 = 0x1000 + 36;
+const KEY_LEFTCTRL: u16 = 29;
+const KEY_RIGHTCTRL: u16 = 97;
+const KEY_J: u16 = 36;
+
 pub struct Keys {
     pub file: Option<File>,
+    /// Ctrl を押している間
+    ctrl: bool,
     /// 押しっぱなしのキー(このドライバはリピートを出さないので、こちらで作る)
     held: Option<(u16, std::time::Instant, std::time::Instant)>,
 }
@@ -209,7 +217,7 @@ impl Keys {
     pub fn open() -> Keys {
         let file = find_keyboard()
             .and_then(|p| OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(p).ok());
-        Keys { file, held: None }
+        Keys { file, ctrl: false, held: None }
     }
     /// Key codes pressed (or auto-repeated) since the last call.
     pub fn poll(&mut self) -> Vec<u16> {
@@ -220,8 +228,13 @@ impl Keys {
             let typ = u16::from_le_bytes([ev[16], ev[17]]);
             let code = u16::from_le_bytes([ev[18], ev[19]]);
             let val = i32::from_le_bytes([ev[20], ev[21], ev[22], ev[23]]);
+            if typ == 1 && matches!(code, KEY_LEFTCTRL | KEY_RIGHTCTRL) {
+                // Ctrl だけでは何も起きない。押している間の状態を覚える
+                self.ctrl = val != 0;
+                continue;
+            }
             if typ == 1 && (val == 1 || val == 2) {
-                out.push(code);
+                out.push(if self.ctrl && code == KEY_J { KEY_CTRL_J } else { code });
             }
             if typ == 1 && val == 1 {
                 let now = std::time::Instant::now();

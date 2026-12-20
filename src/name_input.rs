@@ -35,6 +35,8 @@ struct Conv {
 
 pub struct NameInput {
     pub text: String,
+    /// 文字を入れる位置(`text` の先頭から数えた文字数。0 は先頭、文字数は末尾)。
+    cursor: usize,
     pub kana_on: bool,
     rb: RomajiBuffer,
     conv: Option<Conv>,
@@ -44,7 +46,38 @@ impl NameInput {
     /// 英数字だけの名前は英数字で、それ以外(空を含む)はかなで始める。
     pub fn new(text: &str) -> Self {
         let kana_on = text.is_empty() || !text.is_ascii();
-        NameInput { text: text.to_string(), kana_on, rb: RomajiBuffer::new(), conv: None }
+        NameInput { text: text.to_string(), cursor: text.chars().count(), kana_on, rb: RomajiBuffer::new(), conv: None }
+    }
+
+    /// カーソルの前と後ろの確定した文字(打っているかなは、この間に入る)。
+    pub fn before_after(&self) -> (String, String) {
+        (self.text.chars().take(self.cursor).collect(), self.text.chars().skip(self.cursor).collect())
+    }
+
+    fn byte_at(&self, chars: usize) -> usize {
+        self.text.char_indices().nth(chars).map(|(i, _)| i).unwrap_or(self.text.len())
+    }
+
+    /// カーソルの位置に文字を入れて、カーソルを入れた文字の後ろへ。
+    fn insert(&mut self, s: &str) {
+        let at = self.byte_at(self.cursor);
+        self.text.insert_str(at, s);
+        self.cursor += s.chars().count();
+    }
+
+    /// カーソルの前の 1 文字を消す。
+    fn delete_before(&mut self) {
+        if self.cursor > 0 {
+            let (a, b) = (self.byte_at(self.cursor - 1), self.byte_at(self.cursor));
+            self.text.replace_range(a..b, "");
+            self.cursor -= 1;
+        }
+    }
+
+    /// 打っているかなを確定して、文字にする。
+    fn flush_kana(&mut self) {
+        let s = self.rb.flush(KanaMode::Hiragana);
+        self.insert(&s);
     }
 
     pub fn converting(&self) -> bool {
@@ -74,12 +107,13 @@ impl NameInput {
     fn commit(&mut self, engine: &mut Option<AnthyEngine>) {
         if let Some(c) = self.conv.take() {
             for s in &c.segs {
-                self.text.push_str(s.current());
+                self.insert(s.current());
             }
             if let Some(e) = engine.as_mut() {
                 e.commit(&c.segs);
             }
             self.text = self.text.chars().take(MAX).collect();
+            self.cursor = self.cursor.min(self.text.chars().count());
         }
     }
 
@@ -129,23 +163,31 @@ impl NameInput {
         match k {
             Key::Esc => return Done::Cancel,
             Key::Tab => {
-                let s = self.rb.flush(KanaMode::Hiragana);
-                self.text.push_str(&s);
+                self.flush_kana();
                 self.kana_on = !self.kana_on;
+            }
+            // カーソルを動かす。打っているかなは、先に確定する
+            Key::Left => {
+                self.flush_kana();
+                self.cursor = self.cursor.saturating_sub(1);
+            }
+            Key::Right => {
+                self.flush_kana();
+                self.cursor = (self.cursor + 1).min(self.text.chars().count());
             }
             Key::Char(ch) => {
                 if self.len() < MAX {
                     if self.kana_on {
                         self.rb.push(ch, KanaMode::Hiragana);
                     } else {
-                        self.text.push(ch);
+                        self.insert(&ch.to_string());
                     }
                 }
             }
             Key::Space => {
                 if self.rb.is_empty() {
                     if self.len() < MAX {
-                        self.text.push(' ');
+                        self.insert(" ");
                     }
                 } else {
                     let kana = self.rb.flush(KanaMode::Hiragana);
@@ -158,11 +200,10 @@ impl NameInput {
                 if self.rb.is_empty() {
                     return Done::Accept(self.text.trim().to_string());
                 }
-                let s = self.rb.flush(KanaMode::Hiragana);
-                self.text.push_str(&s);
+                self.flush_kana();
             }
             Key::Back if !self.rb.backspace() => {
-                self.text.pop();
+                self.delete_before();
             }
             _ => {}
         }
@@ -198,6 +239,46 @@ mod tests {
         n.key(Key::Tab, &mut e); // 英数字へ
         typ(&mut n, &mut e, "a1");
         assert!(matches!(n.key(Key::Enter, &mut e), Done::Accept(s) if s == "ほんめいa1"));
+    }
+
+    #[test]
+    fn the_cursor_moves_and_edits_in_the_middle() {
+        let mut e = None;
+        let mut n = NameInput::new("abcd");
+        n.key(Key::Left, &mut e);
+        n.key(Key::Left, &mut e);
+        typ(&mut n, &mut e, "X");
+        assert_eq!(n.before_after(), ("abX".to_string(), "cd".to_string()));
+        n.key(Key::Back, &mut e);
+        assert_eq!((n.text.as_str(), n.before_after().0.as_str()), ("abcd", "ab"));
+        n.key(Key::Right, &mut e);
+        typ(&mut n, &mut e, "Y");
+        assert_eq!(n.text, "abcYd");
+        // 端を越えて動かない
+        for _ in 0..10 {
+            n.key(Key::Right, &mut e);
+        }
+        assert_eq!(n.before_after().1, "");
+        for _ in 0..10 {
+            n.key(Key::Left, &mut e);
+        }
+        assert_eq!(n.before_after().0, "");
+        n.key(Key::Back, &mut e);
+        assert_eq!(n.text, "abcYd", "先頭では消すものがない");
+        // かなを打っている途中で動かすと、かなを確定してから動く
+        let mut n = NameInput::new("");
+        typ(&mut n, &mut e, "ka");
+        n.key(Key::Left, &mut e);
+        assert_eq!(n.text, "か");
+        assert_eq!(n.before_after(), (String::new(), "か".to_string()));
+        typ(&mut n, &mut e, "ki");
+        assert_eq!(n.preedit().0, "き");
+        n.key(Key::Enter, &mut e);
+        assert_eq!(n.text, "きか", "カーソルの位置に入る");
+        // 日本語と英数字の切り替え(Ctrl+J は Tab と同じ)
+        assert!(n.kana_on);
+        n.key(Key::Tab, &mut e);
+        assert!(!n.kana_on);
     }
 
     #[test]
