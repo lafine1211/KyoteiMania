@@ -4,6 +4,8 @@ use serde::Deserialize;
 use std::collections::HashMap;
 
 pub const NF: usize = 85;
+/// 展示のあとに分かる特徴の数(展示タイム、風と波、進入)。直前版の重みは、NF + NX 個を使う。
+pub const NX: usize = 16;
 const LANE_W: [f64; 6] = [0.55, 0.14, 0.12, 0.11, 0.05, 0.02];
 const LANE_P2: [f64; 6] = [0.72, 0.38, 0.33, 0.30, 0.17, 0.10];
 
@@ -36,9 +38,115 @@ pub struct Params {
     /// 重みは学習したときの読み方で計算する。
     #[serde(default)]
     pub rclass: String,
+    /// ★だけに効く、当たりにくい条件の補正(本線の確率を logit でずらす量)。キー: final(優勝戦)、v2(戸田)、v3(江戸川)、wave5(波 5〜9cm)、wave10(波 10cm 以上)。
+    #[serde(default)]
+    pub star_shift: HashMap<String, f64>,
+    /// ★の付け方(厳選の回収率の予測)。厳選のあるレースは、予測した回収率の高い順に★1〜★5。厳選のないレースは★1。ない(空)とき: 確率から付けた★のまま。
+    #[serde(default)]
+    pub pick_score: Option<PickScore>,
+    /// 黄色の★の区切り(★の得点の上位 5%・4%・3%・2%・1% の下限。小さい順)。得点が区切り以上の数だけ、黄色の★をつける(0〜5)。
+    /// 前日と直前は、それぞれの得点で同じ割合を使う。
+    #[serde(default)]
+    pub yellow_cuts: Vec<f64>,
+}
+
+/// 厳選の回収率を予測する式(リッジ回帰)。項目の並びは `pick_features`。z = (項目 − mu) / sd、得点 = w・z。
+/// ★は 1 + (cuts のうち得点以下の数)。
+#[allow(dead_code)]
+#[derive(Deserialize, Clone)]
+pub struct PickScore {
+    pub w: Vec<f64>,
+    pub mu: Vec<f64>,
+    pub sd: Vec<f64>,
+    pub cuts: Vec<f64>,
+}
+
+/// 厳選の買い目の確率(補正後)のしきい値。
+pub const PICK_TH: f64 = 0.12;
+
+/// 厳選の点数(確率 12% 以上の買い目を、確率の高い順に最大 2 点)。
+pub fn pick_count(p: &Prediction) -> usize {
+    p.p.iter().filter(|&&v| v >= PICK_TH).count().min(2)
+}
+
+/// 厳選の買い目(perms の添字)。確率の高い順に、12% 以上のものを最大 2 点。
+pub fn picks(p: &Prediction) -> Vec<usize> {
+    let mut v: Vec<usize> = (0..p.p.len()).filter(|&i| p.p[i] >= PICK_TH).collect();
+    v.sort_by(|&a, &b| p.p[b].partial_cmp(&p.p[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+    v.truncate(2);
+    v
+}
+
+/// レースの種類(厳選の補正の条件)。優勝戦、準優、特選、予選、一般。
+pub fn race_type(name: &str) -> &'static str {
+    if name.contains("優勝") && !name.contains('準') {
+        "優勝"
+    } else if name.contains("準優") {
+        "準優"
+    } else if name.contains("特選") {
+        "特選"
+    } else if name.contains("予選") {
+        "予選"
+    } else {
+        "一般"
+    }
+}
+
+/// 厳選の回収率を予測する項目(厳選のあるレースだけ。ないときは None)。p.star は、確率から付けた★(star_shift 込み)。
+/// 並び: 定数、厳選の確率の合計、1 点目の確率、点数、頭が 1 号艇の割合、頭が 4〜6 号艇の割合、確率の上位 4 点の合計、元の★、場(24)、レース番号(12)、種類(優勝・準優・特選・予選・一般)。
+pub fn pick_features(p: &Prediction, race_name: &str, venue: u32, rno: u32) -> Option<Vec<f64>> {
+    static PERMS: std::sync::OnceLock<Vec<[usize; 3]>> = std::sync::OnceLock::new();
+    let perms = PERMS.get_or_init(perms);
+    let sel = picks(p);
+    if sel.is_empty() {
+        return None;
+    }
+    let n = sel.len() as f64;
+    let ps: Vec<f64> = sel.iter().map(|&i| p.p[i]).collect();
+    let head = |f: &dyn Fn(usize) -> bool| sel.iter().filter(|&&i| f(perms[i][0])).count() as f64 / n;
+    let mut order: Vec<usize> = (0..p.p.len()).collect();
+    order.sort_by(|&a, &b| p.p[b].partial_cmp(&p.p[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+    let top4: f64 = order.iter().take(4).map(|&i| p.p[i]).sum();
+    let mut f = vec![1.0, ps.iter().sum(), ps[0], n, head(&|h| h == 0), head(&|h| h >= 3), top4, p.star as f64];
+    f.extend((1..=24).map(|v| (venue == v) as u8 as f64));
+    f.extend((1..=12).map(|r| (rno == r) as u8 as f64));
+    f.extend(["優勝", "準優", "特選", "予選", "一般"].iter().map(|t| (race_type(race_name) == *t) as u8 as f64));
+    Some(f)
 }
 
 impl Params {
+    /// 当たりにくい条件(優勝戦、江戸川、戸田、波の高さ)に当てはまるぶん、本線の確率をずらして★をつけ直す。
+    /// 確率や買い目、的中の目安(日の水準)は変えない。波は直前情報があるときだけ(wave が None なら見ない)。
+    pub fn restar(&self, p: &mut Prediction, race_name: &str, venue: u32, rno: u32, wave: Option<f64>) {
+        let g = |k: &str| self.star_shift.get(k).copied().unwrap_or(0.0);
+        let mut s = 0.0;
+        if race_name.contains("優勝") && !race_name.contains('準') {
+            s += g("final");
+        }
+        match venue {
+            2 => s += g("v2"),
+            3 => s += g("v3"),
+            _ => {}
+        }
+        match wave {
+            Some(w) if w >= 10.0 => s += g("wave10"),
+            Some(w) if w >= 5.0 => s += g("wave5"),
+            _ => {}
+        }
+        if s != 0.0 {
+            let q = p.p_line.clamp(1e-6, 1.0 - 1e-6);
+            let shifted = 1.0 / (1.0 + (-((q / (1.0 - q)).ln() + s)).exp());
+            p.star = 1 + self.cuts.iter().filter(|&&c| c <= shifted).count() as u8;
+        }
+        // 厳選の回収率の予測で★を付け直す(厳選のないレースは★1)
+        if let Some(ps) = &self.pick_score {
+            let z = pick_features(p, race_name, venue, rno).map(|x| x.iter().zip(&ps.w).zip(ps.mu.iter().zip(&ps.sd)).map(|((v, w), (m, d))| (v - m) / d * w).sum::<f64>());
+            p.star = z.map_or(1, |z| 1 + ps.cuts.iter().filter(|&&c| c <= z).count() as u8);
+            // 黄色の★: 厳選のあるレースだけ。得点の上位 5% で 1 つ、4% で 2 つ、3% で 3 つ、2% で 4 つ、1% で 5 つ
+            p.yellow = z.map_or(0, |z| self.yellow_cuts.iter().filter(|&&c| c <= z).count() as u8);
+        }
+    }
+
     pub fn rclass_fixed(&self) -> bool {
         self.rclass == "fixed"
     }
@@ -54,22 +162,20 @@ pub struct Band {
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct DayRef {
     pub all: Band,
-    pub yellow: Band,
 }
 
-/// 毎日の表で配られる線。線は、その重みの確率に対するものなので、重みの版(`version`、黄色の★の重みは `version_b1`)を添える。
+/// 毎日の表で配られる線。線は、その重みの確率に対するものなので、重みの版(`version`)を添える。
+/// 表にある黄色の★の線などの、ほかの項目は読まない。
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 pub struct RemoteRef {
     pub version: String,
-    pub version_b1: String,
     pub all: Band,
-    pub yellow: Band,
 }
 
 impl RemoteRef {
     /// このアプリの重みの版と同じときだけ、線を使う(重みが変わったあとに、古い線が残っても使わない)。
-    pub fn for_weights(&self, weights: &str, weights_b1: &str) -> Option<DayRef> {
-        (self.version == weights && self.version_b1 == weights_b1).then_some(DayRef { all: self.all, yellow: self.yellow })
+    pub fn for_weights(&self, weights: &str) -> Option<DayRef> {
+        (self.version == weights).then_some(DayRef { all: self.all })
     }
 }
 
@@ -78,7 +184,7 @@ pub fn effective_ref(from_table: Option<DayRef>) -> Option<DayRef> {
     from_table.or_else(|| day_ref().copied())
 }
 
-/// 全レースと黄色の★の線(同梱。読めなければ None で、比べずに平均だけを出す)。
+/// 全レースの線(同梱。読めなければ None で、比べずに平均だけを出す)。
 pub fn day_ref() -> Option<&'static DayRef> {
     static R: std::sync::OnceLock<Option<DayRef>> = std::sync::OnceLock::new();
     R.get_or_init(|| serde_json::from_str(include_str!("../model/day_ref.json")).ok()).as_ref()
@@ -129,11 +235,38 @@ pub fn params() -> Params {
     serde_json::from_str(include_str!("../model/params.json")).expect("params.json")
 }
 
-/// The earlier weights (71 features), kept for the yellow star: a race is yellow only when both sets of weights
-/// see the same four boats with a large rank distance.
-pub fn params_b1() -> &'static Params {
+/// 直前版の重み(前日までの NF 個に、展示のあとに分かる NX 個を足したもの)。展示タイムがそろった直前情報があるときに使う。
+pub fn params_direct() -> &'static Params {
     static P: std::sync::OnceLock<Params> = std::sync::OnceLock::new();
-    P.get_or_init(|| serde_json::from_str(include_str!("../model/params-b1.json")).expect("params-b1.json"))
+    P.get_or_init(|| serde_json::from_str(include_str!("../model/params-direct.json")).expect("params-direct.json"))
+}
+
+/// 展示のあとに分かる特徴(艇ごとに NX 個): 展示タイムの速さ d=(6 艇の平均-自分)×10 と、1号艇だけの d、風÷5 を艇番ごとの列に、波(cm)÷10 を艇番ごとの列に、
+/// 進入の動き(コース-枠、変わったか)。展示タイムが 6 艇ぶんそろわない(5 秒未満か 8.5 秒以上を含む)ときは d=0。
+pub fn direct_extra(et: &[Option<f64>; 6], wind: Option<f64>, wave: Option<f64>, course: &[usize; 6]) -> [[f64; NX]; 6] {
+    let ets: Vec<f64> = et.iter().flatten().copied().collect();
+    let ok = ets.len() == 6 && ets.iter().all(|&e| e > 5.0 && e < 8.5);
+    let mean = if ok { ets.iter().sum::<f64>() / 6.0 } else { 0.0 };
+    let (wind, wave) = (wind.unwrap_or(0.0), wave.unwrap_or(0.0));
+    let mut out = [[0.0; NX]; 6];
+    for j in 0..6 {
+        let d = if ok { (mean - et[j].unwrap_or(mean)) * 10.0 } else { 0.0 };
+        out[j][0] = d;
+        out[j][1] = if j == 0 { d } else { 0.0 };
+        out[j][2 + j] = wind / 5.0;
+        out[j][8 + j] = wave / 10.0;
+        let c = course[j] as f64;
+        out[j][14] = c - (j as f64 + 1.0);
+        out[j][15] = if course[j] != j + 1 { 1.0 } else { 0.0 };
+    }
+    out
+}
+
+/// 直前版の予想: 前日までの特徴 `x` に、展示のあとの特徴 `ex` を足して、直前版の重みで出す。黄色の★の判定は、前日の予想のものを使う(呼ぶ側で写す)。
+pub fn predict_direct(perms: &[[usize; 3]], x: &[[f64; NF]; 6], ex: &[[f64; NX]; 6]) -> Prediction {
+    let pr = params_direct();
+    let p = trifecta_with(pr, perms, NF + NX, &|j, k| if k < NF { x[j][k] } else { ex[j][k - NF] });
+    select(pr, perms, p, &[])
 }
 
 /// The 120 ordered trifectas, in itertools.permutations order.
@@ -163,11 +296,6 @@ fn rclass(name: &str, fixed: bool) -> i32 {
     4
 }
 
-/// The two readings give different features only for these races.
-pub fn rclass_differs(name: &str) -> bool {
-    rclass(name, true) != rclass(name, false)
-}
-
 #[cfg(test)]
 mod rclass_tests {
     use super::*;
@@ -178,9 +306,6 @@ mod rclass_tests {
         assert_eq!(rclass("準優勝戦", false), 0);
         assert_eq!(rclass("優勝戦", true), 0);
         assert_eq!(rclass("優勝戦", false), 0);
-        assert!(rclass_differs("準優勝戦") && !rclass_differs("予選") && !rclass_differs("優勝戦"));
-        // the yellow-star weights are trained with the fixed reading, the prediction weights with the old one
-        assert!(params_b1().rclass_fixed());
         assert!(!params().rclass_fixed());
     }
 }
@@ -269,8 +394,8 @@ pub struct Prediction {
     pub p_line: f64,
     pub p_box: f64,
     pub star: u8,
-    /// 勝ちやすさ(1着の確率)の上位4艇が4艇と同じで、順位の入れ替わりが大きい。ボックス向きの目安(検証中)。
-    pub b1: bool,
+    /// 黄色の★の数(0〜5)。厳選の回収率の予測の得点が、全レースの上位 5% で 1、4% で 2、3% で 3、2% で 4、1% で 5(検証中の目安)。
+    pub yellow: u8,
     /// 補正する前の、3着以内の確率と1着の確率(4艇の絞れ具合、軸、上位3艇は、これで決める)。
     pub raw_top3: [f64; 6],
     pub raw_w1: [f64; 6],
@@ -295,56 +420,24 @@ impl Prediction {
     }
 }
 
-/// 順位の入れ替わりの合計が、この値以上なら b1。
-pub const B1_MIN_DIST: u32 = 4;
-
-/// 1着の確率の上位4艇が3着以内の確率の上位4艇と同じか(agree)と、6艇の順位の差の合計(dist)。
-/// 順位は確率の大きい順、同じなら艇番の小さい順。
-pub fn agreement(perms: &[[usize; 3]], p: &[f64], top3: &[f64; 6]) -> (bool, u32) {
-    let mut w1 = [0.0f64; 6];
-    for (i, c) in perms.iter().enumerate() {
-        w1[c[0]] += p[i];
-    }
-    let ranks = |v: &[f64; 6]| {
-        let mut o: Vec<usize> = (0..6).collect();
-        o.sort_by(|&a, &b| v[b].partial_cmp(&v[a]).unwrap().then(a.cmp(&b)));
-        let mut r = [0usize; 6];
-        for (k, &j) in o.iter().enumerate() {
-            r[j] = k;
-        }
-        r
-    };
-    let (r1, r3) = (ranks(&w1), ranks(top3));
-    let agree = (0..6).all(|j| (r1[j] < 4) == (r3[j] < 4));
-    let dist = (0..6).map(|j| r1[j].abs_diff(r3[j]) as u32).sum();
-    (agree, dist)
-}
-
-/// `x_b1`: the features for the yellow-star weights when they read the race class differently (None: the same as `x`).
-pub fn predict(pr: &Params, perms: &[[usize; 3]], x: &[[f64; NF]; 6], x_b1: Option<&[[f64; NF]; 6]>) -> Prediction {
-    let mut pred = select(pr, perms, trifecta(pr, perms, x), &[]);
-    if pred.b1 {
-        let old = trifecta(params_b1(), perms, x_b1.unwrap_or(x));
-        let mut top3 = [0.0; 6];
-        for (i, c) in perms.iter().enumerate() {
-            for &j in c {
-                top3[j] += old[i];
-            }
-        }
-        let (agree, dist) = agreement(perms, &old, &top3);
-        pred.b1 = agree && dist >= B1_MIN_DIST;
-    }
-    pred
+pub fn predict(pr: &Params, perms: &[[usize; 3]], x: &[[f64; NF]; 6]) -> Prediction {
+    select(pr, perms, trifecta(pr, perms, x), &[])
 }
 
 /// The 120 trifecta probabilities. The weights use the first `pr.mu.len()` features.
 fn trifecta(pr: &Params, perms: &[[usize; 3]], x: &[[f64; NF]; 6]) -> Vec<f64> {
-    let nf = pr.mu.len().min(NF);
+    trifecta_with(pr, perms, NF, &|j, k| x[j][k])
+}
+
+/// 特徴を取り出す関数 `get(艇, 特徴の番号)` から、3連単 120 通りの確率を出す(重みの特徴の数と `nf` の小さいほうを使う)。
+#[allow(clippy::needless_range_loop)]
+fn trifecta_with(pr: &Params, perms: &[[usize; 3]], nf: usize, get: &dyn Fn(usize, usize) -> f64) -> Vec<f64> {
+    let nf = pr.mu.len().min(nf);
     let mut e = [[0.0f64; 6]; 3];
     for (s, es) in e.iter_mut().enumerate() {
         let mut u = [0.0; 6];
         for j in 0..6 {
-            u[j] = (0..nf).map(|k| (x[j][k] - pr.mu[k]) / pr.sd[k] * pr.w[s][k]).sum();
+            u[j] = (0..nf).map(|k| (get(j, k) - pr.mu[k]) / pr.sd[k] * pr.w[s][k]).sum();
         }
         let m = u.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         for (ej, uj) in es.iter_mut().zip(u) {
@@ -375,7 +468,7 @@ fn calibrated(p: &[f64], ratio: &[f64]) -> Vec<f64> {
     q
 }
 
-/// 4艇と本線の 6 点(と黄色の★の判定)は、重みから出たままの確率で選ぶ。画面に出す確率(各点、本線、ボックス、3着以内)と★は、
+/// 4艇と本線の 6 点は、重みから出たままの確率で選ぶ。画面に出す確率(各点、本線、ボックス、3着以内)と★は、
 /// 補正した確率(`pr.ratio`)で出す。
 pub fn select(pr: &Params, perms: &[[usize; 3]], mut p: Vec<f64>, scratched: &[usize]) -> Prediction {
     if !scratched.is_empty() {
@@ -398,11 +491,10 @@ pub fn select(pr: &Params, perms: &[[usize; 3]], mut p: Vec<f64>, scratched: &[u
     let mut boats: Vec<usize> = (0..6).filter(|j| !scratched.contains(j)).collect();
     boats.sort_by(|&a, &b| top3[b].partial_cmp(&top3[a]).unwrap().then(a.cmp(&b)));
     let four: Vec<usize> = boats[..4.min(boats.len())].to_vec();
-    let mut inside: Vec<usize> = (0..120).filter(|&i| perms[i].iter().all(|j| four.contains(j))).collect();
-    inside.sort_by(|&a, &b| p[b].partial_cmp(&p[a]).unwrap().then(a.cmp(&b)));
-    let line: Vec<usize> = inside[..6.min(inside.len())].to_vec();
-    let (agree, dist) = agreement(perms, &p, &top3);
-    let b1 = scratched.is_empty() && agree && dist >= B1_MIN_DIST;
+    // 本線は、120 通り全体の確率の高い 6 点。4 艇の外の艇が入ることもある
+    let mut ranked: Vec<usize> = (0..120).collect();
+    ranked.sort_by(|&a, &b| p[b].partial_cmp(&p[a]).unwrap().then(a.cmp(&b)));
+    let line: Vec<usize> = ranked[..6].to_vec();
     // 画面に出す確率は、補正したもの
     let pc = calibrated(&p, &pr.ratio);
     let mut top3c = [0.0; 6];
@@ -418,7 +510,7 @@ pub fn select(pr: &Params, perms: &[[usize; 3]], mut p: Vec<f64>, scratched: &[u
     for (i, c) in perms.iter().enumerate() {
         raw_w1[c[0]] += p[i];
     }
-    Prediction { p: pc, top3: top3c, four, line, p_line, p_box, star, b1, raw_top3: top3, raw_w1 }
+    Prediction { p: pc, top3: top3c, four, line, p_line, p_box, star, yellow: 0, raw_top3: top3, raw_w1 }
 }
 
 /// Return (in 100-yen units) of buying every combo in `bets` for 100 yen each, given the race result.
@@ -446,51 +538,35 @@ pub fn box_combos(perms: &[[usize; 3]], four: &[usize]) -> Vec<usize> {
 }
 
 #[cfg(test)]
-mod b1_tests {
+mod yellow_tests {
     use super::*;
 
-    /// 別の実装(Python)で計算した値と同じになることを確かめる。入力は 3 つの重みから作った確率。
-    fn case(e: [[f64; 6]; 3]) -> (bool, u32) {
-        let perms = perms();
-        let s: Vec<f64> = e.iter().map(|x| x.iter().sum()).collect();
-        let p: Vec<f64> = perms
-            .iter()
-            .map(|&[a, b, c]| e[0][a] / s[0] * e[1][b] / (s[1] - e[1][a]) * e[2][c] / (s[2] - e[2][a] - e[2][b]))
-            .collect();
-        let mut top3 = [0.0; 6];
-        for (i, c) in perms.iter().enumerate() {
-            for &j in c {
-                top3[j] += p[i];
-            }
-        }
-        agreement(&perms, &p, &top3)
+    /// 得点が区切り以上の数だけ、黄色の★(0〜5)。前日と直前は、それぞれの区切りで同じ割合。
+    fn tier(cuts: &[f64], z: f64) -> u8 {
+        cuts.iter().filter(|&&c| c <= z).count() as u8
     }
 
     #[test]
-    fn agreement_matches_the_reference() {
-        let same = [2.0, 1.5, 1.0, 0.5, 0.2, 0.1];
-        assert_eq!(case([same, same, same]), (true, 0));
-        assert_eq!(case([[1.0; 6]; 3]), (true, 0));
-        assert_eq!(
-            case([[3.0, 0.5, 0.4, 0.3, 1.0, 0.2], [1.0, 0.9, 0.8, 0.7, 0.6, 0.5], [0.5, 0.6, 1.8, 1.7, 0.4, 0.3]]),
-            (false, 8)
-        );
-        assert_eq!(
-            case([[0.2, 0.3, 2.5, 0.4, 0.5, 0.6], [0.9, 1.1, 1.0, 2.4, 0.5, 0.4], [0.3, 0.9, 1.2, 1.0, 1.1, 2.0]]),
-            (false, 6)
-        );
-        assert_eq!(
-            case([[2.1, 0.3, 1.7, 0.9, 2.7, 0.3], [2.1, 2.6, 0.8, 2.7, 2.6, 0.2], [2.2, 0.1, 1.6, 1.4, 0.7, 1.0]]),
-            (true, 4)
-        );
-        assert_eq!(
-            case([[1.2, 2.4, 1.0, 1.9, 1.6, 0.4], [2.3, 2.5, 1.5, 1.2, 2.8, 1.2], [2.7, 1.3, 1.2, 1.1, 0.3, 0.9]]),
-            (true, 6)
-        );
-        assert_eq!(
-            case([[2.6, 0.2, 0.5, 2.8, 2.5, 0.8], [1.1, 0.2, 0.5, 0.1, 1.8, 1.9], [0.5, 2.5, 1.5, 1.8, 2.0, 0.7]]),
-            (true, 10)
-        );
+    fn yellow_cuts_are_five_ascending_and_the_two_weights_use_the_same_shares() {
+        let own = params();
+        for pr in [&own, params_direct()] {
+            assert_eq!(pr.yellow_cuts.len(), 5);
+            assert!(pr.yellow_cuts.windows(2).all(|w| w[0] < w[1]));
+            // 黄色の★1 の下限は、★5 の下限(★の 5 区分の上端)に近い(上位 5% と ★5 の約 4.8%)
+            let star5 = *pr.pick_score.as_ref().unwrap().cuts.last().unwrap();
+            assert!((pr.yellow_cuts[0] - star5).abs() < 0.02, "{} {}", pr.yellow_cuts[0], star5);
+        }
+        assert_eq!(params().yellow_cuts.len(), params_direct().yellow_cuts.len());
+    }
+
+    #[test]
+    fn count_of_yellow_stars_follows_the_score() {
+        let c = [1.0, 2.0, 3.0, 4.0, 5.0];
+        assert_eq!(tier(&c, 0.99), 0);
+        assert_eq!(tier(&c, 1.0), 1);
+        assert_eq!(tier(&c, 3.5), 3);
+        assert_eq!(tier(&c, 5.0), 5);
+        assert_eq!(tier(&c, 9.0), 5);
     }
 }
 
@@ -532,11 +608,11 @@ mod guide_tests {
 
     #[test]
     fn table_lines_are_used_only_for_the_apps_own_weights() {
-        let r: RemoteRef = serde_json::from_str(r#"{"version":"w1","version_b1":"b1","all":{"lo":0.33,"hi":0.35},"yellow":{"lo":0.25,"hi":0.32},"note":"x"}"#).unwrap();
-        let own = r.for_weights("w1", "b1").unwrap();
+        // 表に、黄色の★の線や旧い版の項目があっても、読める(使わない)
+        let r: RemoteRef = serde_json::from_str(r#"{"version":"w1","version_b1":"2026-12-14","all":{"lo":0.33,"hi":0.35},"yellow":{"lo":0.25,"hi":0.32},"note":"x"}"#).unwrap();
+        let own = r.for_weights("w1").unwrap();
         assert_eq!(own.all, Band { lo: 0.33, hi: 0.35 });
-        assert!(r.for_weights("w2", "b1").is_none(), "other main weights");
-        assert!(r.for_weights("w1", "b2").is_none(), "other yellow-star weights");
+        assert!(r.for_weights("w2").is_none(), "other main weights");
         // 表の線が使えないときは、同梱の線
         assert_eq!(effective_ref(None), day_ref().copied());
         assert_eq!(effective_ref(Some(own)), Some(own));
@@ -545,8 +621,7 @@ mod guide_tests {
     #[test]
     fn shipped_reference_is_readable_and_ordered() {
         let r = day_ref().expect("day_ref.json");
-        assert!(r.all.lo < r.all.hi && r.yellow.lo < r.yellow.hi);
-        assert!(r.yellow.hi < r.all.lo, "yellow races have a lower hit probability");
+        assert!(r.all.lo < r.all.hi);
     }
 }
 
@@ -574,7 +649,6 @@ mod calibration_tests {
         let cal = select(&pr, &perms, some_p(&perms), &[]);
         assert_eq!(raw.four, cal.four, "4艇は、もとの確率で選ぶ");
         assert_eq!(raw.line, cal.line, "本線の 6 点も、もとの確率で選ぶ");
-        assert_eq!(raw.b1, cal.b1, "黄色の★の判定も、もとの確率");
         assert!((cal.p.iter().sum::<f64>() - 1.0).abs() < 1e-9, "補正したあとも、合計は 1");
         assert!((cal.top3.iter().sum::<f64>() - 3.0).abs() < 1e-9);
         // 本線の 6 点は 5・6 号艇を含まないので、補正で合計が 1 に戻るぶん、確率は下がる
@@ -614,5 +688,145 @@ mod calibration_tests {
         let pr = params();
         assert_eq!(pr.ratio.len(), 120);
         assert!(pr.ratio.iter().all(|&r| r > 0.0 && r < 10.0));
+    }
+
+    #[test]
+    fn direct_features_are_built_as_in_the_training() {
+        let et = [Some(6.70), Some(6.80), Some(6.80), Some(6.80), Some(6.80), Some(6.90)];
+        let ex = direct_extra(&et, Some(4.0), Some(5.0), &[2, 1, 3, 4, 5, 6]);
+        // 展示タイム: 平均 6.80 より 0.1 秒速い 1号艇は d = +1.0、遅い 6号艇は d = -1.0。1号艇だけの d の列は、1号艇にだけ入る
+        assert!((ex[0][0] - 1.0).abs() < 1e-9 && (ex[0][1] - 1.0).abs() < 1e-9);
+        assert!((ex[5][0] + 1.0).abs() < 1e-9 && ex[5][1] == 0.0);
+        // 風÷5 と 波÷10 は、艇番ごとの列に入る
+        assert!((ex[0][2] - 0.8).abs() < 1e-9 && ex[0][3] == 0.0 && (ex[0][8] - 0.5).abs() < 1e-9);
+        assert!((ex[5][7] - 0.8).abs() < 1e-9 && (ex[5][13] - 0.5).abs() < 1e-9);
+        // 進入: 1号艇が 2コース、2号艇が 1コースなら、動きは +1 と -1
+        assert_eq!((ex[0][14], ex[0][15]), (1.0, 1.0));
+        assert_eq!((ex[1][14], ex[1][15]), (-1.0, 1.0));
+        assert_eq!((ex[2][14], ex[2][15]), (0.0, 0.0));
+        // 展示タイムが 1 艇でも欠けたら、d は 0(風・波・進入だけ)
+        let mut miss = et;
+        miss[3] = None;
+        let ex = direct_extra(&miss, Some(4.0), None, &[1, 2, 3, 4, 5, 6]);
+        assert!(ex.iter().all(|r| r[0] == 0.0 && r[1] == 0.0));
+        assert!((ex[0][2] - 0.8).abs() < 1e-9 && ex[0][8] == 0.0);
+    }
+}
+
+#[cfg(test)]
+mod restar_tests {
+    use super::*;
+
+    fn pred(p_line: f64, star: u8) -> Prediction {
+        Prediction { p: vec![], top3: [0.0; 6], four: vec![], line: vec![], p_line, p_box: 0.0, star, yellow: 0, raw_top3: [0.0; 6], raw_w1: [0.0; 6] }
+    }
+
+    #[test]
+    fn star_drops_only_for_the_hard_conditions_and_only_near_a_cut() {
+        let mut pr = params().clone();
+        pr.pick_score = None;
+        pr.star_shift = [("final".to_string(), -0.15), ("v3".to_string(), -0.13), ("wave5".to_string(), -0.2)].into_iter().collect();
+        let c = pr.cuts[1];
+        // 境界のすぐ上: 優勝戦なら 1 つ下がる。準優勝戦と、条件のない場では下がらない
+        let mut a = pred(c + 0.005, 3);
+        pr.restar(&mut a, "優勝戦", 5, 7, None);
+        assert_eq!(a.star, 2);
+        let mut b = pred(c + 0.005, 3);
+        pr.restar(&mut b, "準優勝戦", 5, 7, None);
+        assert_eq!(b.star, 3);
+        // 波は直前情報があるときだけ
+        let mut d = pred(c + 0.005, 3);
+        pr.restar(&mut d, "予選", 5, 7, None);
+        assert_eq!(d.star, 3);
+        pr.restar(&mut d, "予選", 5, 7, Some(6.0));
+        assert_eq!(d.star, 2);
+        // 境界から離れていれば変わらない
+        let mut e = pred(c + 0.05, 3);
+        pr.restar(&mut e, "優勝戦", 5, 7, Some(12.0));
+        assert_eq!(e.star, 3);
+    }
+
+    /// ★の付け方(確率のずれ、厳選の有無、回収率の予測)が、基準の計算結果と一致するか。
+    /// 手で動かす: KM_STAR_PARITY=<基準の JSON のフォルダ> cargo test --release star_parity -- --ignored
+    #[test]
+    #[ignore]
+    fn star_parity_with_reference_values() {
+        let Ok(dir) = std::env::var("KM_STAR_PARITY") else { return };
+        for (file, direct) in [("parity-params.jsonl", false), ("parity-params-direct.jsonl", true)] {
+            let pr = if direct { params_direct().clone() } else { params() };
+            let text = std::fs::read_to_string(format!("{dir}/{file}")).expect(file);
+            let (mut n, mut bad) = (0, 0);
+            for l in text.lines() {
+                let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                let p: Vec<f64> = v["p"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+                let pl = v["pl"].as_f64().unwrap();
+                let base = 1 + pr.cuts.iter().filter(|&&c| c <= pl).count() as u8;
+                let mut a = pred(pl, base);
+                a.p = p;
+                let wave = v["wave"].as_f64();
+                pr.restar(&mut a, v["name"].as_str().unwrap(), v["ven"].as_u64().unwrap() as u32, v["rno"].as_u64().unwrap() as u32, wave);
+                n += 1;
+                if a.star as u64 != v["star"].as_u64().unwrap() {
+                    bad += 1;
+                    if bad <= 5 {
+                        eprintln!("{file}: 不一致 {} ven {} rno {} rust {} python {}", v["name"], v["ven"], v["rno"], a.star, v["star"]);
+                    }
+                }
+            }
+            eprintln!("{file}: {n} レース、不一致 {bad}");
+            assert_eq!(bad, 0, "{file}");
+        }
+    }
+
+    #[test]
+    fn the_star_follows_the_predicted_pick_return_and_races_without_a_pick_are_one_star() {
+        let mut pr = params().clone();
+        pr.star_shift.clear();
+        // 得点 = 厳選の確率の合計だけ(ほかの項目は重み 0)。区切りは 0.2・0.3・0.4・0.5
+        let n = 1 + 7 + 24 + 12 + 5;
+        let mut w = vec![0.0; n];
+        w[1] = 1.0;
+        pr.pick_score = Some(PickScore { w, mu: vec![0.0; n], sd: vec![1.0; n], cuts: vec![0.2, 0.3, 0.4, 0.5] });
+        let with = |a: f64, b: f64| {
+            let mut x = pred(0.3, 3);
+            x.p = vec![0.001; 120];
+            x.p[0] = a;
+            x.p[1] = b;
+            x
+        };
+        for (a, b, star) in [(0.15, 0.0, 1), (0.25, 0.0, 2), (0.2, 0.12, 3), (0.3, 0.12, 4), (0.4, 0.2, 5)] {
+            let mut x = with(a, b);
+            pr.restar(&mut x, "予選", 24, 7, None);
+            assert_eq!(x.star, star, "{a} {b}");
+        }
+        // 厳選のないレースは、元の★にかかわらず★1
+        let mut x = pred(0.3, 4);
+        x.p = vec![0.01; 120];
+        pr.restar(&mut x, "予選", 24, 7, None);
+        assert_eq!(x.star, 1);
+        // 表がなければ、確率から付けた★のまま
+        pr.pick_score = None;
+        let mut x = with(0.4, 0.2);
+        pr.restar(&mut x, "予選", 24, 7, None);
+        assert_eq!(x.star, 3);
+        assert_eq!(race_type("準優勝戦"), "準優");
+    }
+
+    #[test]
+    fn pick_features_have_the_documented_layout() {
+        let mut x = pred(0.3, 4);
+        x.p = vec![0.001; 120];
+        x.p[0] = 0.3; // 1-2-3: 頭は 1 号艇
+        x.p[119] = 0.2; // 6-5-4: 頭は 6 号艇
+        let f = pick_features(&x, "準優勝戦", 3, 12).unwrap();
+        assert_eq!(f.len(), 1 + 7 + 24 + 12 + 5);
+        assert!((f[1] - 0.5).abs() < 1e-9 && (f[2] - 0.3).abs() < 1e-9 && f[3] == 2.0);
+        assert!((f[4] - 0.5).abs() < 1e-9 && (f[5] - 0.5).abs() < 1e-9);
+        assert!((f[6] - (0.5 + 0.002)).abs() < 1e-9 && f[7] == 4.0);
+        assert_eq!(f[8 + 2], 1.0); // 場 3
+        assert_eq!(f[8 + 24 + 11], 1.0); // 12R
+        assert_eq!(f[8 + 24 + 12 + 1], 1.0); // 準優
+        x.p = vec![0.01; 120];
+        assert!(pick_features(&x, "予選", 3, 1).is_none());
     }
 }

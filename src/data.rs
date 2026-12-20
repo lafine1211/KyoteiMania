@@ -266,6 +266,12 @@ pub struct RaceResult {
     pub yen: u32,                  // payout for 100 yen
     pub refund: Vec<usize>,        // boats whose bets are refunded (F, L, K)
     pub void: bool,                // trifecta pool void or race cancelled: every bet refunded
+    /// From the same file: exhibition time and the course each boat actually ran from (index = boat 0..6), and the wind (m) and wave (cm) of the race.
+    /// A boat that did not start (scratched) has none.
+    pub et: [Option<f64>; 6],
+    pub course: [Option<usize>; 6],
+    pub wind: Option<f64>,
+    pub wave: Option<f64>,
 }
 
 /// Result file text (Shift_JIS decoded) -> (venue, race) -> result.
@@ -274,6 +280,8 @@ pub fn parse_results(text: &str) -> HashMap<(u32, u32), RaceResult> {
     let race_re = Regex::new(r"^\s+(\d{1,2})R\s+.+?\s+H\d+m").unwrap();
     let boat_re = Regex::new(r"^\s+(0[1-6]|[FLKS][0-9]?)\s+([1-6]) (\d{4})").unwrap();
     let tri_re = Regex::new(r"^3連単\s+([1-6])-([1-6])-([1-6])\s+(\d+)").unwrap();
+    let wind_re = Regex::new(r"風\s*\S+\s+(\d+)m\s+波\s*(\d+)cm").unwrap();
+    let et_re = Regex::new(r"\s(\d+)\s+(\d+)\s+(\d\.\d\d)\s+([1-6])\s+\S+").unwrap();
     let mut out = HashMap::new();
     let mut venue: Option<u32> = None;
     let mut cur: Option<(u32, u32)> = None;
@@ -286,15 +294,26 @@ pub fn parse_results(text: &str) -> HashMap<(u32, u32), RaceResult> {
         }
         if let (Some(v), Some(m)) = (venue, race_re.captures(&line)) {
             let k = (v, m[1].parse().unwrap_or(0));
-            out.insert(k, RaceResult::default());
+            let mut r = RaceResult::default();
+            if let Some(w) = wind_re.captures(&line) {
+                r.wind = w[1].parse().ok();
+                r.wave = w[2].parse().ok();
+            }
+            out.insert(k, r);
             cur = Some(k);
             continue;
         }
         let Some(k) = cur else { continue };
         let r = out.get_mut(&k).unwrap();
         if let Some(m) = boat_re.captures(&line) {
+            let boat = m[2].parse::<usize>().unwrap_or(1) - 1;
             if matches!(m[1].chars().next(), Some('F' | 'L' | 'K')) {
-                r.refund.push(m[2].parse::<usize>().unwrap_or(1) - 1);
+                r.refund.push(boat);
+            }
+            // 展示タイムと進入(スタートしなかった艇には、ない)
+            if let Some(e) = et_re.captures(&line) {
+                r.et[boat] = e[3].parse().ok();
+                r.course[boat] = e[4].parse().ok();
             }
             continue;
         }
@@ -344,35 +363,13 @@ pub struct Table {
     /// racer -> days with a flying start (F) in the last 300 days.
     #[serde(default)]
     pub f: HashMap<String, Vec<String>>,
-    /// The signal for the day after `asof` (see `Trend`). Missing, null or malformed: none.
-    #[serde(default, deserialize_with = "lenient_trend")]
-    pub trend: Option<Trend>,
     /// 「本日の的中の目安」の高め・低めの線(重みの版つき)。ない、null、壊れている: なし(同梱の線を使う)。
     #[serde(default, deserialize_with = "lenient_day_ref")]
     pub day_ref: Option<crate::model::RemoteRef>,
 }
 
-/// 黄色の★のレースの本線の回収率が、直近 7 日で直近 28 日を上回っているか(検証中の印。おすすめではない)。
-/// `for_day` の日の分で、`on` なら日付の横に ↑ を出す。
-#[derive(serde::Deserialize, Clone, Debug, PartialEq)]
-pub struct Trend {
-    #[serde(rename = "for")]
-    pub for_day: String,
-    pub on: bool,
-    #[serde(default)]
-    pub r7: f64,
-    #[serde(default)]
-    pub r28: f64,
-}
-
 /// A malformed `day_ref` must not make the whole table unreadable either.
 fn lenient_day_ref<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<crate::model::RemoteRef>, D::Error> {
-    let v = <serde_json::Value as serde::Deserialize>::deserialize(d)?;
-    Ok(serde_json::from_value(v).ok())
-}
-
-/// A malformed `trend` must not make the whole table unreadable.
-fn lenient_trend<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Trend>, D::Error> {
     let v = <serde_json::Value as serde::Deserialize>::deserialize(d)?;
     Ok(serde_json::from_value(v).ok())
 }
@@ -408,10 +405,6 @@ pub fn parse_table(gz: &[u8]) -> Result<Table, String> {
 }
 
 impl Table {
-    /// True when this table says the signal is on for `ymd`.
-    pub fn trend_on(&self, ymd: &str) -> bool {
-        self.trend.as_ref().map(|t| t.for_day == ymd && t.on).unwrap_or(false)
-    }
     pub fn grade(&self, ymd: &str, venue: u32) -> &str {
         self.grades.get(&format!("{ymd}-{venue:02}")).map(|s| s.as_str()).unwrap_or("Ippan")
     }
@@ -586,7 +579,7 @@ mod form_tests {
 }
 
 #[cfg(test)]
-mod trend_tests {
+mod table_field_tests {
     use super::*;
 
     fn table_gz(extra: &str) -> Vec<u8> {
@@ -598,25 +591,33 @@ mod trend_tests {
     }
 
     #[test]
-    fn trend_field_absent_null_or_present() {
-        // 古い表(項目なし)も null も、印なし
+    fn day_ref_field_and_an_old_trend_field() {
+        // 古い表(項目なし)も、日付の横の印の項目(廃止)がある表も、読める
         let old = parse_table(&table_gz("")).unwrap();
-        assert!(old.trend.is_none());
-        assert!(!old.trend_on("20261216"));
-        assert!(parse_table(&table_gz(r#","trend":null"#)).unwrap().trend.is_none());
-        let on = parse_table(&table_gz(r#","trend":{"for":"20261216","on":true,"r7":0.9,"r28":0.7,"n7":30,"n28":110}"#)).unwrap();
-        assert_eq!(on.trend.as_ref().unwrap().for_day, "20261216");
-        assert!(on.trend_on("20261216"));
-        assert!(!on.trend_on("20261217")); // 別の日の印は使わない
-        let off = parse_table(&table_gz(r#","trend":{"for":"20261216","on":false,"r7":0.5,"r28":0.7}"#)).unwrap();
-        assert!(!off.trend_on("20261216"));
-        // 壊れた項目で、表全体を読めなくしない
-        assert!(parse_table(&table_gz(r#","trend":"x""#)).unwrap().trend.is_none());
+        assert!(parse_table(&table_gz(r#","trend":{"for":"20261216","on":true,"r7":0.9,"r28":0.7}"#)).is_ok());
+        assert!(parse_table(&table_gz(r#","trend":"x""#)).is_ok());
         // day_ref: 無い・null・壊れている・ある
         assert!(old.day_ref.is_none());
         assert!(parse_table(&table_gz(r#","day_ref":null"#)).unwrap().day_ref.is_none());
         assert!(parse_table(&table_gz(r#","day_ref":{"version":1}"#)).unwrap().day_ref.is_none());
         let with = parse_table(&table_gz(r#","day_ref":{"version":"w","version_b1":"b","all":{"lo":0.33,"hi":0.35},"yellow":{"lo":0.25,"hi":0.32},"note":"n"}"#)).unwrap();
         assert_eq!(with.day_ref.as_ref().unwrap().version, "w");
+    }
+}
+
+#[cfg(test)]
+mod result_direct_tests {
+    use super::*;
+
+    #[test]
+    fn the_result_file_gives_exhibition_time_course_wind_and_wave() {
+        let text = "24KBGN\n\n   1R       一般　　　　                 H1800m  晴　  風  南西　 3m  波　  2cm\n  着 艇 登番 　選　手　名　　ﾓｰﾀｰ ﾎﾞｰﾄ 展示 進入 ｽﾀｰﾄﾀｲﾐﾝｸ ﾚｰｽﾀｲﾑ 逃げ　　　\n-------------------------------------------------------------------------------\n  01  1 4705 吉　川　　勇　作 74   50  6.90   1    0.08     1.50.1\n  02  2 3742 宮　地　　秀　祈 65   43  6.92   2    0.17     1.51.6\n  03  4 5098 大　江　　　　純 58   56  6.86   3    0.20     1.51.9\n  04  3 3467 森　　　　弘　行 35   14  6.92   4    0.23     1.54.3\n  K0  5 4111 欠　場　　　　太 11   22\n  05  6 4222 山　田　　　　郎 12   33  6.95   5    0.25     1.55.0\n\n        単勝     1        100\n        3連単   1-2-4      680\n";
+        let r = parse_results(text);
+        let x = r.get(&(24, 1)).expect("1R");
+        assert_eq!((x.wind, x.wave), (Some(3.0), Some(2.0)));
+        assert_eq!(x.et, [Some(6.90), Some(6.92), Some(6.92), Some(6.86), None, Some(6.95)]);
+        assert_eq!(x.course, [Some(1), Some(2), Some(4), Some(3), None, Some(5)]);
+        assert_eq!(x.refund, vec![4], "欠場の艇の舟券は返還");
+        assert_eq!(x.combo, Some([0, 1, 3]));
     }
 }

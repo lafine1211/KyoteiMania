@@ -98,11 +98,10 @@ pub const DIM: u16 = rgb(130, 130, 130);
 /// 画面下の操作の案内。小さい文字でも読めるよう、DIM より明るくする。
 pub const FOOT: u16 = rgb(205, 205, 205);
 pub const HI: u16 = rgb(255, 210, 0);
-/// ★の色(通常、グレー)。ボックス向きの目安(b1)のレースだけ、黄色(HI)にする。
+/// ★の色(通常、グレー)。黄色の★のレース(得点が全レースの上位 5% 以内)は、黄色(HI)で、上位の割合に応じた数を出す。
 pub const STAR: u16 = rgb(170, 170, 170);
 pub const SEL: u16 = rgb(30, 60, 110);
 pub const BAR: u16 = rgb(40, 40, 40);
-pub const TREND: u16 = rgb(80, 200, 230);
 pub const RED: u16 = rgb(230, 60, 60);
 pub const GREEN: u16 = rgb(60, 200, 90);
 /// 的中の目安が「低め」のときの色。
@@ -180,7 +179,17 @@ pub fn boat_badge(fb: &mut Fb, t: &Text, x: i32, y: i32, boat: u32, size: i32) {
 
 pub struct Keys {
     pub file: Option<File>,
+    /// 押しっぱなしのキー(このドライバはリピートを出さないので、こちらで作る)
+    held: Option<(u16, std::time::Instant, std::time::Instant)>,
 }
+
+/// リピートするキー(カーソルの役のキーと Backspace)。Enter・Esc・そのほかの文字は、
+/// 押しっぱなしで繰り返すと誤操作になるので除く
+fn repeats(code: u16) -> bool {
+    matches!(code, KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT | KEY_BACKSPACE | KEY_F | KEY_X | KEY_Z | KEY_C)
+}
+const REPEAT_DELAY_MS: u128 = 400;
+const REPEAT_EVERY_MS: u128 = 70;
 
 pub fn find_keyboard() -> Option<String> {
     let s = std::fs::read_to_string("/proc/bus/input/devices").ok()?;
@@ -200,7 +209,7 @@ impl Keys {
     pub fn open() -> Keys {
         let file = find_keyboard()
             .and_then(|p| OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(p).ok());
-        Keys { file }
+        Keys { file, held: None }
     }
     /// Key codes pressed (or auto-repeated) since the last call.
     pub fn poll(&mut self) -> Vec<u16> {
@@ -213,6 +222,22 @@ impl Keys {
             let val = i32::from_le_bytes([ev[20], ev[21], ev[22], ev[23]]);
             if typ == 1 && (val == 1 || val == 2) {
                 out.push(code);
+            }
+            if typ == 1 && val == 1 {
+                let now = std::time::Instant::now();
+                self.held = repeats(code).then_some((code, now, now));
+            }
+            if typ == 1 && val == 0 && self.held.is_some_and(|h| h.0 == code) {
+                self.held = None;
+            }
+        }
+        if let Some((code, since, last)) = self.held.as_mut() {
+            let now = std::time::Instant::now();
+            if now.duration_since(*since).as_millis() >= REPEAT_DELAY_MS
+                && now.duration_since(*last).as_millis() >= REPEAT_EVERY_MS
+            {
+                *last = now;
+                out.push(*code);
             }
         }
         out

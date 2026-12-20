@@ -4,13 +4,13 @@
 //! (サイトポリシーは、大量のアクセスなど、運営に支障を与える行為を禁じている)。公式のページは、同梱も再配布もしない。
 //! 読み取るのは、艇ごとの 体重・調整重量・展示タイム・チルト・プロペラ・部品交換と、スタート展示(コースの並びと ST)、水面気象。
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BoatInfo {
     /// 枠(艇番)1〜6。
     pub frame: u8,
@@ -23,7 +23,7 @@ pub struct BoatInfo {
     pub parts: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StartExh {
     pub boat: u8,
     /// 展示で並んだコース(上から 1、2、…)。
@@ -34,7 +34,7 @@ pub struct StartExh {
     pub flag: Option<char>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Weather {
     pub as_of_race: Option<u32>,
     pub weather: Option<String>,
@@ -43,9 +43,11 @@ pub struct Weather {
     pub wave: Option<f64>,
     pub air_temp: Option<f64>,
     pub water_temp: Option<f64>,
+    /// 安定板を使うレース(ページの題のラベル「安定板使用」)。
+    pub stabilizer: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BeforeInfo {
     pub boats: Vec<BoatInfo>,
     pub start_exh: Vec<StartExh>,
@@ -54,8 +56,14 @@ pub struct BeforeInfo {
 
 impl BeforeInfo {
     /// 6 艇とも展示タイムが出ているか(展示の前に取ると、展示タイムが空のまま)。
+    /// ページに載っていない艇(欠場)の、0 から数えた番号。
+    pub fn missing(&self) -> Vec<usize> {
+        (0..6).filter(|&j| !self.boats.iter().any(|b| b.frame as usize == j + 1)).collect()
+    }
+
     pub fn complete(&self) -> bool {
-        self.boats.len() == 6 && self.boats.iter().all(|b| b.et.is_some())
+        // 欠場の艇があると、ページの艇は 6 艇に満たない(いる艇の展示タイムがそろっていればよい)
+        self.boats.len() >= 3 && self.boats.iter().all(|b| b.et.is_some())
     }
 }
 
@@ -100,6 +108,8 @@ pub fn parse(html: &str) -> Option<BeforeInfo> {
     static TITLE: OnceLock<Regex> = OnceLock::new();
     static WDIR: OnceLock<Regex> = OnceLock::new();
     let mut out = BeforeInfo::default();
+    static STAB: OnceLock<Regex> = OnceLock::new();
+    out.weather.stabilizer = re(r">\s*安定板使用\s*<", &STAB).is_match(html);
     for cap in re(r#"(?s)<tbody class="is-fs12\s*">(.*?)</tbody>"#, &TBODY).captures_iter(html) {
         let body = &cap[1];
         let td4: Vec<String> = re(r#"(?s)<td[^>]*rowspan="4"[^>]*>(.*?)</td>"#, &TD4).captures_iter(body).map(|c| c[1].to_string()).collect();
@@ -122,7 +132,8 @@ pub fn parse(html: &str) -> Option<BeforeInfo> {
             parts,
         });
     }
-    if out.boats.len() != 6 {
+    // 欠場の艇があると、艇は 6 艇に満たない
+    if out.boats.len() < 3 || out.boats.len() > 6 {
         return None;
     }
     if let Some(k) = html.find("スタート展示") {
@@ -324,6 +335,20 @@ mod tests {
 </div></div>"#;
         }
         h
+    }
+
+    #[test]
+    fn a_saved_before_info_reads_back_the_same() {
+        let b = parse(&page(true, true)).unwrap();
+        let back: BeforeInfo = serde_json::from_slice(&serde_json::to_vec(&b).unwrap()).unwrap();
+        assert_eq!(back, b);
+    }
+
+    #[test]
+    fn reads_the_stabilizer_label() {
+        assert!(!parse(&page(true, false)).unwrap().weather.stabilizer);
+        let with = page(true, false) + "<div class=\"title16_titleLabels__add2020\"><span class=\"label2 is-type1\">安定板使用</span></div>";
+        assert!(parse(&with).unwrap().weather.stabilizer);
     }
 
     #[test]
