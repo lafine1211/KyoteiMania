@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the arm64 .deb for CardputerZero (in Docker unless already on aarch64 Linux).
+# CardputerZero 向けの arm64 の .deb を作る(aarch64 の Linux 上でなければ Docker で)。
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"

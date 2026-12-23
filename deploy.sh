@@ -1,6 +1,6 @@
 #!/bin/sh
-# Build for aarch64 in Docker and install on a CardputerZero over ssh (passwordless sudo).
-# Usage: ./deploy.sh user@host
+# aarch64 向けに Docker でビルドし、ssh で CardputerZero に入れる(パスワードなしの sudo)。
+# 使い方: ./deploy.sh user@host
 set -eu
 HOST="${1:?usage: ./deploy.sh user@host}"
 cd "$(dirname "$0")"

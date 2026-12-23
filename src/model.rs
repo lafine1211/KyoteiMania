@@ -1,11 +1,33 @@
-//! Previous-day trifecta model: stage-wise conditional logits for 1st, 2nd and 3rd place.
+//! 前日の3連単のモデル。1着、2着、3着を段ごとの条件つき logit で出す。
 use crate::data::{Race, Racer, Table};
 use serde::Deserialize;
 use std::collections::HashMap;
 
 pub const NF: usize = 85;
-/// 展示のあとに分かる特徴の数(展示タイム、風と波、進入)。直前版の重みは、NF + NX 個を使う。
-pub const NX: usize = 16;
+/// 展示のあとに分かる特徴の数(展示タイム、風と波、進入の 16 と、チルト・整備・風向の 17)。直前版の重みは、NF + NX 個を使う。
+pub const NX: usize = 33;
+
+/// 直前情報のうち、チルト・整備・風向。艇の並びは艇番順。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DirectMore {
+    pub tilt: [Option<f64>; 6],
+    /// 交換した部品の数(部品の種類の数)。
+    pub nparts: [u8; 6],
+    /// ピストン・シリンダ・クランクシャフト(公式の表記はシャフト)のどれかを交換したか。
+    pub major: [bool; 6],
+    /// プロペラが新品か。
+    pub newprop: [bool; 6],
+    /// 風向の番号(公式のページの is-wind の番号。スタートラインに対する向きで、5 が追い風、13 が向かい風、17 が無風)。
+    pub wdir: Option<u32>,
+}
+
+impl DirectMore {
+    /// 公式の部品の表記(「リング×２」など)から、数と、大きな部品を替えたかを数える。
+    pub fn set_parts(&mut self, j: usize, parts: &[String]) {
+        self.nparts[j] = parts.len().min(255) as u8;
+        self.major[j] = parts.iter().any(|p| matches!(p.split('×').next().unwrap_or("").trim(), "ピストン" | "シリンダ" | "シャフト"));
+    }
+}
 const LANE_W: [f64; 6] = [0.55, 0.14, 0.12, 0.11, 0.05, 0.02];
 const LANE_P2: [f64; 6] = [0.72, 0.38, 0.33, 0.30, 0.17, 0.10];
 
@@ -243,7 +265,9 @@ pub fn params_direct() -> &'static Params {
 
 /// 展示のあとに分かる特徴(艇ごとに NX 個): 展示タイムの速さ d=(6 艇の平均-自分)×10 と、1号艇だけの d、風÷5 を艇番ごとの列に、波(cm)÷10 を艇番ごとの列に、
 /// 進入の動き(コース-枠、変わったか)。展示タイムが 6 艇ぶんそろわない(5 秒未満か 8.5 秒以上を含む)ときは d=0。
-pub fn direct_extra(et: &[Option<f64>; 6], wind: Option<f64>, wave: Option<f64>, course: &[usize; 6]) -> [[f64; NX]; 6] {
+/// 続けて、チルト(値、1.0 以上か)、整備(部品の数 / 3、上限 3。大きな部品を替えたか。新品のプロペラか)、風向(風速 × 追い風の成分 / 5、
+/// 風速 × 横風の成分 / 5 を艇番ごとの列に。向き = (番号 − 5) × 22.5 度。無風・不明は 0)。
+pub fn direct_extra(et: &[Option<f64>; 6], wind: Option<f64>, wave: Option<f64>, course: &[usize; 6], more: &DirectMore) -> [[f64; NX]; 6] {
     let ets: Vec<f64> = et.iter().flatten().copied().collect();
     let ok = ets.len() == 6 && ets.iter().all(|&e| e > 5.0 && e < 8.5);
     let mean = if ok { ets.iter().sum::<f64>() / 6.0 } else { 0.0 };
@@ -259,6 +283,23 @@ pub fn direct_extra(et: &[Option<f64>; 6], wind: Option<f64>, wave: Option<f64>,
         out[j][14] = c - (j as f64 + 1.0);
         out[j][15] = if course[j] != j + 1 { 1.0 } else { 0.0 };
     }
+    let (tail, cross) = match more.wdir {
+        Some(w) if (1..=16).contains(&w) => {
+            let a = ((w as f64 - 5.0) * 22.5).to_radians();
+            (wind * a.cos(), wind * a.sin())
+        }
+        _ => (0.0, 0.0),
+    };
+    for j in 0..6 {
+        let t = more.tilt[j].unwrap_or(0.0);
+        out[j][16] = t;
+        out[j][17] = if t >= 1.0 { 1.0 } else { 0.0 };
+        out[j][18] = more.nparts[j].min(3) as f64 / 3.0;
+        out[j][19] = if more.major[j] { 1.0 } else { 0.0 };
+        out[j][20] = if more.newprop[j] { 1.0 } else { 0.0 };
+        out[j][21 + j] = tail / 5.0;
+        out[j][27 + j] = cross / 5.0;
+    }
     out
 }
 
@@ -269,7 +310,7 @@ pub fn predict_direct(perms: &[[usize; 3]], x: &[[f64; NF]; 6], ex: &[[f64; NX];
     select(pr, perms, p, &[])
 }
 
-/// The 120 ordered trifectas, in itertools.permutations order.
+/// 順序つきの3連単 120 通り。itertools.permutations の順。
 pub fn perms() -> Vec<[usize; 3]> {
     let mut v = vec![];
     for a in 0..6 {
@@ -284,8 +325,8 @@ pub fn perms() -> Vec<[usize; 3]> {
     v
 }
 
-/// `fixed`: 準優勝戦 holds 優勝 too, so look for 準優 first.
-/// Without it, 準優勝戦 is read as 優勝.
+/// `fixed`: 準優勝戦は「優勝」も含むので、先に「準優」を探す。
+/// `fixed` でないときは、準優勝戦を優勝と読む。
 fn rclass(name: &str, fixed: bool) -> i32 {
     let first: [(&str, i32); 2] = if fixed { [("準優", 1), ("優勝", 0)] } else { [("優勝", 0), ("準優", 1)] };
     for (k, v) in first.into_iter().chain([("ドリーム", 2), ("選抜", 2), ("特選", 2), ("特賞", 2), ("予選", 3)]) {
@@ -314,9 +355,9 @@ fn truthy(x: Option<f64>) -> Option<f64> {
     x.filter(|v| *v != 0.0)
 }
 
-/// Feature rows for the six boats (the order the weights were trained with).
-/// `table`: grades and counts from days before `ymd` (None: plain meeting, no history).
-/// `fixed`: the race-class reading of the weights (Params::rclass_fixed).
+/// 6 艇の項目の行(重みを学習したときと同じ並び)。
+/// `table`: `ymd` より前の日のグレードと回数(None なら、ふつうの開催で履歴なし)。
+/// `fixed`: 重みのレースの種類の読み方(Params::rclass_fixed)。
 pub fn features(race: &Race, fan: &HashMap<u32, Racer>, ymd: &str, table: Option<&Table>, fixed: bool) -> Option<[[f64; NF]; 6]> {
     if !race.complete() {
         return None;
@@ -387,14 +428,14 @@ pub fn features(race: &Race, fan: &HashMap<u32, Racer>, ymd: &str, table: Option
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct Prediction {
-    pub p: Vec<f64>,      // 120 trifectas
-    pub top3: [f64; 6],   // P(boat finishes in the top 3)
-    pub four: Vec<usize>, // boat indices 0..6
-    pub line: Vec<usize>, // combo indices, probability order
+    pub p: Vec<f64>,      // 3連単 120 通り
+    pub top3: [f64; 6],   // P(その艇が3着以内に入る)
+    pub four: Vec<usize>, // 艇の添字 0..6
+    pub line: Vec<usize>, // 買い目の添字、確率の高い順
     pub p_line: f64,
     pub p_box: f64,
     pub star: u8,
-    /// 黄色の★の数(0〜5)。厳選の回収率の予測の得点が、全レースの上位 5% で 1、4% で 2、3% で 3、2% で 4、1% で 5(検証中の目安)。
+    /// 黄色の★の数(0〜5)。厳選の回収率の予測の得点が、全レースの上位 5% で 1、4% で 2、3% で 3、2% で 4、1% で 5。
     pub yellow: u8,
     /// 補正する前の、3着以内の確率と1着の確率(4艇の絞れ具合、軸、上位3艇は、これで決める)。
     pub raw_top3: [f64; 6],
@@ -424,7 +465,7 @@ pub fn predict(pr: &Params, perms: &[[usize; 3]], x: &[[f64; NF]; 6]) -> Predict
     select(pr, perms, trifecta(pr, perms, x), &[])
 }
 
-/// The 120 trifecta probabilities. The weights use the first `pr.mu.len()` features.
+/// 3連単 120 通りの確率。重みは先頭の `pr.mu.len()` 個の項目を使う。
 fn trifecta(pr: &Params, perms: &[[usize; 3]], x: &[[f64; NF]; 6]) -> Vec<f64> {
     trifecta_with(pr, perms, NF, &|j, k| x[j][k])
 }
@@ -453,8 +494,8 @@ fn trifecta_with(pr: &Params, perms: &[[usize; 3]], nf: usize, get: &dyn Fn(usiz
         .collect()
 }
 
-/// Four boats, main line and confidence from trifecta probabilities. Boats in `scratched` are treated as
-/// non-starters: their combos are dropped and the rest renormalised (bets on them are refunded).
+/// 3連単の確率から、4 艇、本線、自信度を出す。`scratched` の艇は
+/// 出走しないものとして扱い、その買い目を除いて残りを正規化し直す(その艇の舟券は返還)。
 /// 確率の補正: p に 120 個の比を掛けて、合計を 1 に戻す。比が 120 個でなければ、そのまま。
 fn calibrated(p: &[f64], ratio: &[f64]) -> Vec<f64> {
     if ratio.len() != p.len() {
@@ -513,7 +554,7 @@ pub fn select(pr: &Params, perms: &[[usize; 3]], mut p: Vec<f64>, scratched: &[u
     Prediction { p: pc, top3: top3c, four, line, p_line, p_box, star, yellow: 0, raw_top3: top3, raw_w1 }
 }
 
-/// Return (in 100-yen units) of buying every combo in `bets` for 100 yen each, given the race result.
+/// レース結果に対して、`bets` の買い目をそれぞれ 100 円ずつ買ったときの払戻(100 円単位)。
 pub fn settle(perms: &[[usize; 3]], bets: &[usize], r: &crate::data::RaceResult) -> f64 {
     if r.void {
         return bets.len() as f64;
@@ -532,7 +573,7 @@ pub fn settle(perms: &[[usize; 3]], bets: &[usize], r: &crate::data::RaceResult)
         .sum()
 }
 
-/// Combos inside the four boats.
+/// 4 艇の中の買い目。
 pub fn box_combos(perms: &[[usize; 3]], four: &[usize]) -> Vec<usize> {
     (0..perms.len()).filter(|&i| perms[i].iter().all(|j| four.contains(j))).collect()
 }
@@ -693,7 +734,7 @@ mod calibration_tests {
     #[test]
     fn direct_features_are_built_as_in_the_training() {
         let et = [Some(6.70), Some(6.80), Some(6.80), Some(6.80), Some(6.80), Some(6.90)];
-        let ex = direct_extra(&et, Some(4.0), Some(5.0), &[2, 1, 3, 4, 5, 6]);
+        let ex = direct_extra(&et, Some(4.0), Some(5.0), &[2, 1, 3, 4, 5, 6], &DirectMore::default());
         // 展示タイム: 平均 6.80 より 0.1 秒速い 1号艇は d = +1.0、遅い 6号艇は d = -1.0。1号艇だけの d の列は、1号艇にだけ入る
         assert!((ex[0][0] - 1.0).abs() < 1e-9 && (ex[0][1] - 1.0).abs() < 1e-9);
         assert!((ex[5][0] + 1.0).abs() < 1e-9 && ex[5][1] == 0.0);
@@ -707,9 +748,69 @@ mod calibration_tests {
         // 展示タイムが 1 艇でも欠けたら、d は 0(風・波・進入だけ)
         let mut miss = et;
         miss[3] = None;
-        let ex = direct_extra(&miss, Some(4.0), None, &[1, 2, 3, 4, 5, 6]);
+        let ex = direct_extra(&miss, Some(4.0), None, &[1, 2, 3, 4, 5, 6], &DirectMore::default());
         assert!(ex.iter().all(|r| r[0] == 0.0 && r[1] == 0.0));
         assert!((ex[0][2] - 0.8).abs() < 1e-9 && ex[0][8] == 0.0);
+    }
+
+    /// 直前の確率が、基準の計算結果と一致するか。直前情報の生の値(風、風向、波、進入、チルト、部品、プロペラ)から、
+    /// アプリの式で項目を作って比べる。手で動かす: KM_DIRECT_PARITY=<JSON> cargo test --release direct_parity -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn direct_parity_with_reference_values() {
+        let Ok(path) = std::env::var("KM_DIRECT_PARITY") else { return };
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let perms = perms();
+        let pr = params_direct();
+        let mut worst: f64 = 0.0;
+        for r in &rows {
+            let f = |v: &serde_json::Value| v.as_f64();
+            let xs: Vec<Vec<f64>> = r["x"].as_array().unwrap().iter().map(|b| b.as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect()).collect();
+            let mut x = [[0.0; NF]; 6];
+            for j in 0..6 {
+                x[j].copy_from_slice(&xs[j][..NF]);
+            }
+            let et: [Option<f64>; 6] = std::array::from_fn(|j| f(&r["et"][j]));
+            let course: [usize; 6] = std::array::from_fn(|j| match r["course"][j].as_u64().unwrap_or(0) as usize { 0 => j + 1, c => c });
+            let mut more = DirectMore { tilt: std::array::from_fn(|j| f(&r["tilt"][j])), wdir: r["wdir"].as_u64().map(|w| w as u32), ..Default::default() };
+            for j in 0..6 {
+                let parts: Vec<String> = r["parts"][j].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+                more.set_parts(j, &parts);
+                more.newprop[j] = r["prop"][j].as_bool().unwrap_or(false);
+            }
+            let ex = direct_extra(&et, f(&r["wind"]), f(&r["wave"]), &course, &more);
+            let p = trifecta_with(pr, &perms, NF + NX, &|j, k| if k < NF { x[j][k] } else { ex[j][k - NF] });
+            for (i, v) in p.iter().enumerate() {
+                worst = worst.max((v - r["p"][i].as_f64().unwrap()).abs());
+            }
+        }
+        eprintln!("{} レース、確率の差の最大 {worst:e}", rows.len());
+        assert!(worst < 1e-9, "{worst}");
+    }
+
+    #[test]
+    fn tilt_maintenance_and_wind_direction_are_built_as_in_the_training() {
+        let et = [Some(6.80); 6];
+        let mut more = DirectMore { tilt: [Some(-0.5), Some(1.0), None, Some(0.5), Some(3.0), Some(0.0)], wdir: Some(5), ..Default::default() };
+        more.set_parts(0, &["リング×２".into(), "ピストン".into()]);
+        more.set_parts(1, &["キャブ".into(), "電気".into(), "ギヤ".into(), "キャリボ".into()]);
+        more.newprop[2] = true;
+        let ex = direct_extra(&et, Some(4.0), None, &[1, 2, 3, 4, 5, 6], &more);
+        assert_eq!((ex[0][16], ex[0][17]), (-0.5, 0.0));
+        assert_eq!((ex[1][16], ex[1][17]), (1.0, 1.0));
+        assert_eq!((ex[2][16], ex[2][17]), (0.0, 0.0), "チルトが分からない艇は 0");
+        assert!((ex[0][18] - 2.0 / 3.0).abs() < 1e-12 && ex[0][19] == 1.0, "部品 2 つ、ピストンは大きな部品");
+        assert!(ex[1][18] == 1.0 && ex[1][19] == 0.0, "部品の数は 3 で頭打ち、どれも大きな部品ではない");
+        assert_eq!((ex[2][20], ex[0][20]), (1.0, 0.0));
+        // 追い風(番号 5)4m: 追い風の成分 0.8 が艇番の列に、横風は 0
+        assert!((ex[0][21] - 0.8).abs() < 1e-12 && ex[0][22] == 0.0 && ex[0][27].abs() < 1e-12);
+        assert!((ex[5][26] - 0.8).abs() < 1e-12);
+        // 向かい風(13)は −0.8、横(9)は追い風 0・横風 0.8、無風(17)は 0
+        for (w, tail, cross) in [(13, -0.8, 0.0), (9, 0.0, 0.8), (17, 0.0, 0.0)] {
+            let m = DirectMore { wdir: Some(w), ..Default::default() };
+            let ex = direct_extra(&et, Some(4.0), None, &[1, 2, 3, 4, 5, 6], &m);
+            assert!((ex[0][21] - tail).abs() < 1e-12 && (ex[0][27] - cross).abs() < 1e-12, "{w}");
+        }
     }
 }
 

@@ -1,5 +1,5 @@
-//! CardputerZero pieces: framebuffer, text, keyboard, tones, battery and Wi-Fi status,
-//! backlight sleep, JST clock.
+//! CardputerZero の部品。フレームバッファ、文字、キーボード、音、電池と Wi-Fi の状態、
+//! バックライトの消灯、JST の時計。
 #![allow(dead_code)]
 use ab_glyph::{point, Font, FontRef, PxScale, ScaleFont};
 use std::fs::{File, OpenOptions};
@@ -10,13 +10,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const FONT_PATH: &str = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc";
 pub const SHM_DIR: &str = "/dev/shm";
 
-// ---------- time (JST) ----------
+// ---------- 時刻(JST) ----------
 
 pub fn jst_now() -> (String, i64) {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) + 9 * 3600;
     let days = secs.div_euclid(86400);
     let sod = secs.rem_euclid(86400);
-    // civil from days (Howard Hinnant)
+    // 日数から暦の日付へ(Howard Hinnant の方法)
     let z = days + 719468;
     let era = z.div_euclid(146097);
     let doe = z - era * 146097;
@@ -29,13 +29,13 @@ pub fn jst_now() -> (String, i64) {
     (format!("{:04}{:02}{:02}", y, m, d), sod)
 }
 
-// ---------- framebuffer ----------
+// ---------- フレームバッファ ----------
 
 pub struct Fb {
     pub file: File,
     pub w: usize,
     pub h: usize,
-    pub stride: usize, // pixels per line
+    pub stride: usize, // 1 行のピクセル数
     pub buf: Vec<u16>,
 }
 
@@ -117,7 +117,7 @@ pub const BOAT: [(u16, u16); 6] = [
     (rgb(30, 160, 60), rgb(255, 255, 255)),
 ];
 
-// ---------- text ----------
+// ---------- 文字 ----------
 
 pub struct Text {
     pub font: FontRef<'static>,
@@ -135,7 +135,7 @@ impl Text {
         let sf = self.font.as_scaled(PxScale::from(size));
         s.chars().map(|c| sf.h_advance(self.font.glyph_id(c))).sum()
     }
-    /// Draws `s` with its top at `y`; returns the x after the text.
+    /// `s` を、上端が `y` になるように描き、文字のあとの x を返す。
     pub fn draw(&self, fb: &mut Fb, x: f32, y: f32, s: &str, size: f32, c: u16) -> f32 {
         let sf = self.font.as_scaled(PxScale::from(size));
         let base = y + sf.ascent();
@@ -164,7 +164,7 @@ pub fn boat_badge(fb: &mut Fb, t: &Text, x: i32, y: i32, boat: u32, size: i32) {
     let (bg, fg) = BOAT[boat as usize - 1];
     fb.rect(x, y, size, size, bg);
     if boat == 2 {
-        // black boat on a black screen: draw an outline
+        // 黒い画面の黒い艇は、輪郭を描く
         fb.rect(x, y, size, 1, DIM);
         fb.rect(x, y + size - 1, size, 1, DIM);
         fb.rect(x, y, 1, size, DIM);
@@ -175,7 +175,7 @@ pub fn boat_badge(fb: &mut Fb, t: &Text, x: i32, y: i32, boat: u32, size: i32) {
     t.draw(fb, x as f32 + (size as f32 - w) / 2.0, y as f32 - 1.0, &boat.to_string(), fs, fg);
 }
 
-// ---------- keyboard ----------
+// ---------- キーボード ----------
 
 /// Ctrl を押しながら J(かな・英数字の切り替え)。キーボードの Ctrl の状態を覚えて、J の代わりにこの値を返す。
 pub const KEY_CTRL_J: u16 = 0x1000 + 36;
@@ -219,7 +219,7 @@ impl Keys {
             .and_then(|p| OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(p).ok());
         Keys { file, ctrl: false, held: None }
     }
-    /// Key codes pressed (or auto-repeated) since the last call.
+    /// 前回の呼び出しから、押された(または自動で繰り返された)キーコード。
     pub fn poll(&mut self) -> Vec<u16> {
         let mut out = vec![];
         let Some(f) = self.file.as_mut() else { return out };
@@ -274,7 +274,7 @@ pub const KEY_LEFT: u16 = 105;
 pub const KEY_RIGHT: u16 = 106;
 pub const KEY_DOWN: u16 = 108;
 
-// ---------- sound ----------
+// ---------- 音 ----------
 
 pub fn tone_wav(freqs: &[(f32, u32)], volume: f32) -> Vec<u8> {
     let rate = 22050u32;
@@ -335,11 +335,11 @@ pub fn play(stage: u8, volume: f32) {
     });
 }
 
-// ---------- battery, Wi-Fi, backlight ----------
+// ---------- 電池、Wi-Fi、バックライト ----------
 
 #[derive(Default, Clone)]
 pub struct Status {
-    pub battery: Option<(u32, bool)>, // percent, charging
+    pub battery: Option<(u32, bool)>, // パーセント、充電中か
     pub wifi_dbm: Option<i32>,
 }
 
@@ -368,10 +368,10 @@ pub fn read_status() -> Status {
     st
 }
 
-/// Draws Wi-Fi and battery at the right of the header; returns the x where they start.
+/// Wi-Fi と電池を見出しの右に描き、それらが始まる x を返す。
 pub fn draw_status(fb: &mut Fb, t: &Text, st: &Status) -> f32 {
     let right = fb.w as f32 - 2.0;
-    // battery: "98%" then the icon to its left
+    // 電池は "98%" を描き、その左にアイコンを置く
     let (pct, chg) = st.battery.unwrap_or((0, false));
     let txt = if st.battery.is_some() { format!("{pct}%") } else { "--%".into() };
     let w = t.width(&txt, 12.0);
@@ -388,7 +388,7 @@ pub fn draw_status(fb: &mut Fb, t: &Text, st: &Status) -> f32 {
     if chg {
         t.draw(fb, bx as f32 + 5.0, -1.0, "+", 12.0, HI);
     }
-    // Wi-Fi: four bars only (no number); all bars dim when there is no link
+    // Wi-Fi は 4 本の棒だけ(数字なし)。つながっていないときは全部の棒を暗くする
     let wx = bx as f32 - 4.0;
     let bars = match st.wifi_dbm {
         Some(d) if d >= -55 => 4,

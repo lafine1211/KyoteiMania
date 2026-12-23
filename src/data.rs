@@ -1,5 +1,5 @@
-//! Official files: download, lzh, program (B) and period stats (fan).
-//! Layouts: https://www.boatrace.jp/owpc/pc/extra/data/layout.html
+//! 公式ファイルの取得、lzh の展開、番組表(B)、期別成績(fan)。
+//! レイアウトは https://www.boatrace.jp/owpc/pc/extra/data/layout.html
 use regex::Regex;
 use std::collections::HashMap;
 use std::io::Read;
@@ -16,17 +16,17 @@ pub fn program_url(ymd: &str) -> String {
 pub fn fan_url(name: &str) -> String {
     format!("https://www.boatrace.jp/static_extra/pc_static/download/data/kibetsu/{name}.lzh")
 }
-/// Period file in force on a date: January-June uses fan(Y-1)10, July-December fan(Y)04.
+/// ある日に使う期別成績のファイル。1〜6月は fan(Y-1)10、7〜12月は fan(Y)04。
 pub fn fan_for(ymd: &str) -> String {
     let y: i32 = ymd[..4].parse().unwrap_or(2026);
     let m: i32 = ymd[4..6].parse().unwrap_or(1);
     if m <= 6 { format!("fan{:02}10", (y - 1) % 100) } else { format!("fan{:02}04", y % 100) }
 }
 
-/// User-Agent sent with every download (a common desktop Firefox).
+/// ダウンロードのたびに送る User-Agent(よくあるデスクトップ版 Firefox)。
 pub const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux aarch64; rv:146.0) Gecko/20100101 Firefox/146.0";
 
-/// Download with the system curl (installed on CardputerZero). Up to 8 MB, 45 s (the site can take 10 s to answer).
+/// システムの curl でダウンロードする(CardputerZero に入っている)。最大 8 MB、45 秒(サイトの応答に 10 秒かかることがある)。
 pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
     let out = std::process::Command::new("curl")
         .args(["-sSfL", "--connect-timeout", "10", "--max-time", "45", "--retry", "1", "--max-filesize", "8388608", "-A", USER_AGENT, url])
@@ -54,22 +54,38 @@ pub static NET_FAILS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU3
 /// HTTP 404 などで、ファイルがまだ(または、もう)ないときの文。
 pub const NOT_PUBLISHED: &str = "まだ公開されていません";
 
-/// What the screen says when curl fails (one line, 30 characters or fewer). The cause the person can act on comes
-/// first: with Wi-Fi down curl only said "curl: (6) Could not resolve host", cut to 30 characters.
+/// curl が失敗したときに画面に出す文(1 行、30 文字以内)。利用者が自分で直せる原因を
+/// 先に書く。Wi-Fi が切れていると curl は "curl: (6) Could not resolve host" としか言わず、30 文字で切れていた。
 pub fn fetch_error(code: Option<i32>, stderr: &str) -> String {
     match code {
-        // could not resolve the name / could not connect / network unreachable
+        // 名前を引けない、つながらない、ネットワークに届かない
         Some(5..=7) => "ネットにつながっていません。Wi-Fiを確かめてください".into(),
         Some(28) => "応答がありません。Wi-Fiを確かめてください".into(),
         Some(35 | 60) => "安全な接続ができません。時刻を確かめてください".into(),
-        // HTTP 404 and the like: the file is not there yet
+        // HTTP 404 など。ファイルがまだない
         Some(22) => NOT_PUBLISHED.into(),
         _ => stderr.trim().chars().take(30).collect(),
     }
 }
 
-/// The first file inside an lzh archive (raw bytes, CRC checked).
+/// 公式のサイトがメンテナンスなどで、求めたものと違うページを返したときの文(30 文字以内)。
+pub const MAINTENANCE: &str = "公式サイトがメンテナンス中かもしれません";
+
+/// 返ってきたものが HTML か。lzh のはずのところに、メンテナンスなどのページが 200 で返ったときの見分けに使う。
+pub fn looks_html(bytes: &[u8]) -> bool {
+    bytes.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'<')
+}
+
+/// 公式のレースのページか(同じレースへのリンクがあるか)。メンテナンスのページにはない。
+pub fn is_race_page(html: &str, ymd: &str, venue: u32, rno: u32) -> bool {
+    html.contains(&format!("rno={rno}&amp;jcd={venue:02}&amp;hd={ymd}"))
+}
+
+/// lzh の中の最初のファイル(生のバイト列、CRC を確かめる)。
 pub fn unlzh(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if looks_html(bytes) {
+        return Err(MAINTENANCE.into());
+    }
     let mut rd = delharc::LhaDecodeReader::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
     let mut buf = Vec::new();
     rd.read_to_end(&mut buf).map_err(|e| e.to_string())?;
@@ -103,11 +119,11 @@ pub struct Race {
     pub rno: u32,
     pub name: String,
     pub deadline: String,
-    /// Day of the meeting (1 = first day), from the venue's header; 1 when missing.
+    /// 開催の何日目か(1 = 初日)。場のヘッダーから読む。ないときは 1。
     pub day: u32,
-    /// Share of the boats in the venue's day program with a motor 2-rate of 0 (a sign of new motors).
+    /// その日の場の番組で、モーター2連率が 0 の艇の割合(モーターが新しい目印)。
     pub venue_zero: f64,
-    pub boats: Vec<Option<Boat>>, // index 0..6 = frame 1..6
+    pub boats: Vec<Option<Boat>>, // 添字 0..6 = 1〜6 枠
 }
 
 impl Race {
@@ -116,13 +132,15 @@ impl Race {
     }
 }
 
-/// Program file text (Shift_JIS decoded) -> races in file order.
+/// 番組表ファイルの文(Shift_JIS を復号したもの) → ファイルの順のレース。
 pub fn parse_program(text: &str) -> Vec<Race> {
     let venue_re = Regex::new(r"^(\d\d)BBGN").unwrap();
     let race_re = Regex::new(r"^\s*(\d{1,2})R\s").unwrap();
     let day_re = Regex::new(r"^\s+第\s*(\d+)日\s").unwrap();
     let head_re = Regex::new(r"^\s*(\d{1,2})R\s+(.+?)\s+H\d+m\s+電話投票締切予定(\d{1,2}:\d{2})").unwrap();
-    let boat_re = Regex::new(r"^([1-6]) (\d{4})(.+?)(\d{2})(\D{2})(\d{2})([AB][12])\s*(\d{1,2}\.\d{2})\s*(\d{1,3}\.\d{2})\s*(\d{1,2}\.\d{2})\s*(\d{1,3}\.\d{2})\s*(\d{1,3})\s+(\d{1,3}\.\d{2})\s*(\d{1,3})\s+(\d{1,3}\.\d{2})").unwrap();
+    // モーター・ボートの番号と 2 連率は、桁の決まった欄。2 連率が 100.00 のときは番号とつながる(「60100.00」)ので、
+    // 2 連率は 100.00 か 2 桁以下として読み、番号はその前の数字にする
+    let boat_re = Regex::new(r"^([1-6]) (\d{4})(.+?)(\d{2})(\D{2})(\d{2})([AB][12])\s*(\d{1,2}\.\d{2})\s*(\d{1,3}\.\d{2})\s*(\d{1,2}\.\d{2})\s*(\d{1,3}\.\d{2})\s*(\d{1,3}?)\s*(100\.00|\d{1,2}\.\d{2})\s*(\d{1,3}?)\s*(100\.00|\d{1,2}\.\d{2})").unwrap();
     let mut out: Vec<Race> = vec![];
     let mut venue: Option<u32> = None;
     let mut day: Option<u32> = None;
@@ -169,7 +187,7 @@ pub fn parse_program(text: &str) -> Vec<Race> {
             });
         }
     }
-    // the share of zero motor 2-rates over every boat of the venue's day
+    // その日の場の全艇のうち、モーター2連率が 0 の艇の割合
     let mut per: HashMap<u32, (f64, f64)> = HashMap::new();
     for r in &out {
         for b in r.boats.iter().flatten() {
@@ -202,12 +220,12 @@ pub struct Course {
 
 #[derive(Clone, Debug, Default)]
 pub struct Racer {
-    pub avg_st: Option<f64>,          // lines of 92 bytes or more
-    pub sex: Option<f64>,             // lines of 386 bytes or more (with per-course stats)
-    pub ability: Option<f64>,         // this period's ability index (x100), same lines
-    pub ability_prev: Option<f64>,    // the previous period's
-    pub flying: f64,                  // flying starts in the period, all courses
-    pub courses: Option<Vec<Course>>, // index 0..6 = course 1..6
+    pub avg_st: Option<f64>,          // 92 バイト以上の行
+    pub sex: Option<f64>,             // 386 バイト以上の行(コース別成績つき)
+    pub ability: Option<f64>,         // 今期の能力指数(100 倍)、同じ行
+    pub ability_prev: Option<f64>,    // 前期の能力指数
+    pub flying: f64,                  // 期内のフライング数、全コース
+    pub courses: Option<Vec<Course>>, // 添字 0..6 = 1〜6 コース
 }
 
 fn num(b: &[u8], scale: f64) -> Option<f64> {
@@ -219,7 +237,7 @@ fn num(b: &[u8], scale: f64) -> Option<f64> {
     }
 }
 
-/// Period-stat file (raw Shift_JIS bytes). Byte offsets from the official layout.
+/// 期別成績のファイル(Shift_JIS の生のバイト列)。バイト位置は公式のレイアウトによる。
 pub fn parse_fan(raw: &[u8]) -> HashMap<u32, Racer> {
     let mut out = HashMap::new();
     for line in raw.split(|&c| c == b'\n') {
@@ -237,7 +255,7 @@ pub fn parse_fan(raw: &[u8]) -> HashMap<u32, Racer> {
             let mut cs = vec![];
             for k in 0..6 {
                 let o = 82 + 13 * k; // n(3) p2(4) st(3) srank(3)
-                let w = 198 + 34 * k; // 1st..6th (3 each) + F/L0/L1/K0/K1/S0/S1/S2 (2 each) = 34
+                let w = 198 + 34 * k; // 1〜6着(各 3)+ F/L0/L1/K0/K1/S0/S1/S2(各 2)= 34
                 cs.push(Course {
                     n: num(&line[o..o + 3], 1.0),
                     p2: num(&line[o + 3..o + 7], 10.0),
@@ -259,22 +277,22 @@ pub fn results_url(ymd: &str) -> String {
     format!("https://www1.mbrace.or.jp/od2/K/{}/k{}.lzh", &ymd[..6], &ymd[2..])
 }
 
-/// Trifecta result of one race from the official result file (K).
+/// 公式の結果ファイル(K)にある 1 レースの3連単の結果。
 #[derive(Clone, Debug, Default)]
 pub struct RaceResult {
-    pub combo: Option<[usize; 3]>, // boat indices 0..6 in finishing order
-    pub yen: u32,                  // payout for 100 yen
-    pub refund: Vec<usize>,        // boats whose bets are refunded (F, L, K)
-    pub void: bool,                // trifecta pool void or race cancelled: every bet refunded
-    /// From the same file: exhibition time and the course each boat actually ran from (index = boat 0..6), and the wind (m) and wave (cm) of the race.
-    /// A boat that did not start (scratched) has none.
+    pub combo: Option<[usize; 3]>, // 着順に並べた艇の添字 0..6
+    pub yen: u32,                  // 100 円あたりの払戻
+    pub refund: Vec<usize>,        // 返還になる艇(F、L、K)
+    pub void: bool,                // 3連単が不成立、またはレース中止で、全部返還
+    /// 同じファイルから、展示タイムと各艇が実際に走ったコース(添字 = 艇 0..6)、そのレースの風(m)と波(cm)。
+    /// 出走しなかった(欠場の)艇はなし。
     pub et: [Option<f64>; 6],
     pub course: [Option<usize>; 6],
     pub wind: Option<f64>,
     pub wave: Option<f64>,
 }
 
-/// Result file text (Shift_JIS decoded) -> (venue, race) -> result.
+/// 結果ファイルの文(Shift_JIS を復号したもの) → (場, レース) → 結果。
 pub fn parse_results(text: &str) -> HashMap<(u32, u32), RaceResult> {
     let venue_re = Regex::new(r"^(\d\d)KBGN").unwrap();
     let race_re = Regex::new(r"^\s+(\d{1,2})R\s+.+?\s+H\d+m").unwrap();
@@ -329,55 +347,102 @@ pub fn parse_results(text: &str) -> HashMap<(u32, u32), RaceResult> {
     out
 }
 
-/// Daily table published with the app's GitHub releases: meeting grades and racer x venue counts.
+/// アプリの GitHub リリースで毎日公開する表。開催のグレードと、選手 × 場の回数。
 pub const TABLE_URL: &str = "https://github.com/lafine1211/KyoteiMania/releases/download/data/kyoteimania-data.json.gz";
 
-/// The table whose results end on `asof` (YYYYMMDD). The last week of them is kept next to the newest one,
-/// for the predictions of past days.
+/// 結果が `asof`(YYYYMMDD)で終わる表。直近 1 週間ぶんを最新の表のほかに残しておき、
+/// 過去の日の予想に使う。
 pub fn table_url_for(asof: &str) -> String {
     format!("https://github.com/lafine1211/KyoteiMania/releases/download/data/kyoteimania-data-{asof}.json.gz")
 }
 
-/// One entry of the last 14 days: (day, venue, first day of the meeting, points, exhibition time).
+/// 直近 14 日の 1 件。(日、場、開催の初日、得点、展示タイム)。
 pub type MeetingEntry = (String, u32, String, Option<f64>, Option<f64>);
 
 #[derive(serde::Deserialize, Default, Clone)]
 pub struct Table {
-    /// Last day whose results are counted (YYYYMMDD).
+    /// 結果を数えた最後の日(YYYYMMDD)。
     pub asof: String,
-    /// "YYYYMMDD-JJ" -> SG, G1, G2, G3, Lady, Venus, Rookie, Takumi, Ippan.
+    /// "YYYYMMDD-JJ" → SG、G1、G2、G3、Lady、Venus、Rookie、Takumi、Ippan。
     pub grades: HashMap<String, String>,
-    /// racer -> [finishes, top 3, wins], all venues.
+    /// 選手 → [出走数、3着以内、1着]、全場。
     pub a: HashMap<String, [u32; 3]>,
-    /// "racer-venue" -> [finishes, top 3, wins].
+    /// "racer-venue" → [出走数、3着以内、1着]。
     pub v: HashMap<String, [u32; 3]>,
-    /// racer -> [[day, points], ...]: finishes of the last 90 days (1st 10, 2nd 8, 3rd 6, 4th 4, 5th 2, 6th 1).
+    /// 選手 → [[日、得点], ...]。直近 90 日の着順(1着 10、2着 8、3着 6、4着 4、5着 2、6着 1)。
     #[serde(default)]
     pub r: HashMap<String, Vec<(String, f64)>>,
-    /// racer -> [[day, venue, first day of the meeting, points, exhibition time], ...]: entries of the last 14 days.
+    /// 選手 → [[日、場、開催の初日、得点、展示タイム], ...]。直近 14 日の出走。
     #[serde(default)]
     pub s: HashMap<String, Vec<MeetingEntry>>,
-    /// venue -> the last motor renewals (YYYYMMDD, newest last), counted from the programs.
+    /// 場 → 直近のモーター交換(YYYYMMDD、新しいものが最後)。番組表から数える。
     #[serde(default)]
     pub m: HashMap<String, Vec<String>>,
-    /// racer -> days with a flying start (F) in the last 300 days.
+    /// 選手 → 直近 300 日でフライング(F)のあった日。
     #[serde(default)]
     pub f: HashMap<String, Vec<String>>,
     /// 「本日の的中の目安」の高め・低めの線(重みの版つき)。ない、null、壊れている: なし(同梱の線を使う)。
     #[serde(default, deserialize_with = "lenient_day_ref")]
     pub day_ref: Option<crate::model::RemoteRef>,
+    /// 終わったレースの直前情報(締切前に公表された値): "YYYYMMDD-場-R" → 風・波・スタート展示の進入。直近の数日ぶん。
+    /// 古い表にはない。壊れた項目は読み飛ばす。
+    #[serde(default, deserialize_with = "lenient_pv")]
+    pub pv: HashMap<String, PreView>,
 }
 
-/// A malformed `day_ref` must not make the whole table unreadable either.
+/// 終わったレースの直前情報: 風(m)、波(cm)、艇ごとのスタート展示の進入(1〜6。0 は分からない)、風向の番号、
+/// 艇ごとのチルト、交換した部品の数、大きな部品を替えたか、新品のプロペラか。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PreView {
+    pub wind: Option<f64>,
+    pub wave: Option<f64>,
+    pub course: [u8; 6],
+    pub wdir: Option<u32>,
+    pub tilt: [Option<f64>; 6],
+    pub nparts: [u8; 6],
+    pub major: [bool; 6],
+    pub newprop: [bool; 6],
+}
+
+/// 6 桁の数字の並び("012000" など)。各桁が `max` 以下でなければ None。
+fn digits6(v: &serde_json::Value, max: u8) -> Option<[u8; 6]> {
+    let s = v.as_str().filter(|s| s.len() == 6)?;
+    let mut out = [0u8; 6];
+    for (j, b) in s.bytes().enumerate() {
+        let d = b.checked_sub(b'0').filter(|&d| d <= max)?;
+        out[j] = d;
+    }
+    Some(out)
+}
+
+/// `pv` は [風, 波, "進入 6 桁", 風向, [チルト × 6], "部品の数 6 桁", "大きな部品 6 桁", "新品のプロペラ 6 桁"] の並び。
+/// 形の違う項目(古い 3 つの並びを含む)は捨て、表は読めるままにする。
+fn lenient_pv<'de, D: serde::Deserializer<'de>>(d: D) -> Result<HashMap<String, PreView>, D::Error> {
+    let v = <serde_json::Value as serde::Deserialize>::deserialize(d)?;
+    let mut out = HashMap::new();
+    if let Some(m) = v.as_object() {
+        for (k, x) in m {
+            let Some(a) = x.as_array().filter(|a| a.len() == 8) else { continue };
+            let (Some(course), Some(nparts), Some(major), Some(prop)) = (digits6(&a[2], 6), digits6(&a[5], 9), digits6(&a[6], 1), digits6(&a[7], 1)) else { continue };
+            let Some(tl) = a[4].as_array().filter(|t| t.len() == 6) else { continue };
+            let tilt: [Option<f64>; 6] = std::array::from_fn(|j| tl[j].as_f64());
+            let wdir = a[3].as_u64().map(|w| w as u32);
+            out.insert(k.clone(), PreView { wind: a[0].as_f64(), wave: a[1].as_f64(), course, wdir, tilt, nparts, major: major.map(|m| m == 1), newprop: prop.map(|m| m == 1) });
+        }
+    }
+    Ok(out)
+}
+
+/// 壊れた `day_ref` があっても、表全体が読めなくなってはいけない。
 fn lenient_day_ref<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<crate::model::RemoteRef>, D::Error> {
     let v = <serde_json::Value as serde::Deserialize>::deserialize(d)?;
     Ok(serde_json::from_value(v).ok())
 }
 
-/// YYYYMMDD plus `n` days.
+/// YYYYMMDD の `n` 日後。
 pub fn ymd_add(ymd: &str, n: i64) -> String {
     let (y, m, d) = (ymd[..4].parse::<i64>().unwrap_or(2000), ymd[4..6].parse::<i64>().unwrap_or(1), ymd[6..8].parse::<i64>().unwrap_or(1));
-    // days from civil (Howard Hinnant), then back
+    // days from civil(Howard Hinnant の方法)で日数にして、また日付に戻す
     let yy = if m <= 2 { y - 1 } else { y };
     let era = yy.div_euclid(400);
     let yoe = yy - era * 400;
@@ -408,7 +473,7 @@ impl Table {
     pub fn grade(&self, ymd: &str, venue: u32) -> &str {
         self.grades.get(&format!("{ymd}-{venue:02}")).map(|s| s.as_str()).unwrap_or("Ippan")
     }
-    /// Affinity features.
+    /// 選手と場の相性の項目。
     pub fn affinity(&self, toban: u32, venue: u32) -> [f64; 3] {
         let a = self.a.get(&toban.to_string()).copied().unwrap_or([0; 3]);
         let v = self.v.get(&format!("{toban}-{venue}")).copied().unwrap_or([0; 3]);
@@ -420,13 +485,13 @@ impl Table {
         let vw1 = (vw + 5.0 * aw1) / (vn + 5.0);
         [(vt3 - at3) * 10.0, (vw1 - aw1) * 10.0, vn.min(60.0) / 10.0]
     }
-    /// Motor renewal: [within 60 days of the renewal,
-    /// motor 2-rate / 10 x that, days since the renewal / 60 (0 when not)] for each motor 2-rate.
+    /// モーター交換の項目。モーター2連率ごとに [交換から 60 日以内か、
+    /// モーター2連率 / 10 × それ、交換からの日数 / 60(60 日以内でなければ 0)]。
     pub fn renewal_feats(&self, ymd: &str, venue: u32, share: f64, motor2s: &[f64; 6]) -> [[f64; 3]; 6] {
         const FRESH: i64 = 60;
         let last = self.m.get(&venue.to_string()).and_then(|l| l.iter().rfind(|d| d.as_str() < ymd).cloned());
         let days_between = |a: &str, b: &str| -> i64 {
-            // days from a to b (both YYYYMMDD), by stepping with ymd_add from a known gap
+            // a から b までの日数(どちらも YYYYMMDD)。ymd_add で既知の差から刻んで求める
             let mut lo = 0i64;
             let mut hi = 4000i64;
             while lo < hi {
@@ -450,16 +515,16 @@ impl Table {
         std::array::from_fn(|j| [f, motor2s[j] / 10.0 * f, if fresh { days.unwrap() as f64 / FRESH as f64 } else { 0.0 }])
     }
 
-    /// Flying starts: [F in the 180 days before the day (max 2) / 2,
-    /// any F in those days].
+    /// フライングの項目。[その日の前 180 日の F の数(最大 2)/ 2、
+    /// その期間に F があったか]。
     pub fn flying_feats(&self, ymd: &str, toban: u32) -> [f64; 2] {
         let lo = ymd_add(ymd, -180);
         let n = self.f.get(&toban.to_string()).map(|l| l.iter().filter(|d| d.as_str() >= lo.as_str() && d.as_str() < ymd).count()).unwrap_or(0);
         [n.min(2) as f64 / 2.0, if n > 0 { 1.0 } else { 0.0 }]
     }
 
-    /// Recent and meeting form for the six boats:
-    /// [recent rate, recent starts, meeting rate, meeting starts, exhibition vs race, no exhibition].
+    /// 6 艇の直近と今開催の成績。
+    /// [直近の率、直近の出走数、今開催の率、今開催の出走数、展示とレースの差、展示なし]。
     pub fn form(&self, ymd: &str, venue: u32, day: u32, tobans: &[u32; 6]) -> [[f64; 6]; 6] {
         const MEAN: f64 = 31.0 / 6.0;
         let lo = ymd_add(ymd, -90);
@@ -497,6 +562,38 @@ impl Table {
 }
 
 #[cfg(test)]
+mod program_tests {
+    use super::parse_program;
+
+    /// 2 連率が 100.00 で番号とつながった行も読む。
+    #[test]
+    fn a_two_rate_of_100_joined_to_the_number_is_read() {
+        let text = [
+            "09BBGN",
+            "   第 3日          ２０２６年１２月２１日",
+            " ９Ｒ  予選特賞　　          Ｈ１８００ｍ  電話投票締切予定１４：３０ ",
+            "1 5190大月遊雅25東京51B1 4.25 17.19 4.44 22.22 52 60.00 34 55.56 5 52          ",
+            "2 4852川原祐明31香川51A1 6.71 50.43 6.69 48.72 53 33.33 60100.00 1441         3",
+            "3 3661柳瀬興志57山口59A2 5.07 31.09 3.17 16.67 38  0.00 29 11.11 4 46         4",
+            "4 5440薗頭　心21兵庫47B2 1.98  5.32 0.00  0.00 76  0.00 50 22.22 6 6          2",
+            "5 4294古賀繁輝40佐賀59A1 7.00 56.67 6.52 51.72 49 44.44 17 60.00 4 14         5",
+            "6 4815伏島祐介36東京54B1 4.96 31.91 6.32 52.00 51 28.57 16100.00 223          1",
+        ]
+        .join("\n");
+        let races = parse_program(&text);
+        assert_eq!(races.len(), 1);
+        let r = &races[0];
+        assert!(r.complete(), "{:?}", r.boats.iter().map(|b| b.is_some()).collect::<Vec<_>>());
+        let b = |j: usize| r.boats[j].as_ref().unwrap();
+        assert_eq!((b(1).toban, b(1).motor2, b(1).boat2), (4852, 33.33, 100.0));
+        assert_eq!((b(5).motor2, b(5).boat2), (28.57, 100.0));
+        assert_eq!((b(0).motor2, b(0).boat2, b(0).nw), (60.0, 55.56, 4.25));
+        assert_eq!((b(2).motor2, b(2).boat2), (0.0, 11.11));
+        assert_eq!(b(3).name, "薗頭心");
+    }
+}
+
+#[cfg(test)]
 mod fetch_error_tests {
     use super::fetch_error;
 
@@ -529,7 +626,7 @@ mod form_tests {
     fn form_counts_only_earlier_days_of_the_same_meeting() {
         let mut t = Table::default();
         t.r.insert("1111".into(), vec![("20261128".into(), 10.0), ("20261201".into(), 8.0)]);
-        // day 3 of a meeting that started 20261129 at venue 24; one entry at another meeting is ignored
+        // 場 24 で 20261129 に始まった開催の 3 日目。別の開催の 1 件は無視する
         t.s.insert(
             "1111".into(),
             vec![
@@ -544,7 +641,7 @@ mod form_tests {
         assert!((f[0][0] - (10.0 + 3.0 * mean) / 4.0 / 10.0).abs() < 1e-12);
         assert!((f[0][2] - (10.0 + 2.0 * mean) / 3.0 / 10.0).abs() < 1e-12);
         assert!((f[0][3] - 0.1).abs() < 1e-12);
-        // exhibition: racer 1111 averages 6.75, 2222 6.85, race average 6.80
+        // 展示は、選手 1111 の平均が 6.75、2222 が 6.85、レースの平均が 6.80
         assert!((f[0][4] - 0.5).abs() < 1e-9 && (f[1][4] + 0.5).abs() < 1e-9);
         assert_eq!((f[2][4], f[2][5]), (0.0, 1.0));
     }
@@ -554,25 +651,25 @@ mod form_tests {
         let mut t = Table::default();
         t.m.insert("3".into(), vec!["20260101".into()]);
         let m2 = [0.0, 35.0, 0.0, 0.0, 0.0, 0.0];
-        // 9 days after the renewal
+        // 交換の 9 日後
         let f = t.renewal_feats("20260110", 3, 0.4, &m2);
         assert_eq!(f[1], [1.0, 3.5, 9.0 / 60.0]);
-        // 60 days after: still fresh; 61 days: not
+        // 60 日後はまだ新しい。61 日後は新しくない
         assert_eq!(t.renewal_feats("20260302", 3, 0.1, &m2)[0][0], 1.0);
         assert_eq!(t.renewal_feats("20260303", 3, 0.1, &m2)[0], [0.0, 0.0, 0.0]);
-        // half or more zero 2-rates within 60 days is the same renewal; later, a new one on the day itself
+        // 60 日以内に 2連率 0 が半数以上なら同じ交換。それより後なら、その日自体が新しい交換
         assert_eq!(t.renewal_feats("20260201", 3, 0.6, &m2)[0][2], 31.0 / 60.0);
         assert_eq!(t.renewal_feats("20260401", 3, 0.6, &m2)[0], [1.0, 0.0, 0.0]);
-        // a venue with no renewal on record
+        // 交換の記録がない場
         assert_eq!(t.renewal_feats("20260401", 5, 0.2, &m2)[0], [0.0, 0.0, 0.0]);
-        // flying starts: only the 180 days before the day count
+        // フライング。その日の前 180 日だけ数える
         t.f.insert("1111".into(), vec!["20250801".into(), "20260105".into(), "20260301".into(), "20260410".into()]);
         assert_eq!(t.flying_feats("20260410", 1111), [1.0, 1.0]);
         assert_eq!(t.flying_feats("20260302", 1111), [1.0, 1.0]);
-        assert_eq!(t.flying_feats("20260106", 1111), [1.0, 1.0]); // 20250801 is within the 180 days too
-        assert_eq!(t.flying_feats("20260130", 1111), [0.5, 1.0]); // only 20260105
+        assert_eq!(t.flying_feats("20260106", 1111), [1.0, 1.0]); // 20250801 も 180 日以内
+        assert_eq!(t.flying_feats("20260130", 1111), [0.5, 1.0]); // 20260105 だけ
         assert_eq!(t.flying_feats("20260105", 9999), [0.0, 0.0]);
-        // a renewal recorded on or after the day is not used before it
+        // その日以後に記録された交換は、それより前には使わない
         t.m.insert("4".into(), vec!["20260410".into()]);
         assert_eq!(t.renewal_feats("20260409", 4, 0.0, &m2)[0], [0.0, 0.0, 0.0]);
     }
@@ -596,6 +693,26 @@ mod table_field_tests {
         let old = parse_table(&table_gz("")).unwrap();
         assert!(parse_table(&table_gz(r#","trend":{"for":"20261216","on":true,"r7":0.9,"r28":0.7}"#)).is_ok());
         assert!(parse_table(&table_gz(r#","trend":"x""#)).is_ok());
+        // pv(終わったレースの直前情報): 無い・壊れた項目は読み飛ばす・ある
+        assert!(old.pv.is_empty());
+        let t = parse_table(&table_gz(
+            r#","pv":{"20261215-3-9":[3,2,"124305",13,[-0.5,0,null,0.5,1,3],"210000","100000","001000"],"old":[3,2,"124305"],"x":[1,2,"1234567",5,[0,0,0,0,0,0],"000000","000000","000000"],"y":"z","z":[null,null,"123456",null,[null,null,null,null,null,null],"000000","000000","000000"]}"#,
+        ))
+        .unwrap();
+        let want = PreView {
+            wind: Some(3.0),
+            wave: Some(2.0),
+            course: [1, 2, 4, 3, 0, 5],
+            wdir: Some(13),
+            tilt: [Some(-0.5), Some(0.0), None, Some(0.5), Some(1.0), Some(3.0)],
+            nparts: [2, 1, 0, 0, 0, 0],
+            major: [true, false, false, false, false, false],
+            newprop: [false, false, true, false, false, false],
+        };
+        assert_eq!(t.pv.get("20261215-3-9"), Some(&want));
+        assert_eq!(t.pv.get("z"), Some(&PreView { course: [1, 2, 3, 4, 5, 6], ..Default::default() }));
+        assert_eq!(t.pv.len(), 2, "古い 3 つの並びと、形の違う項目は読み飛ばす");
+        assert!(parse_table(&table_gz(r#","pv":"broken""#)).unwrap().pv.is_empty());
         // day_ref: 無い・null・壊れている・ある
         assert!(old.day_ref.is_none());
         assert!(parse_table(&table_gz(r#","day_ref":null"#)).unwrap().day_ref.is_none());
@@ -619,5 +736,28 @@ mod result_direct_tests {
         assert_eq!(x.course, [Some(1), Some(2), Some(4), Some(3), None, Some(5)]);
         assert_eq!(x.refund, vec![4], "欠場の艇の舟券は返還");
         assert_eq!(x.combo, Some([0, 1, 3]));
+    }
+}
+
+#[cfg(test)]
+mod maintenance_tests {
+    use super::{is_race_page, looks_html, unlzh, MAINTENANCE};
+
+    #[test]
+    fn a_page_where_an_lzh_should_be_reads_as_maintenance() {
+        let page = b"\n  <!DOCTYPE html><html><body>\xe3\x83\xa1\xe3\x83\xb3\xe3\x83\x86\xe3\x83\x8a\xe3\x83\xb3\xe3\x82\xb9\xe4\xb8\xad</body></html>";
+        assert!(looks_html(page));
+        assert_eq!(unlzh(page).unwrap_err(), MAINTENANCE);
+        // lzh の先頭(ヘッダの大きさと -lh5-)は HTML とみなさない
+        assert!(!looks_html(b"!\xe1-lh5-\x00\x00"));
+        assert!(MAINTENANCE.chars().count() <= 30);
+    }
+
+    #[test]
+    fn a_race_page_links_to_the_same_race() {
+        let html = r#"<a href="/owpc/pc/race/odds3t?rno=5&amp;jcd=01&amp;hd=20261222">3連単</a>"#;
+        assert!(is_race_page(html, "20261222", 1, 5));
+        assert!(!is_race_page(html, "20261222", 1, 6));
+        assert!(!is_race_page("<html><body>メンテナンス中</body></html>", "20261222", 1, 5));
     }
 }

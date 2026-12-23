@@ -298,7 +298,8 @@ pub fn fetch(ymd: &str, venue: u32, rno: u32) -> Result<BeforeInfo, String> {
         return Err(crate::data::fetch_error(out.status.code(), &String::from_utf8_lossy(&out.stderr)));
     }
     crate::data::NET_FAILS.store(0, Ordering::SeqCst);
-    parse(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| "直前情報がまだ出ていません".to_string())
+    let html = String::from_utf8_lossy(&out.stdout);
+    parse(&html).ok_or_else(|| if crate::data::is_race_page(&html, ymd, venue, rno) { "直前情報がまだ出ていません" } else { crate::data::MAINTENANCE }.to_string())
 }
 
 #[cfg(test)]

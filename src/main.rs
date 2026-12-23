@@ -1,17 +1,19 @@
-//! KyoteiMania: previous-day trifecta prediction for CardputerZero.
+//! KyoteiMania: CardputerZero 向けの前日 3 連単予想。
 //!
-//! Every device downloads the official program (B) and period-stat (fan) files itself and computes the
-//! prediction locally; nothing official is redistributed. No betting function.
+//! 各端末が公式の番組表(B)と期別成績(fan)のファイルを自分でダウンロードし、
+//! 予想は端末内で計算する。公式のデータは再配布しない。投票機能はない。
 
 mod anthy;
 mod before;
 mod deadline;
+mod dev;
 mod sim;
 mod data;
 mod macros;
 mod model;
 mod name_input;
 mod notify;
+mod odds;
 mod romaji;
 mod ui;
 
@@ -29,7 +31,7 @@ extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
 }
 
-// ---------- day data ----------
+// ---------- 日ごとのデータ ----------
 
 #[derive(Clone)]
 struct Item {
@@ -53,8 +55,8 @@ struct Item {
 #[allow(dead_code)]
 struct Day {
     ymd: String,
-    prog: Vec<u8>,      // program file, kept to rebuild when a newer table arrives
-    table_asof: String, // table used for the predictions ("" = none)
+    prog: Vec<u8>,      // 番組表のファイル。新しい表が届いたときに作り直すため残す
+    table_asof: String, // 予想に使った表(""は表なし)
     day_ref: Option<model::DayRef>, // 表で配られた高め・低めの線(このアプリの重みの版と同じときだけ)
     items: Vec<Item>,
     results: Option<HashMap<(u32, u32), data::RaceResult>>,
@@ -64,10 +66,21 @@ struct Day {
 struct Store {
     days: HashMap<String, Day>,
     message: String,
-    tries: HashMap<String, (u32, Option<Instant>)>, // ymd -> (failures today, last try)
-    view: String,                                   // the day on screen (YYYYMMDD), set by the screen
+    tries: HashMap<String, (u32, Option<Instant>)>, // ymd -> (今日の失敗回数, 最後に試した時刻)
+    view: String,                                   // 画面に出している日(YYYYMMDD)。画面側で設定する
     before: HashMap<String, BeforeState>,           // 直前情報(レースのキー → 取得の状態)
     deadlines: HashMap<(String, u32), Vec<String>>, // 公式の最新の締切予定時刻((日付, 場) → 1R から順に)
+    pv: HashMap<String, data::PreView>,             // 終わったレースの直前情報(配信の表から。レースのキー → 値)
+    odds: HashMap<String, OddsState>,               // 買う直前に読んだ 3 連単オッズ(レースのキー → 状態)。ファイルには残さない
+}
+
+/// 詳細の画面で O を押して読んだ 3 連単オッズ。アプリが動いている間だけ持つ(保存しない)。
+#[derive(Default, Clone)]
+struct OddsState {
+    odds: Option<Vec<Option<f64>>>,
+    at: String, // 読んだ時刻(HH:MM)
+    pending: bool,
+    err: Option<String>,
 }
 
 /// あるレースの直前情報の取得の状態。再取得が断られたときは、前に取れた内容を残して、断りの文だけを変える。
@@ -110,8 +123,10 @@ impl SimCtx {
 
 /// 直前情報を取る依頼(日付、場、レース番号)。画面のキーが入れ、取得の側(loader)が 1 件ずつ取る。
 static BEFORE_REQ: Mutex<Option<(String, u32, u32)>> = Mutex::new(None);
+/// 3 連単オッズを読む依頼(日付, 場, R)。詳細の画面で O を押したときだけ。
+static ODDS_REQ: Mutex<Option<(String, u32, u32)>> = Mutex::new(None);
 
-/// How far back the days can be opened: a week before today.
+/// さかのぼって開ける日数。今日から 1 週間前まで。
 const PAST_DAYS: i64 = 7;
 
 /// 設定「キャッシュをSDに残す」。しない(既定)なら、取得したファイルは /dev/shm(再起動で消える)に置く。
@@ -257,7 +272,7 @@ fn write_dated_table(asof: &str, bytes: &[u8], keep_from: &str) {
     let _ = std::fs::write(p, bytes);
 }
 
-/// Period stats: SD cache (written once per period), else download and keep.
+/// 期別成績。SD のキャッシュ(期ごとに 1 回書く)を使い、なければダウンロードして残す。
 fn load_fan(name: &str) -> Result<HashMap<u32, Racer>, String> {
     let dir = fan_cache_dir();
     let path = dir.join(format!("{name}.lzh"));
@@ -265,9 +280,9 @@ fn load_fan(name: &str) -> Result<HashMap<u32, Racer>, String> {
         Ok(b) => b,
         Err(_) => {
             let b = data::fetch(&data::fan_url(name))?;
-            data::unlzh(&b)?; // check before keeping it
+            data::unlzh(&b)?; // 残す前に確認する
             let _ = std::fs::create_dir_all(&dir);
-            // remove older periods: only the file in force is kept
+            // 古い期を消す。有効な期のファイルだけ残す
             if let Ok(rd) = std::fs::read_dir(&dir) {
                 for e in rd.flatten() {
                     if e.path().extension().map(|x| x == "lzh").unwrap_or(false) {
@@ -312,9 +327,9 @@ fn build_day(ymd: &str, prog_lzh: &[u8], fan: &HashMap<u32, Racer>, table: Optio
     Ok(Day { ymd: ymd.to_string(), prog: prog_lzh.to_vec(), table_asof, day_ref, items, results: None })
 }
 
-/// Grades and racer x venue counts: the newest two tables, kept on the SD card (one write per day).
+/// 級別と選手 x 会場の回数。新しい 2 つの表を SD カードに残す(書き込みは 1 日 1 回)。
 struct Tables {
-    list: Vec<data::Table>, // newest first
+    list: Vec<data::Table>, // 新しい順
     raw: Vec<Vec<u8>>,      // 取得したままの gz(list と同じ並び)
 }
 
@@ -335,7 +350,7 @@ impl Tables {
     fn newest(&self) -> &str {
         self.list.first().map(|t| t.asof.as_str()).unwrap_or("")
     }
-    /// The newest table with only results from before `ymd`.
+    /// `ymd` より前の結果だけを数えた、最も新しい表。
     fn pick(&self, ymd: &str) -> Option<&data::Table> {
         self.list.iter().find(|t| t.asof.as_str() < ymd)
     }
@@ -366,6 +381,19 @@ impl Tables {
     }
 }
 
+/// 表にある終わったレースの直前情報を、店に入れる(新しい表を優先)。入れたら、終わったレースの直前の予想を作り直す。
+fn set_pv(store: &Arc<Mutex<Store>>, tables: &Tables) {
+    let mut pv: HashMap<String, data::PreView> = HashMap::new();
+    for t in tables.list.iter().rev() {
+        pv.extend(t.pv.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    let mut st = store.lock().unwrap();
+    if st.pv != pv {
+        st.pv = pv;
+        apply_before_info(&mut st);
+    }
+}
+
 /// 日付つきの表で、配布の側になかったもの(この起動の間だけ覚える)。
 static TABLES_MISSING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -381,9 +409,9 @@ fn table_missed(asof: &str) {
     }
 }
 
-/// The table for predicting `ymd`: the one whose results end the day before it. The two kept tables are used
-/// when one of them is that; otherwise the dated one is downloaded into `past` (memory only, one at a time).
-/// When it cannot be had, the newest kept table older than the day (or none) is used, as before.
+/// `ymd` を予想するための表。結果がその前日までのものを使う。残してある 2 つの表のうち
+/// それに当たるものがあればそれを使い、なければ該当の日付のものを `past` にダウンロードする(メモリのみ、1 つずつ)。
+/// 取得できないときは、これまでどおり、その日より古い残してある表のうち最新のもの(なければ表なし)を使う。
 fn table_for<'a>(ymd: &str, tables: &'a Tables, past: &'a mut Option<data::Table>) -> Option<&'a data::Table> {
     let want = add_days(ymd, -1);
     if let Some(t) = tables.pick(ymd).filter(|t| t.asof == want) {
@@ -427,8 +455,8 @@ fn weekday(ymd: &str) -> &'static str {
     ["日", "月", "火", "水", "木", "金", "土"][((y + y / 4 - y / 100 + y / 400 + T[m - 1] + d) % 7) as usize]
 }
 
-/// Moves the screen to the day `ofs` from today. On the race list, it stays on the same venue when that venue
-/// races on the new day.
+/// 画面を今日から `ofs` 日目の日に移す。レース一覧では、新しい日にその会場が開催されていれば
+/// 同じ会場にとどまる。
 fn switch_day(app: &mut App, st: &Store, today: &str, ofs: i64) {
     let ofs = ofs.clamp(-PAST_DAYS, 1);
     if ofs == app.day_ofs {
@@ -456,7 +484,7 @@ fn switch_day(app: &mut App, st: &Store, today: &str, ofs: i64) {
 }
 
 fn add_days(ymd: &str, n: i64) -> String {
-    // via JST epoch arithmetic
+    // JST のエポック秒の計算で求める
     let y: i64 = ymd[..4].parse().unwrap();
     let m: i64 = ymd[4..6].parse().unwrap();
     let d: i64 = ymd[6..8].parse().unwrap();
@@ -567,6 +595,39 @@ fn take_wifi_reset_turn() -> bool {
 
 /// 直前情報の取得の係。番組表などの取得(loader)が通信の失敗で長く待たされていても、押した分をすぐ取りに行く。
 /// 通信そのものの失敗で、設定が「する」なら、Wi-Fi をつなぎ直して、もう 1 回だけ取る。
+/// 3 連単オッズを 1 ページ読む(依頼があったときだけ)。読んだオッズは Store に置くだけで、ファイルには残さない。
+fn odds_worker(store: Arc<Mutex<Store>>) {
+    let perms = model::perms();
+    loop {
+        if STOP.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some((ymd, venue, rno)) = ODDS_REQ.lock().ok().and_then(|mut g| g.take()) else {
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        };
+        let key = format!("{ymd}-{venue}-{rno}");
+        store.lock().unwrap().odds.entry(key.clone()).or_default().pending = true;
+        let res = data::fetch(&odds::url(&ymd, venue, rno)).and_then(|b| {
+            let html = String::from_utf8_lossy(&b);
+            odds::parse(&html, &perms).ok_or_else(|| if data::is_race_page(&html, &ymd, venue, rno) { "オッズを読めませんでした" } else { data::MAINTENANCE }.to_string())
+        });
+        let (_, sod) = jst_now();
+        let mut st = store.lock().unwrap();
+        let e = st.odds.entry(key).or_default();
+        e.pending = false;
+        match res {
+            Ok(o) => {
+                e.odds = Some(o);
+                e.at = format!("{:02}:{:02}", sod / 3600, sod % 3600 / 60);
+                e.err = None;
+            }
+            Err(m) => e.err = Some(m),
+        }
+        apply_before_info(&mut st);
+    }
+}
+
 fn before_worker(store: Arc<Mutex<Store>>) {
     loop {
         if STOP.load(Ordering::SeqCst) {
@@ -645,14 +706,19 @@ fn save_before(ymd: &str, info: &before::BeforeInfo, key: &str) {
     }
 }
 
-/// 置いてある今日の直前情報を読む(レースのキー → 直前情報)。
-fn load_before(ymd: &str) -> HashMap<String, BeforeState> {
+/// 置いてある直前情報を読む(レースのキー → 直前情報)。置き場所には前の日と今日の分が残る(save_before)ので、両方を読む。
+/// 今日の分だけを読んでいたときは、起動し直すと前の日に取った直前情報が消え、前の日のマクロの一覧から外れていた。
+fn load_before(today: &str) -> HashMap<String, BeforeState> {
+    load_before_from(&before_dir(), &[add_days(today, -1), today.to_string()])
+}
+
+fn load_before_from(dir: &std::path::Path, days: &[String]) -> HashMap<String, BeforeState> {
     let mut out = HashMap::new();
-    if let Ok(rd) = std::fs::read_dir(before_dir()) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().to_string();
             let Some(key) = n.strip_suffix(".json") else { continue };
-            if !key.starts_with(ymd) {
+            if !days.iter().any(|d| key.starts_with(&format!("{d}-"))) {
                 continue;
             }
             if let Some(info) = std::fs::read(e.path()).ok().and_then(|b| serde_json::from_slice::<before::BeforeInfo>(&b).ok()) {
@@ -668,7 +734,7 @@ fn load_before(ymd: &str) -> HashMap<String, BeforeState> {
 fn apply_before_info(st: &mut Store) {
     let stab: std::collections::HashSet<String> = st.before.iter().filter(|(_, b)| b.info.as_ref().is_some_and(|i| i.weather.stabilizer)).map(|(k, _)| k.clone()).collect();
     let perms = sim::perms();
-    let Store { days, before, .. } = st;
+    let Store { days, before, pv, odds: odds_read, .. } = st;
     for (ymd, day) in days.iter_mut() {
         let (results, items) = (&day.results, &mut day.items);
         for it in items.iter_mut() {
@@ -677,12 +743,20 @@ fn apply_before_info(st: &mut Store) {
             match before.get(&key).and_then(|b| b.info.as_ref().map(|i| (i, b.seq))) {
                 Some((info, seq)) if it.late.as_ref().map(|l| l.seq) != Some(seq) => it.late = Some(make_late(it, info, seq, perms)),
                 Some(_) => {}
-                // ページを取っていなくても、終わったレースは、結果のファイルの展示タイム・進入・風・波から作る
-                None => match results.as_ref().and_then(|m| m.get(&(it.race.venue, it.race.rno))).and_then(direct_from_result) {
+                // ページを取っていなくても、終わったレースは、配信の表の直前情報(締切前に公表された進入・風・波)と、
+                // 結果のファイルの展示タイムから作る。直前情報が表にないレースは、作らない(結果の進入・風・波は使わない)
+                None => match results.as_ref().and_then(|m| m.get(&(it.race.venue, it.race.rno))).and_then(|r| direct_from_result(r, pv.get(&key))) {
                     Some(d) if it.late.as_ref().map(|l| l.seq) != Some(RESULT_SEQ) => it.late = Some(late_from(it, d, false, RESULT_SEQ, perms)),
                     Some(_) => {}
                     None => it.late = None,
                 },
+            }
+            // 読んだオッズがあれば、直前の予想の厳選の EV(マクロの条件用)
+            if let Some(l) = it.late.as_mut() {
+                l.ev = match (&l.pred, odds_read.get(&key).and_then(|o| o.odds.as_ref())) {
+                    (Some(p), Some(o)) => odds::pick_ev(p, o),
+                    _ => None,
+                };
             }
             let on = stab.contains(&key);
             if let Some(p) = it.pred.as_mut() {
@@ -739,16 +813,17 @@ fn retry_wait(failures: u32) -> Duration {
     Duration::from_secs(STEPS[(failures.saturating_sub(1) as usize).min(STEPS.len() - 1)])
 }
 
-/// Background loader: today's program at start and after the date changes; tomorrow's after 17:00.
-/// A failed download is tried again after 30 s, 1 min, 3 min, 10 min, then every 30 minutes. `refresh` retries now.
+/// バックグラウンドの読み込み。開始時と日付が変わったあとは今日の番組表、17:00 以降は明日の番組表を取る。
+/// ダウンロードに失敗したら、30 秒後、1 分後、3 分後、10 分後、以降は 30 分おきにやり直す。`refresh` はすぐやり直す。
 fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
     let pr = model::params();
     let perms = model::perms();
     let mut fans: HashMap<String, HashMap<u32, Racer>> = HashMap::new();
     let mut tables = Tables::load();
-    // The table for one past day, in memory only (never written): the day before it is its last result day.
+    set_pv(&store, &tables);
+    // 過去 1 日分の表。メモリのみで書き込まない。その前日が結果の最終日になる。
     let mut past: Option<data::Table> = None;
-    let mut table_try: (String, u32, Option<Instant>) = (String::new(), 0, None); // day, tries, last
+    let mut table_try: (String, u32, Option<Instant>) = (String::new(), 0, None); // 日, 試行回数, 最後の試行
     // 今日の番組表を最後に確かめた時間帯(日, 3 時間ごとの枠)と、取れなかった時刻
     let mut prog_slot: (String, i64) = (String::new(), -1);
     let mut prog_fail: Option<Instant> = None;
@@ -779,7 +854,7 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
                 }
             }
         }
-        // table: wanted when it does not count yesterday yet; 30 minutes apart, 6 tries a day
+        // 表。昨日を数えていないときに取る。30 分あけて、1 日 6 回まで
         if table_try.0 != today {
             table_try = (today.clone(), 0, None);
         }
@@ -787,11 +862,14 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
             && (manual || table_try.2.map(|t| t.elapsed() >= retry_wait(table_try.1)).unwrap_or(true))
         {
             let got = data::fetch(data::TABLE_URL).and_then(|b| tables.add(&b));
+            if matches!(got, Ok(true)) {
+                set_pv(&store, &tables);
+            }
             if !matches!(got, Ok(true)) {
                 table_try.1 += 1;
                 table_try.2 = Some(Instant::now());
             }
-            // rebuild days whose predictions used an older table than the one now in force
+            // 予想に使った表が現在有効な表より古い日を作り直す
             let stale: Vec<(String, Vec<u8>)> = {
                 let st = store.lock().unwrap();
                 st.days
@@ -841,7 +919,7 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
         for ymd in want {
             let due = {
                 let mut st = store.lock().unwrap();
-                // a past day stays only while it is on screen
+                // 過去の日は画面に出している間だけ残す
                 st.days.retain(|k, _| *k >= yesterday || Some(k) == past_view.as_ref());
                 if st.days.contains_key(&ymd) {
                     false
@@ -895,7 +973,7 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
                 }
             }
         }
-        // results (K): yesterday's, and today's after 21:30
+        // 結果(K)。昨日の分と、21:30 以降は今日の分
         let mut rwant = vec![yesterday.clone()];
         if sod >= 21 * 3600 + 1800 {
             rwant.push(today.clone());
@@ -954,7 +1032,7 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
     }
 }
 
-// ---------- screens ----------
+// ---------- 画面 ----------
 
 #[derive(PartialEq, Clone, Copy, Debug)]
 enum Screen {
@@ -996,7 +1074,7 @@ struct App {
     back: Screen,
     /// 説明(H)と設定(P)を開いた元の画面(Esc で戻る先)。`back`(マクロの画面から一覧へ戻る先など)は、これでは書き換えない。
     overlay_back: Screen,
-    day_ofs: i64, // -7 (a week ago) to -1 yesterday, 0 today, 1 tomorrow
+    day_ofs: i64, // -7(1 週間前)から -1 昨日、0 今日、1 明日
     venue_sel: usize,
     race_sel: usize,
     /// 詳細を開いている間、「これから」の一覧の基準の時刻を固める(締切が過ぎても、見ているレースの並びを変えない)。
@@ -1007,6 +1085,7 @@ struct App {
     alerted: HashSet<(String, u8)>,
     /// 直前情報の自動取得: レースのキー → (取った回数、最後に取りに行った時刻)。
     auto_try: HashMap<String, (u32, Instant)>,
+    odds_try: HashMap<String, u32>, // 自動でオッズを読んだ回数(レースのキー → 回数)
     /// 直前情報の通知が出たレース(場、R)。画面を、そのレースの詳細に移す。
     jump_to: Option<(u32, u32)>,
     /// 自動で取りに行った時刻(1 時間に取れる回数の制限を、手で取る分に残すため)。
@@ -1444,7 +1523,7 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                         t.draw(fb, 70.0, yf, "終了", 13.0, DIM);
                     }
                 }
-                let s5 = format!("★×{n5}"); // number of ★5 races at this venue
+                let s5 = format!("★×{n5}"); // この会場の★5 のレース数
                 // 黄色の★のレースが 1 つでもある場は黄色、ほかは灰色(★5 がなければ暗い灰色)
                 let any_b1 = its.iter().any(|it| it.pred.as_ref().map(|p| p.yellow > 0).unwrap_or(false));
                 t.draw(fb, 180.0, yf, &s5, 13.0, if any_b1 { HI } else if n5 > 0 { STAR } else { DIM });
@@ -1577,7 +1656,8 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                 let res = day.results.as_ref().and_then(|m| m.get(&(it.race.venue, it.race.rno)));
                 let dp = direct_pred(it, store, &ymd, perms);
                 let page_scr = store.before.get(&format!("{ymd}-{}-{}", it.race.venue, it.race.rno)).and_then(|b| b.info.as_ref()).map(|i| i.missing()).unwrap_or_default();
-                draw_detail(fb, t, app, &ymd, it, res, sod, pr, perms, venue_name(it.race.venue), dp, &page_scr);
+                let od = store.odds.get(&format!("{ymd}-{}-{}", it.race.venue, it.race.rno));
+                draw_detail(fb, t, app, &ymd, it, res, sod, pr, perms, venue_name(it.race.venue), dp, &page_scr, od);
             }
         }
         Screen::Help | Screen::Settings | Screen::Notify | Screen::About | Screen::Macro | Screen::MacroLoad | Screen::MacroShare | Screen::Before | Screen::Sim => {}
@@ -1630,13 +1710,13 @@ impl Tally {
     }
 }
 
-/// Day (or one venue) results of the main line and the box, 100 yen per combo.
+/// 本線とボックスの 1 日分(または 1 会場分)の結果。1 点 100 円。
 fn tally(day: &Day, perms: &[[usize; 3]], venue: Option<u32>) -> Tally {
     let its: Vec<&Item> = day.items.iter().filter(|it| venue.map(|v| it.race.venue == v).unwrap_or(true)).collect();
     tally_items(day, perms, &its, false)
 }
 
-/// The same for the races of a list (a venue, the races by time, the yellow stars, a macro).
+/// 一覧のレース(会場、時刻順のレース、黄色の★、マクロ)についても同じ。
 /// `direct`: 直前情報を使うマクロの一覧。買う予想は直前の予想なので、直前の予想(なければ前日の予想)で数える。
 fn tally_items(day: &Day, perms: &[[usize; 3]], its: &[&Item], direct: bool) -> Tally {
     let mut tl = Tally::default();
@@ -1670,7 +1750,7 @@ fn tally_items(day: &Day, perms: &[[usize; 3]], its: &[&Item], direct: bool) -> 
     tl
 }
 
-/// "1-2-4 ◎" style text: ◎ main line hit, ○ box hit, × miss.
+/// "1-2-4 ◎" 形式の文字列。◎ は本線的中、○ はボックス的中、× ははずれ。
 fn result_mark(perms: &[[usize; 3]], p: Option<&Prediction>, r: &data::RaceResult) -> (String, u16) {
     if r.void {
         return ("返還".into(), DIM);
@@ -1760,7 +1840,7 @@ fn direct_complete(d: &sim::Direct) -> bool {
     d.missing.len() <= 3 && (0..6).all(|j| d.missing.contains(&j) || d.et[j].is_some())
 }
 
-/// 直前版の予想: 展示タイムがそろった直前情報があるとき、前日までの特徴に、展示のあとの特徴(展示タイム、風と波、進入)を足して出す。
+/// 直前版の予想: 展示タイムがそろった直前情報があるとき、前日までの特徴に、展示のあとの特徴(展示タイム、風と波、進入、チルト、整備、風向)を足して出す。
 /// 黄色の★の判定は、前日の予想のまま。
 fn direct_pred(it: &Item, store: &Store, ymd: &str, perms: &[[usize; 3]]) -> Option<model::Prediction> {
     let key = format!("{ymd}-{}-{}", it.race.venue, it.race.rno);
@@ -1775,6 +1855,16 @@ fn direct_pred(it: &Item, store: &Store, ymd: &str, perms: &[[usize; 3]]) -> Opt
 }
 
 fn direct_pred_from(x: &[[f64; model::NF]; 6], d: &sim::Direct, perms: &[[usize; 3]]) -> Option<model::Prediction> {
+    let (ex, _) = direct_ex(d)?;
+    let mut p = model::predict_direct(perms, x, &ex);
+    if !d.missing.is_empty() {
+        p = model::select(model::params_direct(), perms, p.p.clone(), &d.missing);
+    }
+    Some(p)
+}
+
+/// 直前版の予想と同じ、展示のあとの項目と進入(直前情報がそろわないときは None)。
+fn direct_ex(d: &sim::Direct) -> Option<([[f64; model::NX]; 6], [usize; 6])> {
     if !direct_complete(d) {
         return None;
     }
@@ -1786,12 +1876,9 @@ fn direct_pred_from(x: &[[f64; model::NF]; 6], d: &sim::Direct, perms: &[[usize;
     for &j in &d.missing {
         et[j] = Some(mean);
     }
-    let ex = model::direct_extra(&et, d.wind, d.wave, &course);
-    let mut p = model::predict_direct(perms, x, &ex);
-    if !d.missing.is_empty() {
-        p = model::select(model::params_direct(), perms, p.p.clone(), &d.missing);
-    }
-    Some(p)
+    let mut more = d.more.clone();
+    more.tilt = d.tilt;
+    Some((model::direct_extra(&et, d.wind, d.wave, &course, &more), course))
 }
 
 /// 展開シミュレータの画面の状態を、レースの番組表と期別成績から作る(艇が 6 艇そろわないときは None)。
@@ -1824,24 +1911,28 @@ fn direct_of(store: &Store, key: &str) -> Option<sim::Direct> {
     direct_of_result(store, key)
 }
 
-/// 直前情報のページを取っていないレースでも、結果のファイル(K)がある(終わった)レースは、そこにある
-/// 展示タイム、進入、風、波から、直前情報を作る(検証と同じ値。過去の日のレースが、直前の予想になる)。チルトはない。
+/// 直前情報のページを取っていないレースでも、結果のファイル(K)がある(終わった)レースは、配信の表の直前情報
+/// (締切前に公表された進入・風・波)と、結果のファイルの展示タイム(直前情報と同じ値)から、直前情報を作る。チルトはない。
 fn direct_of_result(store: &Store, key: &str) -> Option<sim::Direct> {
     let mut p = key.split('-');
     let ymd = p.next()?;
     let venue: u32 = p.next()?.parse().ok()?;
     let rno: u32 = p.next()?.parse().ok()?;
-    direct_from_result(store.days.get(ymd)?.results.as_ref()?.get(&(venue, rno))?)
+    direct_from_result(store.days.get(ymd)?.results.as_ref()?.get(&(venue, rno))?, store.pv.get(key))
 }
 
-fn direct_from_result(r: &data::RaceResult) -> Option<sim::Direct> {
+/// 結果のファイルの展示タイムと、締切前に公表された直前情報(`pv`)から、終わったレースの直前情報を作る。
+/// 結果のファイルの進入(本番の進入)・風・波はレースのあとの値なので使わない。`pv` がなければ作らない。
+fn direct_from_result(r: &data::RaceResult, pv: Option<&data::PreView>) -> Option<sim::Direct> {
+    let pv = pv?;
     let missing: Vec<usize> = (0..6).filter(|&j| r.et[j].is_none()).collect();
     if missing.len() > 3 {
         return None;
     }
-    let mut d = sim::Direct { wind: r.wind, wave: r.wave, et: r.et, missing, ..Default::default() };
-    // 実際の進入。スタートしなかった艇には、空いているコースを順に当てる
-    let mut c: [usize; 6] = std::array::from_fn(|j| r.course[j].unwrap_or(0));
+    let mut d = sim::Direct { wind: pv.wind, wave: pv.wave, et: r.et, tilt: pv.tilt, missing, ..Default::default() };
+    d.more = model::DirectMore { tilt: pv.tilt, nparts: pv.nparts, major: pv.major, newprop: pv.newprop, wdir: pv.wdir };
+    // スタート展示の進入。分からない艇(欠場など)には、空いているコースを順に当てる
+    let mut c: [usize; 6] = std::array::from_fn(|j| pv.course[j] as usize);
     let mut free: Vec<usize> = (1..=6usize).filter(|k| !c.contains(k)).collect();
     free.reverse();
     for x in c.iter_mut().filter(|x| **x == 0) {
@@ -1857,9 +1948,13 @@ fn direct_from_result(r: &data::RaceResult) -> Option<sim::Direct> {
 
 fn direct_of_info(info: &before::BeforeInfo) -> sim::Direct {
     let mut d = sim::Direct { wind: info.weather.wind, wave: info.weather.wave, missing: info.missing(), ..Default::default() };
+    d.more.wdir = info.weather.wind_dir_code;
     for b in info.boats.iter().filter(|b| (1..=6).contains(&b.frame)) {
-        d.et[b.frame as usize - 1] = b.et;
-        d.tilt[b.frame as usize - 1] = b.tilt;
+        let j = b.frame as usize - 1;
+        d.et[j] = b.et;
+        d.tilt[j] = b.tilt;
+        d.more.set_parts(j, &b.parts);
+        d.more.newprop[j] = b.propeller.as_deref() == Some("新");
     }
     let mut c = [0usize; 6];
     for x in &info.start_exh {
@@ -1896,7 +1991,7 @@ fn late_from(it: &Item, d: sim::Direct, stab: bool, seq: u32, perms: &[[usize; 3
         }
         p
     });
-    macros::Late { et: d.et, wind: d.wind, wave: d.wave, stab, changed, pred, seq }
+    macros::Late { et: d.et, wind: d.wind, wave: d.wave, stab, changed, pred, ev: None, seq }
 }
 
 #[allow(clippy::needless_range_loop)]
@@ -1907,9 +2002,17 @@ fn draw_sim(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
     let sess = &cx.sess;
     let d = direct_of(store, &cx.key);
     let inp = sess.input(d.as_ref());
-    let o = sim::simulate(&inp);
+    let mut o = sim::simulate(&inp);
     // 展示のあとの直前情報がそろっていれば、直前版の予想(「もし」の 2着・3着の強さの元)
     let dpred = if sess.use_direct { cx.x.as_ref().and_then(|x| d.as_ref().and_then(|d| direct_pred_from(x, d, sim::perms()))) } else { None };
+    // 進入や ST を手で変えていなければ、決まり手の割合と「もし」の割合は、直前版の予想の展開の確率(dev.rs)にする
+    if sess.use_direct && !sess.edited() {
+        if let (Some(x), Some(d)) = (cx.x.as_ref(), d.as_ref()) {
+            if let Some((ex, course)) = direct_ex(d) {
+                o.dev = Some(dev::of_direct(x, &ex, cx.venue as usize, &course, &d.missing));
+            }
+        }
+    }
     let pred_eff = dpred.as_ref().or(cx.pred.as_ref());
     // 何を元にした予想か(直前情報は、取ってから何分たったかも)
     let mode = if o.direct {
@@ -2160,7 +2263,21 @@ fn draw_scene(fb: &mut Fb, t: &Text, inp: &sim::Input, o: &sim::Output, sess: &s
         }
     }
     // 決まり手(白い札)
-    let label = format!("{} {:.0}%", sim::KIM[sc.kim], sc.prob * 100.0);
+    // 直前の予想があれば、決まり手の割合をそれにそろえる(下の行と「もし」と同じ数字にする)。
+    // 先頭の艇がそのまま勝つ場面は、その艇の逃げ・差し・まくり・まくり差しで最も多いもの。抜かれる場面は抜き・恵まれ。
+    let label = match o.dev.as_ref() {
+        Some(dv) => {
+            let w = sc.winner;
+            let k = if sc.leader == sc.winner {
+                (0..4).max_by(|&a, &b| dv.p[w][a].partial_cmp(&dv.p[w][b]).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0)
+            } else {
+                4
+            };
+            let name = if k < 4 { sim::KIM[k] } else { "抜き・恵まれ" };
+            format!("{} {:.0}%", name, dv.p[w][k] * 100.0)
+        }
+        None => format!("{} {:.0}%", sim::KIM[sc.kim], sc.prob * 100.0),
+    };
     let w = t.width(&label, 12.0) + 10.0;
     fb.rect(3, 32, w as i32, 16, rgb(250, 250, 250));
     t.draw(fb, 8.0, 32.0, &label, 12.0, INK);
@@ -2208,7 +2325,9 @@ fn draw_if(fb: &mut Fb, t: &Text, inp: &sim::Input, pred: Option<&model::Predict
         let tag = if i == 0 { "最も多い" } else { "もし" };
         let p = if b.prob < 0.1 { format!("{:.1}%", b.prob * 100.0) } else { format!("{:.0}%", b.prob * 100.0) };
         let col = if i == 0 { FG } else if inp.course[b.winner] >= 4 { ORANGE } else { HI };
-        t.draw(fb, 18.0, y as f32, &format!("{tag} {}号艇が{} {p}", b.winner + 1, sim::KIM[b.kim]), 12.0, col);
+        // 直前版の予想の展開の確率では、抜きと恵まれを分けていない
+        let kname = if o.dev.is_some() && b.kim == 4 { "抜き・恵まれ" } else { sim::KIM[b.kim] };
+        t.draw(fb, 18.0, y as f32, &format!("{tag} {}号艇が{kname} {p}", b.winner + 1), 12.0, col);
         if let Some(&(idx, cp)) = b.combos.first() {
             let c = perms[idx];
             t.draw_right(fb, 318.0, y as f32, &format!("{}-{}-{} {:.0}%", c[0] + 1, c[1] + 1, c[2] + 1, cp * 100.0), 12.0, FG);
@@ -2260,6 +2379,13 @@ fn draw_picks(fb: &mut Fb, t: &Text, x: f32, y: f32, p: &model::Prediction, perm
     t.draw(fb, x, y, &text, 10.0, HI);
 }
 
+/// 本線の 6 点を、画面に出す確率(補正後)の高い順に並べる。6 点の顔ぶれは変えない(選ぶのは補正の前の確率。検証と同じ)。
+fn line_by_shown_prob(p: &model::Prediction) -> Vec<usize> {
+    let mut v = p.line.clone();
+    v.sort_by(|&a, &b| p.p[b].partial_cmp(&p.p[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+    v
+}
+
 /// 厳選の買い目か(確率が 12% 以上で、確率の高い順に SELECT_MAX 番目までの買い目)。
 fn is_pick(p: &model::Prediction, i: usize) -> bool {
     if p.p[i] < SELECT_TH {
@@ -2276,10 +2402,10 @@ fn half_bright(c: u16) -> u16 {
 
 /// 厳選: 買い目の確率(補正後)がこれ以上の買い目。過去 1 年の回収率は、前日の予想で約 86%(全レースの約 25%)、直前版で約 SELECT_ROI_DIRECT%。
 const SELECT_TH: f64 = model::PICK_TH;
-/// 厳選に出す点数の上限。3 番目の買い目は、過去 1 年で的中が予測より低く、回収率が約 71% だったため出さない。
+/// 厳選に出す点数の上限。3 番目以降の買い目は出さない。
 const SELECT_MAX: usize = 2;
 const SELECT_ROI_PRE: u32 = 86;
-const SELECT_ROI_DIRECT: u32 = 88;
+const SELECT_ROI_DIRECT: u32 = 87;
 
 /// 展開ボードのゴールの線の位置(画面の左端から)。
 const GOAL_X: i32 = 300;
@@ -2292,13 +2418,23 @@ const STAGE_RISK: usize = 5;
 fn sim_bottom(fb: &mut Fb, t: &Text, sess: &sim::Session, o: &sim::Output, moving: bool, mode: &str) {
     let edit = if sess.edited() { "・入力あり" } else { "" };
     let line = if sess.stage == STAGE_IF {
-        "可能性の試算です(1M・2Mと同じく、結果では検証できていません)".to_string()
+        if o.dev.is_some() { "展開と2着・3着は直前の予想(過去の結果で確かめた確率)" } else { "可能性の試算です(1M・2Mと同じく、結果では検証できていません)" }.to_string()
     } else if sess.stage == STAGE_RISK {
         "過去の結果の割合。F・出遅れは舟券が返還、落水・転覆・失格ははずれ".to_string()
     } else if matches!(sess.stage, 1 | 2) {
-        let mut ks: Vec<usize> = (0..6).filter(|&k| o.kim_p[k] >= 0.005).collect();
-        ks.sort_by(|&a, &b| o.kim_p[b].partial_cmp(&o.kim_p[a]).unwrap_or(std::cmp::Ordering::Equal));
-        let list: Vec<String> = ks.iter().take(3).map(|&k| format!("{}{:.0}%", sim::KIM[k], o.kim_p[k] * 100.0)).collect();
+        // 直前版の予想の展開の確率があればそれを(その他 = 抜き・恵まれ)、なければシミュレーションの割合を出す
+        // 画面の幅に収めるため、見出しはどちらも「決まり手」(元がどちらかは「もし」の画面の下に書く)
+        let kp: [f64; 6] = match o.dev.as_ref() {
+            Some(dv) => {
+                let k5 = dev::by_kimarite(&dv.p);
+                std::array::from_fn(|k| if k < dev::NK { k5[k] } else { 0.0 })
+            }
+            None => o.kim_p,
+        };
+        let name = |k: usize| if o.dev.is_some() && k == 4 { "その他" } else { sim::KIM[k] };
+        let mut ks: Vec<usize> = (0..6).filter(|&k| kp[k] >= 0.005).collect();
+        ks.sort_by(|&a, &b| kp[b].partial_cmp(&kp[a]).unwrap_or(std::cmp::Ordering::Equal));
+        let list: Vec<String> = ks.iter().take(3).map(|&k| format!("{}{:.0}%", name(k), kp[k] * 100.0)).collect();
         format!("想定 {mode}{edit}  決まり手 {}", list.join(" "))
     } else {
         let mut idx = [0usize, 1, 2, 3, 4, 5];
@@ -2317,7 +2453,7 @@ fn sim_bottom(fb: &mut Fb, t: &Text, sess: &sim::Session, o: &sim::Output, movin
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_detail(fb: &mut Fb, t: &Text, app: &App, ymd: &str, it: &Item, res: Option<&data::RaceResult>, sod: i64, pr: &Params, perms: &[[usize; 3]], vname: &str, dp: Option<model::Prediction>, page_scr: &[usize]) {
+fn draw_detail(fb: &mut Fb, t: &Text, app: &App, ymd: &str, it: &Item, res: Option<&data::RaceResult>, sod: i64, pr: &Params, perms: &[[usize; 3]], vname: &str, dp: Option<model::Prediction>, page_scr: &[usize], od: Option<&OddsState>) {
     let r = &it.race;
     header(fb, t, app, &format!("{vname} {}R {}", r.rno, r.deadline));
     let mark = app.marks.contains(&race_key(ymd, r));
@@ -2332,7 +2468,7 @@ fn draw_detail(fb: &mut Fb, t: &Text, app: &App, ymd: &str, it: &Item, res: Opti
             scr.push(j);
         }
     }
-    // 展示のあとの直前情報がそろっていれば、直前版の予想(展示タイム、風と波、進入を足した重み)を出す
+    // 展示のあとの直前情報がそろっていれば、直前版の予想(展示タイム、風と波、進入、チルト、整備、風向を足した重み)を出す
     let direct = dp.is_some();
     let pr: &Params = if direct { model::params_direct() } else { pr };
     let adjusted = dp.as_ref().or(it.pred.as_ref()).map(|p| {
@@ -2349,7 +2485,7 @@ fn draw_detail(fb: &mut Fb, t: &Text, app: &App, ymd: &str, it: &Item, res: Opti
         footer(fb, t, "Esc戻る Z←C→前後");
         return;
     };
-    // left: six boats
+    // 左: 6 艇
     t.draw(fb, 22.0, 17.0, "級", 11.0, DIM);
     t.draw_right(fb, 74.0, 17.0, "勝率", 11.0, DIM);
     t.draw_right(fb, 112.0, 17.0, "3着内%", 11.0, DIM);
@@ -2371,7 +2507,7 @@ fn draw_detail(fb: &mut Fb, t: &Text, app: &App, ymd: &str, it: &Item, res: Opti
         }
         t.draw_right(fb, 112.0, yf, &format!("{:.0}", p.top3[j] * 100.0), 12.0, if inset { HI } else { FG });
     }
-    // right: star, line or box
+    // 右: 星、本線またはボックス
     let x0 = 124.0;
     let (sc, col) = star_cell(p);
     t.draw(fb, x0, 17.0, &sc, 14.0, col);
@@ -2387,7 +2523,7 @@ fn draw_detail(fb: &mut Fb, t: &Text, app: &App, ymd: &str, it: &Item, res: Opti
         t.draw(fb, x0, 34.0, &hit, 11.0, FG);
         // 厳選があるレースでは、厳選以外の買い目を 50% 暗くして、厳選の買い目を目立たせる
         let has_pick = p.p.iter().any(|&v| v >= SELECT_TH);
-        for (k, &i) in p.line.iter().enumerate() {
+        for (k, &i) in line_by_shown_prob(p).iter().enumerate() {
             let x = x0 + (k / 3) as f32 * 98.0;
             let y = 52.0 + (k % 3) as f32 * 17.0;
             let dim_it = has_pick && !is_pick(p, i);
@@ -2418,7 +2554,35 @@ fn draw_detail(fb: &mut Fb, t: &Text, app: &App, ymd: &str, it: &Item, res: Opti
         "欠場の艇を除いて予想し直しました(★は目安)".to_string()
     };
     t.draw(fb, 2.0, 124.0, &format!("{}  {}", r.name, note), 11.0, DIM);
-    footer(fb, t, "B本線/ボックス E展開 I直前情報 S締切通知 Z←C→前後 Esc戻る H説明");
+    if let Some(line) = odds_line(od, p, perms) {
+        t.draw(fb, 2.0, 138.0, &line.0, 10.0, line.1);
+    }
+    footer(fb, t, "B本線/ボックス E展開 I直前情報 Oオッズ S締切通知 Z←C→前後 Esc戻る H説明");
+}
+
+/// 詳細の画面のオッズの行: 厳選の買い目ごとに「読んだオッズ → 予想した確定のオッズ、EV(確率 × 予想した確定のオッズ)」。
+fn odds_line(od: Option<&OddsState>, p: &Prediction, perms: &[[usize; 3]]) -> Option<(String, u16)> {
+    let od = od?;
+    if od.pending {
+        return Some(("オッズを読んでいます".into(), DIM));
+    }
+    if let Some(e) = &od.err {
+        return Some((format!("オッズ: {e}"), DIM));
+    }
+    let o = od.odds.as_ref()?;
+    let picks = model::picks(p);
+    if picks.is_empty() {
+        return Some((format!("オッズ {} 厳選なし", od.at), DIM));
+    }
+    let Some(f) = odds::predicted_final(o, &p.p) else {
+        return Some((format!("オッズ {} そろっていないため EV を出せません", od.at), DIM));
+    };
+    let parts: Vec<String> = picks
+        .iter()
+        .map(|&i| format!("{} {:.1}→{:.1}倍 EV{:.2}", combo_text(perms, i), o[i].unwrap_or(0.0), f[i], p.p[i] * f[i]))
+        .collect();
+    let good = picks.iter().any(|&i| p.p[i] * f[i] >= 1.0);
+    Some((format!("オッズ {} {}", od.at, parts.join("  ")), if good { HI } else { FG }))
 }
 
 /// 版・モデル・検証結果の画面のページ数。
@@ -2934,7 +3098,7 @@ fn draw_name_input(fb: &mut Fb, t: &Text, ni: &name_input::NameInput) {
 }
 
 /// 説明の画面のページ数(draw_help の pages と同じ数にする)。
-const HELP_PAGES: usize = 12;
+const HELP_PAGES: usize = 13;
 
 fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
     header(fb, t, app, "説明");
@@ -2942,8 +3106,8 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
         vec![
             "3連単を、前日と直前の2つの予想で出します。".into(),
             "前日: 番組表・期別成績・前日までの成績".into(),
-            "直前: 上に、展示タイム・風・波・進入を足します".into(),
-            "(I で取得)。オッズは使いません。".into(),
+            "直前: 展示タイム・風と向き・波・進入・".into(),
+            "チルト・整備を足す(Iで取得)。オッズ不使用".into(),
             "4艇: 3着以内に入る確率の高い4艇".into(),
             "本線: 確率の高い3連単6点(4艇の外も入る)".into(),
             "★: 厳選の回収率の見込み。厳選なしは★1".into(),
@@ -2974,8 +3138,8 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "2%で4つ、1%で5つです。厳選なしは付きません。".into(),
             "前日と直前の予想は、それぞれの得点で同じ割合。".into(),
             "安定板のレースは、黄色にせず灰色の★です。".into(),
-            "マクロは「前日の黄色の★の数」「直前の黄色の★".into(),
-            "の数」で選びます。".into(),
+            "一覧で黄色の★が出るレースは、マクロの「★の数」".into(),
+            "の条件を満たしません。黄色の★の数で選びます。".into(),
             "100%を超えるとは言えず、検証中です。".into(),
         ],
         vec![
@@ -3014,18 +3178,29 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
             "ゴールの並びを出します。進入(F↑X↓)や ST(S)を".into(),
             "入力すると出し直し、なければ平均STから引きます。".into(),
             "D: 直前情報(展示タイム・チルト・風・波)を反映。".into(),
-            "「もし」「事故」: 展開と事故の可能性の試算です。".into(),
-            "1M・2Mの展開は推定です。".into(),
+            "「もし」「事故」は可能性の試算。1M・2Mは推定です。".into(),
+            "直前情報がそろい入力を変えていなければ、決まり手".into(),
+            "と「もし」は直前の予想の確率を使います。".into(),
         ],
         vec![
             "直前の予想と厳選".into(),
-            "I で展示タイム・風・波・進入がそろうと、".into(),
+            "I で展示タイムなどの直前情報がそろうと、".into(),
             "詳細の画面が「直前の予想」になります。".into(),
             "過去1年の本線: 前日 的中38.7%・回収79%、".into(),
-            "直前 的中39.5%・回収81%(ともに100%未満)。".into(),
+            "直前 的中39.5%・回収80%(ともに100%未満)。".into(),
             "詳細の画面の「厳選」は、確率12%以上の買い目。".into(),
             "過去1年の回収率は、前日の予想で約86%、".into(),
-            "直前の予想で約88%。ただし100%未満です。".into(),
+            "直前の予想で約87%。ただし100%未満です。".into(),
+        ],
+        vec![
+            "オッズとEV(詳細の画面で O)".into(),
+            "3連単のオッズを1回読みます(保存しません)。".into(),
+            "締切までの動きを見込んだ確定のオッズの予想と、".into(),
+            "EV(確率×予想した確定のオッズ)を厳選に出します。".into(),
+            "EVが1以上の買い目があると、行が黄色になります。".into(),
+            "マクロの「直前の厳選のEV」は、締切1〜4分前に自動で読みます。".into(),
+            "動きの見込みは過去の写しから作った目安で、".into(),
+            "EVで選んだ回収率は、まだ確かめていません。".into(),
         ],
         vec![
             "マクロ(G): 条件でレースを絞り込みます".into(),
@@ -3251,6 +3426,46 @@ fn auto_before(app: &mut App, store: &Store, perms: &[[usize; 3]]) {
     }
 }
 
+/// マクロが直前の EV を使い、直前情報を自動で取る設定のとき、展示のあとの直前の予想があるレースのうち、
+/// ほかの条件に当てはまりうるものの 3 連単オッズを、締切の 1〜4 分前に 1 回だけ自動で読む(失敗したら 1 回だけ読み直す)。
+fn auto_odds(app: &mut App, store: &Store) {
+    if !(app.mac_on && app.mac.actions.notify_late) || !app.mac.conds.iter().any(|c| c.field == macros::Field::DEv) {
+        return;
+    }
+    if ODDS_REQ.lock().map(|g| g.is_some()).unwrap_or(true) || store.odds.values().any(|o| o.pending) {
+        return;
+    }
+    let (today, sod) = jst_now();
+    let Some(day) = store.days.get(&today) else { return };
+    let perms = model::perms();
+    let mut best: Option<(i64, u32, u32)> = None;
+    for it in &day.items {
+        let Some(d) = deadline_sec(&it.race) else { continue };
+        let left = d - sod;
+        if !(60..=240).contains(&left) || it.late.as_ref().and_then(|l| l.pred.as_ref()).is_none() {
+            continue;
+        }
+        let key = race_key(&today, &it.race);
+        let tries = app.odds_try.get(&key).copied().unwrap_or(0);
+        if store.odds.get(&key).is_some_and(|o| o.odds.is_some()) || tries >= 2 {
+            continue;
+        }
+        let v = macros::RaceView { race: &it.race, pred: it.pred.as_ref(), grade: &it.grade, perms: &perms, day_level: it.day_level, late: it.late.as_ref() };
+        if !v.may_match(&app.mac) {
+            continue;
+        }
+        if best.map(|b| left < b.0).unwrap_or(true) {
+            best = Some((left, it.race.venue, it.race.rno));
+        }
+    }
+    if let Some((_, venue, rno)) = best {
+        *app.odds_try.entry(format!("{today}-{venue}-{rno}")).or_insert(0) += 1;
+        if let Ok(mut g) = ODDS_REQ.lock() {
+            *g = Some((today, venue, rno));
+        }
+    }
+}
+
 /// 直前情報を取ったレースが、マクロの条件に当てはまったら、通知する(締切の前だけ。1 レースに 1 回)。
 fn check_late_alerts(app: &mut App, store: &Store, perms: &[[usize; 3]]) {
     if !(app.mac_on && app.mac.actions.notify_late) || !app.mac.uses_late() || editing_macro(app) {
@@ -3342,6 +3557,10 @@ fn main() {
         std::thread::spawn(move || loader(s, r));
         let s = store.clone();
         std::thread::spawn(move || before_worker(s));
+    }
+    {
+        let s = store.clone();
+        std::thread::spawn(move || odds_worker(s));
         let s = store.clone();
         std::thread::spawn(move || deadline_worker(s));
     }
@@ -3356,7 +3575,7 @@ fn main() {
         scroll: 0,
         show_box: false,
         marks: HashSet::new(),
-        alerted: HashSet::new(), auto_try: HashMap::new(), jump_to: None, auto_hour: std::collections::VecDeque::new(),
+        alerted: HashSet::new(), auto_try: HashMap::new(), odds_try: HashMap::new(), jump_to: None, auto_hour: std::collections::VecDeque::new(),
         banner: None,
         before_race: None, sim: None, before_goto_sim: false, sim_refetch: None,
         muted: false,
@@ -3851,7 +4070,7 @@ fn main() {
                     app.only_b1 = false;
                     app.screen = Screen::Races;
                     app.scroll = 0;
-                    // start at the next race of the day
+                    // その日の次のレースから始める
                     let st = store.lock().unwrap();
                     if let Some(day) = st.days.get(&ymd) {
                         let vs = venues_of(day);
@@ -3916,6 +4135,25 @@ fn main() {
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+                (Screen::Detail, KEY_O) => {
+                    // 3 連単オッズを 1 回読む(保存しない)。予想した確定のオッズと EV を、厳選の買い目に出す
+                    let mut st = store.lock().unwrap();
+                    let found = st.days.get(&ymd).and_then(|day| {
+                        let vs = venues_of(day);
+                        let v = vs.get(app.venue_sel)?;
+                        let its = race_list_m(day, app.by_time, from_now(&app, jst_now().1), app.only_b1, Some(*v), mac_filter(&app, &perms));
+                        its.get(app.race_sel).map(|it| (it.race.venue, it.race.rno))
+                    });
+                    if let Some((venue, rno)) = found {
+                        let e = st.odds.entry(format!("{ymd}-{venue}-{rno}")).or_default();
+                        if !e.pending {
+                            e.pending = true;
+                            if let Ok(mut g) = ODDS_REQ.lock() {
+                                *g = Some((ymd.clone(), venue, rno));
                             }
                         }
                     }
@@ -4072,7 +4310,7 @@ fn main() {
             }
         }
         let mut st = store.lock().unwrap();
-        // the day on screen, after this round's keys: the loader fetches a past day only while it is shown
+        // 画面に出している日(今回のキー処理のあと)。読み込み側は過去の日を、表示している間だけ取得する
         st.view = add_days(&jst_now().0, app.day_ofs);
         settle_banner(&mut app, round_screen, had_keys);
         let before = app.banner.as_ref().map(|b| b.1);
@@ -4080,11 +4318,12 @@ fn main() {
         check_late_alerts(&mut app, &st, &perms);
         jump_to_notified(&mut app, &st, &perms);
         auto_before(&mut app, &st, &perms);
+        auto_odds(&mut app, &st);
         // マクロの成績を、結果がそろった昨日の分だけ SD に残す(変わったときだけ書く)
         if app.mac_on && app.mac.actions.tally && history_at.elapsed() >= Duration::from_secs(60) {
             history_at = Instant::now();
             if let Some(stem) = app.mac_stem.clone() {
-                // yesterday only: the past days opened by hand are not written to the SD card
+                // 昨日だけ。手で開いた過去の日は SD カードに書かない
                 let yesterday = add_days(&today, -1);
                 for (d, day) in st.days.iter().filter(|(d, day)| d.as_str() < today.as_str() && **d >= yesterday && day.results.is_some()) {
                     let r = macro_day_result(&app, day, &perms);
@@ -4095,7 +4334,7 @@ fn main() {
             }
         }
         if app.banner.as_ref().map(|b| b.1) != before {
-            // an alert wakes the screen and restarts the 30 s timer
+            // 通知が来たら画面を起こし、30 秒のタイマーを最初からにする
             last_input = Instant::now();
             if asleep {
                 asleep = false;
@@ -4165,8 +4404,8 @@ fn main() {
     fb.flush();
 }
 
-/// Screen previews (not run by default): renders the macro screens and a macro list into PNG files without a device.
-/// KYOTEI_FONT=<a Japanese font> KYOTEI_PREVIEW_DIR=<folder> cargo test -- --ignored preview
+/// 画面のプレビュー(通常は実行しない)。端末なしでマクロの画面とマクロ一覧を PNG ファイルに描く。
+/// KYOTEI_FONT=<日本語フォント> KYOTEI_PREVIEW_DIR=<フォルダ> cargo test -- --ignored preview
 #[cfg(test)]
 mod pick_dim_tests {
     use super::*;
@@ -4197,21 +4436,25 @@ mod scratched_before_tests {
     }
 
     #[test]
-    fn a_finished_race_gets_the_late_values_for_macros_from_its_result() {
+    fn a_finished_race_gets_the_late_values_for_macros_from_its_pre_race_info() {
         let perms = model::perms();
         let boat = || Some(data::Boat { grade: "B1".into(), nw: 5.0, lw: 5.0, motor2: 35.0, boat2: 30.0, age: 30.0, weight: 52.0, ..Default::default() });
         let race = Race { venue: 3, rno: 9, name: "予選".into(), deadline: "14:30".into(), day: 2, venue_zero: 0.0, boats: vec![boat(), boat(), boat(), boat(), boat(), boat()] };
         let pred = Prediction { p: vec![0.01; 120], top3: [0.5; 6], four: vec![0, 1, 2, 3], line: vec![0, 1, 2, 3, 4, 5], p_line: 0.3, star: 3, ..Default::default() };
         let item = Item { race, pred: Some(pred), grade: "Ippan".into(), day_level: None, avg_st: [0.165; 6], x: Some([[0.0; model::NF]; 6]), late: None, yellow_off: 0 };
-        let mut r = data::RaceResult { wind: Some(4.0), wave: Some(6.0), ..Default::default() };
+        // 結果のファイルの風・波(レースのあと)は 9m・9cm。締切前に公表された直前情報は 4m・6cm
+        let mut r = data::RaceResult { wind: Some(9.0), wave: Some(9.0), ..Default::default() };
         r.et = [Some(6.70), Some(6.72), Some(6.71), Some(6.69), Some(6.73), Some(6.74)];
         r.course = [Some(1), Some(2), Some(3), Some(4), Some(5), Some(6)];
         let mut st = Store::default();
         let ymd = "20261217".to_string();
         st.days.insert(ymd.clone(), Day { ymd: ymd.clone(), items: vec![item], results: Some(HashMap::from([((3, 9), r)])), ..Default::default() });
         apply_before_info(&mut st);
+        assert!(st.days[&ymd].items[0].late.is_none(), "直前情報が表にないうちは、作らない");
+        st.pv.insert("20261217-3-9".into(), data::PreView { wind: Some(4.0), wave: Some(6.0), course: [1, 2, 3, 4, 5, 6], ..Default::default() });
+        apply_before_info(&mut st);
         let it = &st.days[&ymd].items[0];
-        let l = it.late.as_ref().expect("結果から直前情報が作られる");
+        let l = it.late.as_ref().expect("表の直前情報と結果の展示タイムから作られる");
         assert_eq!((l.wind, l.wave, l.changed), (Some(4.0), Some(6.0), false));
         assert!(l.pred.is_some(), "直前の予想の★をマクロで使える");
         let v = macros::RaceView { race: &it.race, pred: it.pred.as_ref(), grade: &it.grade, perms: &perms, day_level: None, late: it.late.as_ref() };
@@ -4302,7 +4545,7 @@ mod scratched_before_tests {
     fn bare_app() -> App {
         App {
             screen: Screen::Macro, back: Screen::Races, overlay_back: Screen::Venues, day_ofs: 0, venue_sel: 0, race_sel: 0, frozen_from: None, scroll: 0, show_box: false,
-            marks: HashSet::new(), alerted: HashSet::new(), auto_try: HashMap::new(), jump_to: None, auto_hour: std::collections::VecDeque::new(), banner: None, before_race: None, sim: None, before_goto_sim: false, sim_refetch: None, muted: false, vol: 1, status: Status::default(), help_page: 0,
+            marks: HashSet::new(), alerted: HashSet::new(), auto_try: HashMap::new(), odds_try: HashMap::new(), jump_to: None, auto_hour: std::collections::VecDeque::new(), banner: None, before_race: None, sim: None, before_goto_sim: false, sim_refetch: None, muted: false, vol: 1, status: Status::default(), help_page: 0,
             scratched: HashMap::new(), by_time: false, upcoming: false, only_b1: false, settings_sel: 0, about_page: 0, notifier: None, ncfg: notify::Config::default(), notify_sel: 0, text_in: None, banner_origin: None, banner_seen: None,
             mac: macros::Macro::default(), mac_stem: None, mac_on: false, mac_sel: 0, mac_part: 0, mac_scroll: 0, only_mac: false, input: None,
             name_in: None, anthy: None, load_names: vec![], load_sel: 0, del_armed: None,
@@ -4339,7 +4582,7 @@ mod scratched_before_tests {
         let boat = || Some(data::Boat { grade: "B1".into(), nw: 5.0, ..Default::default() });
         let race = Race { venue: 9, rno: 12, name: "予選".into(), deadline: "23:59".into(), day: 2, venue_zero: 0.0, boats: vec![boat(), boat(), boat(), boat(), boat(), boat()] };
         let pred = Prediction { p: vec![0.01; 120], top3: [0.5; 6], four: vec![0, 1, 2, 3], line: vec![0, 1, 2, 3, 4, 5], p_line: 0.3, star: 3, ..Default::default() };
-        let late = macros::Late { et: [None; 6], wind: None, wave: None, stab: false, changed: false, pred: Some(pred.clone()), seq: 1 };
+        let late = macros::Late { et: [None; 6], wind: None, wave: None, stab: false, changed: false, pred: Some(pred.clone()), ev: None, seq: 1 };
         let item = Item { race, pred: Some(pred), grade: "Ippan".into(), day_level: None, avg_st: [0.165; 6], x: None, late: Some(late), yellow_off: 0 };
         let mut st = Store::default();
         st.days.insert(today.clone(), Day { ymd: today.clone(), items: vec![item], ..Default::default() });
@@ -4429,7 +4672,7 @@ mod scratched_before_tests {
             Prediction { p, top3: [0.5; 6], four: vec![0, 1, 2, 3], line: vec![hot], p_line: 0.5, star: 3, ..Default::default() }
         };
         // 前日の予想は 1-2-4、直前の予想は 1-2-3。結果は 1-2-3
-        let late = macros::Late { et: [None; 6], wind: None, wave: None, stab: false, changed: false, pred: Some(mk(0)), seq: 0 };
+        let late = macros::Late { et: [None; 6], wind: None, wave: None, stab: false, changed: false, pred: Some(mk(0)), ev: None, seq: 0 };
         let item = Item { race, pred: Some(mk(1)), grade: "Ippan".into(), day_level: None, avg_st: [0.165; 6], x: None, late: Some(late), yellow_off: 0 };
         let r = data::RaceResult { combo: Some([0, 1, 2]), yen: 500, ..Default::default() };
         let day = Day { ymd: "20261217".into(), items: vec![item], results: Some(HashMap::from([((3, 9), r)])), ..Default::default() };
@@ -4439,20 +4682,23 @@ mod scratched_before_tests {
     }
 
     #[test]
-    fn a_finished_race_gives_direct_info_from_its_result() {
-        let mut r = data::RaceResult { wind: Some(3.0), wave: Some(2.0), ..Default::default() };
-        // 5 号艇が欠場。進入は 1,2,4,3,(なし),5
+    fn a_finished_race_gives_direct_info_from_the_published_pre_race_info() {
+        // 結果のファイルの進入・風・波(レースのあとの値)は使わない
+        let mut r = data::RaceResult { wind: Some(7.0), wave: Some(9.0), ..Default::default() };
+        // 5 号艇が欠場。スタート展示の進入は 1,2,4,3,(なし),5。本番は 1,2,3,4,(なし),5 だった
         r.et = [Some(6.90), Some(6.92), Some(6.92), Some(6.86), None, Some(6.95)];
-        r.course = [Some(1), Some(2), Some(4), Some(3), None, Some(5)];
-        let d = direct_from_result(&r).expect("直前情報が作れる");
+        r.course = [Some(1), Some(2), Some(3), Some(4), None, Some(5)];
+        let pv = data::PreView { wind: Some(3.0), wave: Some(2.0), course: [1, 2, 4, 3, 0, 5], ..Default::default() };
+        assert!(direct_from_result(&r, None).is_none(), "直前情報が表にないレースは、作らない");
+        let d = direct_from_result(&r, Some(&pv)).expect("直前情報が作れる");
         assert_eq!((d.wind, d.wave, d.missing.clone()), (Some(3.0), Some(2.0), vec![4]));
-        assert_eq!(d.course, Some([1, 2, 4, 3, 6, 5]), "欠場の艇には、空いたコースを当てる");
+        assert_eq!(d.course, Some([1, 2, 4, 3, 6, 5]), "スタート展示の進入。欠場の艇には、空いたコースを当てる");
         assert!(direct_complete(&d));
         let perms = sim::perms();
         let p = direct_pred_from(&[[0.0; model::NF]; 6], &d, &perms).expect("直前の予想が出る");
         assert!(perms.iter().enumerate().all(|(i, c)| !c.contains(&4) || p.p[i] == 0.0));
         // 展示タイムが 4 艇以上ない(不成立など)レースは、作らない
-        assert!(direct_from_result(&data::RaceResult::default()).is_none());
+        assert!(direct_from_result(&data::RaceResult::default(), Some(&pv)).is_none());
     }
 
     #[test]
@@ -4476,6 +4722,51 @@ mod scratched_before_tests {
         let mut early = info.clone();
         early.boats[0].et = None;
         assert!(!early.complete());
+    }
+}
+
+#[cfg(test)]
+mod line_order_tests {
+    use super::*;
+
+    /// 本線は、画面に出す確率(補正後)の高い順に並ぶ。顔ぶれは変わらない。
+    #[test]
+    fn the_main_line_is_shown_by_the_calibrated_probability() {
+        let mut p = model::Prediction { p: vec![0.0; 120], line: vec![5, 1, 9, 2, 7, 3], ..Default::default() };
+        for (i, v) in [(5, 0.140), (1, 0.142), (9, 0.073), (2, 0.059), (7, 0.069), (3, 0.040)] {
+            p.p[i] = v;
+        }
+        let v = line_by_shown_prob(&p);
+        assert_eq!(v, vec![1, 5, 9, 7, 2, 3]);
+        let mut a = v.clone();
+        a.sort();
+        let mut b = p.line.clone();
+        b.sort();
+        assert_eq!(a, b);
+    }
+}
+
+#[cfg(test)]
+mod load_before_tests {
+    use super::*;
+
+    /// 起動し直しても、前の日に取った直前情報を読む(前の日のマクロの一覧に、直前の予想の条件で当てはまるレースが出る)。
+    #[test]
+    fn the_saved_pre_race_info_of_yesterday_is_read_again() {
+        let dir = std::env::temp_dir().join(format!("km-before-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let info = before::BeforeInfo::default();
+        for key in ["20261219-1-1", "20261220-19-2", "20261221-6-7", "20261221-16-12"] {
+            std::fs::write(dir.join(format!("{key}.json")), serde_json::to_vec(&info).unwrap()).unwrap();
+        }
+        std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+        let got = load_before_from(&dir, &[add_days("20261221", -1), "20261221".into()]);
+        let mut keys: Vec<&String> = got.keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["20261220-19-2", "20261221-16-12", "20261221-6-7"]);
+        assert!(got.values().all(|b| b.info.is_some() && !b.pending));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -4508,7 +4799,7 @@ mod day_tests {
         assert_eq!(next_sleep(120, 1), 0);
         assert_eq!(next_sleep(0, 1), 15);
         assert_eq!(next_sleep(15, -1), 0);
-        assert_eq!(next_sleep(77, 1), 60); // an unknown value counts as the default 30
+        assert_eq!(next_sleep(77, 1), 60); // 未知の値は既定の 30 として扱う
         assert_eq!(sleep_label(0), "しない");
         assert_eq!(sleep_label(90), "90秒");
     }
@@ -4565,7 +4856,7 @@ mod day_tests {
         assert_eq!(weekday("20261215"), "火");
         assert_eq!(weekday("20240229"), "木");
         assert_eq!(weekday("20000101"), "土");
-        let _ = weekday("20261399"); // a bad month does not panic
+        let _ = weekday("20261399"); // 不正な月でも panic しない
         assert_eq!(weekday("20261399"), "");
     }
 
@@ -4574,7 +4865,7 @@ mod day_tests {
         let st = Store::default();
         let mut app = App {
             screen: Screen::Venues, back: Screen::Venues, overlay_back: Screen::Venues, day_ofs: 0, venue_sel: 3, race_sel: 2, frozen_from: None, scroll: 1, show_box: false,
-            marks: HashSet::new(), alerted: HashSet::new(), auto_try: HashMap::new(), jump_to: None, auto_hour: std::collections::VecDeque::new(), banner: None, before_race: None, sim: None, before_goto_sim: false, sim_refetch: None, muted: false, vol: 1, status: Status::default(), help_page: 0,
+            marks: HashSet::new(), alerted: HashSet::new(), auto_try: HashMap::new(), odds_try: HashMap::new(), jump_to: None, auto_hour: std::collections::VecDeque::new(), banner: None, before_race: None, sim: None, before_goto_sim: false, sim_refetch: None, muted: false, vol: 1, status: Status::default(), help_page: 0,
             scratched: HashMap::new(), by_time: false, upcoming: false, only_b1: false, settings_sel: 0, about_page: 0, notifier: None, ncfg: notify::Config::default(), notify_sel: 0, text_in: None, banner_origin: None, banner_seen: None,
             mac: macros::Macro::default(), mac_stem: None, mac_on: false, mac_sel: 0, mac_part: 0, mac_scroll: 0, only_mac: false,
             input: None, name_in: None, anthy: None, load_names: vec![], load_sel: 0, del_armed: None,
@@ -4637,7 +4928,7 @@ mod preview {
         let t = Text::load_from(&font).expect("font");
         let mut fb = Fb { file: std::fs::OpenOptions::new().write(true).open("/dev/null").unwrap(), w: 320, h: 170, stride: 320, buf: vec![0; 320 * 170] };
         let perms = model::perms();
-        // a day of 12 races at one venue, with results
+        // 1 会場 12 レースの 1 日分、結果つき
         let (today, _) = jst_now();
         let ymd = add_days(&today, -1);
         let mut items = vec![];
@@ -4655,7 +4946,7 @@ mod preview {
         store.days.insert(ymd.clone(), Day { ymd: ymd.clone(), prog: vec![], table_asof: String::new(), day_ref: None, items, results: Some(results) });
         let mut app = App {
             screen: Screen::Macro, back: Screen::Venues, overlay_back: Screen::Macro, day_ofs: -1, venue_sel: 0, race_sel: 0, frozen_from: None, scroll: 0, show_box: false,
-            marks: HashSet::new(), alerted: HashSet::new(), auto_try: HashMap::new(), jump_to: None, auto_hour: std::collections::VecDeque::new(), banner: None, before_race: None, sim: None, before_goto_sim: false, sim_refetch: None, muted: false, vol: 1, status: Status::default(), help_page: 7 - 1,
+            marks: HashSet::new(), alerted: HashSet::new(), auto_try: HashMap::new(), odds_try: HashMap::new(), jump_to: None, auto_hour: std::collections::VecDeque::new(), banner: None, before_race: None, sim: None, before_goto_sim: false, sim_refetch: None, muted: false, vol: 1, status: Status::default(), help_page: 7 - 1,
             scratched: HashMap::new(), by_time: false, upcoming: false, only_b1: false, settings_sel: 0, about_page: 0, notifier: None, ncfg: notify::Config::default(), notify_sel: 0, text_in: None, banner_origin: None, banner_seen: None,
             mac: macros::Macro { name: "A1in1".into(), conds: vec![
                 macros::Cond { field: macros::Field::Star, op: macros::Op::Ge, value: 3.0, or: false, open: 0, close: 0 },

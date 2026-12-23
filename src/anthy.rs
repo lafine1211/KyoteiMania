@@ -66,7 +66,7 @@ impl AnthyApi {
         ];
         let mut handle = std::ptr::null_mut();
         for p in paths {
-            // SAFETY: p is NUL-terminated
+            // SAFETY: p は NUL で終わる
             handle = unsafe { libc::dlopen(p.as_ptr() as *const c_char, libc::RTLD_LAZY) };
             if !handle.is_null() {
                 break;
@@ -76,7 +76,7 @@ impl AnthyApi {
             return Err("libanthy.so.1 not found".to_string());
         }
 
-        // SAFETY: symbols are standard libanthy C API functions
+        // SAFETY: シンボルは libanthy の標準の C API の関数
         unsafe {
             Ok(Self {
                 handle,
@@ -106,11 +106,11 @@ struct AnthyInner {
 }
 
 impl AnthyEngine {
-    /// Initializes libanthy dynamically. Falls back to no-op if unavailable.
+    /// libanthy を動的に読み込んで初期化する。使えないときは何もしない。
     pub fn new() -> Self {
         let inner = (|| -> Result<AnthyInner, String> {
             let api = AnthyApi::load()?;
-            // SAFETY: libanthy loaded successfully
+            // SAFETY: libanthy を読み込めた
             let rc = unsafe { (api.init)() };
             if rc != 0 {
                 unsafe { libc::dlclose(api.handle) };
@@ -148,7 +148,7 @@ impl AnthyEngine {
             }];
         };
 
-        // SAFETY: ctx and c_str are valid
+        // SAFETY: ctx と c_str は有効
         let rc = unsafe { (inner.api.set_string)(inner.ctx, c_str.as_ptr()) };
         if rc != 0 {
             return vec![Segment {
@@ -172,7 +172,7 @@ impl AnthyEngine {
         let Some(inner) = self.inner.as_mut() else {
             return Vec::new();
         };
-        // SAFETY: ctx is valid
+        // SAFETY: ctx は有効
         unsafe {
             (inner.api.resize_segment)(inner.ctx, seg_idx as c_int, delta as c_int);
         }
@@ -184,7 +184,7 @@ impl AnthyEngine {
             return;
         };
         for (idx, seg) in segments.iter().enumerate() {
-            // SAFETY: ctx is valid
+            // SAFETY: ctx は有効
             unsafe {
                 (inner.api.commit_segment)(inner.ctx, idx as c_int, seg.selected as c_int);
             }
@@ -193,7 +193,7 @@ impl AnthyEngine {
 
     fn read_segments(inner: &AnthyInner) -> Vec<Segment> {
         let mut stat = AnthyConvStat { nr_segment: 0 };
-        // SAFETY: ctx and stat pointer are valid
+        // SAFETY: ctx と stat のポインタは有効
         if unsafe { (inner.api.get_stat)(inner.ctx, &mut stat) } != 0 || stat.nr_segment <= 0 {
             return Vec::new();
         }
@@ -206,14 +206,14 @@ impl AnthyEngine {
                 nr_candidate: 0,
                 seg_len: 0,
             };
-            // SAFETY: ctx and seg_stat pointer are valid
+            // SAFETY: ctx と seg_stat のポインタは有効
             if unsafe { (inner.api.get_segment_stat)(inner.ctx, seg_idx, &mut seg_stat) } != 0 {
                 continue;
             }
             let mut candidates = Vec::new();
             let max_cand = seg_stat.nr_candidate.clamp(1, 64);
             for cand_idx in 0..max_cand {
-                // SAFETY: buf is 512 bytes
+                // SAFETY: buf は 512 バイト
                 let len = unsafe {
                     (inner.api.get_segment)(
                         inner.ctx,
@@ -232,7 +232,7 @@ impl AnthyEngine {
                     }
                 }
             }
-            // Also include unconverted hiragana as a fallback candidate if not already present
+            // 変換前のひらがなも、まだ入っていなければ、代わりの候補として加える
             let len = unsafe {
                 (inner.api.get_segment)(
                     inner.ctx,
@@ -263,7 +263,7 @@ impl AnthyEngine {
 
 impl Drop for AnthyInner {
     fn drop(&mut self) {
-        // SAFETY: ctx and api were initialized in AnthyEngine::new
+        // SAFETY: ctx と api は AnthyEngine::new で初期化済み
         unsafe {
             (self.api.release_context)(self.ctx);
             (self.api.quit)();

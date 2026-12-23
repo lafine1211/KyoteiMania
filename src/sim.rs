@@ -201,6 +201,8 @@ pub struct Output {
     pub pair_w: [[f64; 6]; 6],
     pub scene: Scene,
     pub direct: bool,
+    /// 直前版の予想の展開(dev.rs)。呼ぶ側が入れたときは、決まり手の割合と「もし」の割合・2着・3着にこれを使う。
+    pub dev: Option<crate::dev::Dev>,
 }
 
 impl Output {
@@ -501,13 +503,18 @@ pub struct Branch {
 }
 
 /// 展開の分かれ方(1着の艇 × 決まり手)ごとの割合と、そのときの 2着・3着の偏りを出す。
-/// `base` は 3連単 120 通りの確率(モデルのもの。なければ展開自身のもの)。2着・3着の強さはこれに従い、
+/// `o.dev`(直前版の予想の展開)があれば、展開の割合と、その展開の 2着・3着の割合はそれを使う。
+/// ないときは、`base`(3連単 120 通りの確率。モデルのもの、なければ展開自身のもの)に、
 /// 決まり手ごとのコースの偏り(過去の結果の割合 ÷ そのコースの全体の割合)だけを掛ける。
 #[allow(clippy::needless_range_loop)]
 pub fn branches(inp: &Input, o: &Output, base: &[f64]) -> Vec<Branch> {
     let p = params();
     let mut prob = [[0.0f64; 5]; 6];
     for w in 0..6 {
+        if let Some(dv) = o.dev.as_ref() {
+            prob[w] = dv.p[w];
+            continue;
+        }
         let tab = p.kimarite.get(&inp.course[w].clamp(1, 6).to_string());
         let get = |k: usize| tab.and_then(|t| t.get(KIM[k])).copied().unwrap_or(0.0);
         let tot: f64 = (0..4).map(get).sum();
@@ -532,15 +539,25 @@ pub fn branches(inp: &Input, o: &Output, base: &[f64]) -> Vec<Branch> {
             if prob[w][k] < 0.002 {
                 continue;
             }
-            let Some(mat) = tabs.get(KIM[k]) else { continue };
             let mut v: Vec<(usize, f64)> = Vec::new();
-            for (i, c) in perm.iter().enumerate() {
-                if c[0] != w {
-                    continue;
+            if let Some(dv) = o.dev.as_ref() {
+                // 直前版の予想の展開があれば、その展開の 2着・3着の割合
+                let a = dv.after(w, k);
+                for (i, c) in perm.iter().enumerate() {
+                    if c[0] == w && a[c[1]][c[2]] > 0.0 {
+                        v.push((i, a[c[1]][c[2]]));
+                    }
                 }
-                let (cs, ct) = (inp.course[c[1]].clamp(1, 6) - 1, inp.course[c[2]].clamp(1, 6) - 1);
-                let ratio = mat[cs][ct] / avg[cs][ct].max(1e-6);
-                v.push((i, base[i].max(1e-12) * ratio));
+            } else {
+                let Some(mat) = tabs.get(KIM[k]) else { continue };
+                for (i, c) in perm.iter().enumerate() {
+                    if c[0] != w {
+                        continue;
+                    }
+                    let (cs, ct) = (inp.course[c[1]].clamp(1, 6) - 1, inp.course[c[2]].clamp(1, 6) - 1);
+                    let ratio = mat[cs][ct] / avg[cs][ct].max(1e-6);
+                    v.push((i, base[i].max(1e-12) * ratio));
+                }
             }
             let z: f64 = v.iter().map(|x| x.1).sum();
             if z <= 0.0 {
@@ -645,6 +662,8 @@ pub struct Direct {
     pub course: Option<[usize; 6]>,
     /// 直前情報のページに載っていない艇(欠場)の、0 から数えた番号。
     pub missing: Vec<usize>,
+    /// 直前の予想に使う、チルト以外の整備と風向(チルトは `tilt`)。
+    pub more: crate::model::DirectMore,
 }
 
 /// 数字で打ち込んでいるスタートのタイミング(百分の一秒)。F を押すとフライング(負)。

@@ -36,7 +36,8 @@ pub fn fetch(ymd: &str, venue: u32) -> Result<Vec<String>, String> {
     if !out.status.success() {
         return Err(crate::data::fetch_error(out.status.code(), &String::from_utf8_lossy(&out.stderr)));
     }
-    parse(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| "締切予定時刻が読めませんでした".to_string())
+    let html = String::from_utf8_lossy(&out.stdout);
+    parse(&html).ok_or_else(|| if crate::data::is_race_page(&html, ymd, venue, 1) { "締切予定時刻が読めませんでした" } else { crate::data::MAINTENANCE }.to_string())
 }
 
 #[cfg(test)]

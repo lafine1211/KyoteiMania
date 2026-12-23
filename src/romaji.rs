@@ -206,7 +206,7 @@ fn map_punctuation(c: char) -> Option<&'static str> {
     }
 }
 
-/// Terminal display width in cells (1 for ASCII/half-width, 2 for CJK/full-width).
+/// 端末での表示幅(セル数)。ASCII・半角は 1、CJK・全角は 2。
 pub fn display_width(s: &str) -> usize {
     s.chars().map(char_width).sum()
 }
@@ -240,9 +240,9 @@ fn char_width(c: char) -> usize {
         return 2;
     }
     if matches!(c, '▽' | '▼') {
-        // UISTPage treats non-ASCII symbols outside narrow ranges as 1 or 2;
-        // check CJK/Ambiguous width conservatively: in UISTPage, DejaVu/JetBrainsMono
-        // renders ▽/▼ as 1 cell, while CJK is 2 cells.
+        // UISTPage は、狭い範囲の外にある非 ASCII の記号を 1 か 2 として扱う。
+        // CJK と曖昧幅は安全側で判定する。UISTPage では DejaVu と JetBrainsMono が
+        // ▽ と ▼ を 1 セルで描き、CJK は 2 セルになる。
         return 1;
     }
     1
@@ -260,13 +260,13 @@ fn lookup_romaji(s: &str) -> Option<&'static str> {
 }
 
 const ROMAJI_TABLE: &[(&str, &str)] = &[
-    // Vowels
+    // 母音
     ("a", "あ"),
     ("i", "い"),
     ("u", "う"),
     ("e", "え"),
     ("o", "お"),
-    // K
+    // か行
     ("ka", "か"),
     ("ki", "き"),
     ("ku", "く"),
@@ -277,7 +277,7 @@ const ROMAJI_TABLE: &[(&str, &str)] = &[
     ("kyu", "きゅ"),
     ("kye", "きぇ"),
     ("kyo", "きょ"),
-    // G
+    // が行
     ("ga", "が"),
     ("gi", "ぎ"),
     ("gu", "ぐ"),
@@ -288,7 +288,7 @@ const ROMAJI_TABLE: &[(&str, &str)] = &[
     ("gyu", "ぎゅ"),
     ("gye", "ぎぇ"),
     ("gyo", "ぎょ"),
-    // S
+    // さ行
     ("sa", "さ"),
     ("si", "し"),
     ("shi", "し"),
@@ -304,7 +304,7 @@ const ROMAJI_TABLE: &[(&str, &str)] = &[
     ("syu", "しゅ"),
     ("sye", "しぇ"),
     ("syo", "しょ"),
-    // Z / J
+    // ざ行・じゃ行
     ("za", "ざ"),
     ("zi", "じ"),
     ("ji", "じ"),
@@ -325,7 +325,7 @@ const ROMAJI_TABLE: &[(&str, &str)] = &[
     ("zyu", "じゅ"),
     ("zye", "じぇ"),
     ("zyo", "じょ"),
-    // T / CH / TS
+    // た行・ち・つ
     ("ta", "た"),
     ("ti", "ち"),
     ("chi", "ち"),
@@ -356,7 +356,7 @@ const ROMAJI_TABLE: &[(&str, &str)] = &[
     ("tsi", "つぃ"),
     ("tse", "つぇ"),
     ("tso", "つぉ"),
-    // D
+    // だ行
     ("da", "だ"),
     ("di", "ぢ"),
     ("du", "づ"),
@@ -377,7 +377,7 @@ const ROMAJI_TABLE: &[(&str, &str)] = &[
     ("dwu", "どぅ"),
     ("dwe", "どぇ"),
     ("dwo", "どぉ"),
-    // N
+    // な行
     ("na", "な"),
     ("ni", "に"),
     ("nu", "ぬ"),
@@ -388,7 +388,7 @@ const ROMAJI_TABLE: &[(&str, &str)] = &[
     ("nyu", "にゅ"),
     ("nye", "にぇ"),
     ("nyo", "にょ"),
-    // H / F
+    // は行・ふ
     ("ha", "は"),
     ("hi", "ひ"),
     ("hu", "ふ"),
@@ -407,7 +407,7 @@ const ROMAJI_TABLE: &[(&str, &str)] = &[
     ("fya", "ふゃ"),
     ("fyu", "ふゅ"),
     ("fyo", "ふょ"),
-    // B
+    // ば行
     ("ba", "ば"),
     ("bi", "び"),
     ("bu", "ぶ"),
@@ -418,7 +418,7 @@ const ROMAJI_TABLE: &[(&str, &str)] = &[
     ("byu", "びゅ"),
     ("bye", "びぇ"),
     ("byo", "びょ"),
-    // P
+    // ぱ行
     ("pa", "ぱ"),
     ("pi", "ぴ"),
     ("pu", "ぷ"),
@@ -429,7 +429,7 @@ const ROMAJI_TABLE: &[(&str, &str)] = &[
     ("pyu", "ぴゅ"),
     ("pye", "ぴぇ"),
     ("pyo", "ぴょ"),
-    // M
+    // ま行
     ("ma", "ま"),
     ("mi", "み"),
     ("mu", "む"),
@@ -440,11 +440,11 @@ const ROMAJI_TABLE: &[(&str, &str)] = &[
     ("myu", "みゅ"),
     ("mye", "みぇ"),
     ("myo", "みょ"),
-    // Y
+    // や行
     ("ya", "や"),
     ("yu", "ゆ"),
     ("yo", "よ"),
-    // R
+    // ら行
     ("ra", "ら"),
     ("ri", "り"),
     ("ru", "る"),
@@ -455,7 +455,7 @@ const ROMAJI_TABLE: &[(&str, &str)] = &[
     ("ryu", "りゅ"),
     ("rye", "りぇ"),
     ("ryo", "りょ"),
-    // W
+    // わ行
     ("wa", "わ"),
     ("wi", "うぃ"),
     ("we", "うぇ"),
@@ -465,13 +465,13 @@ const ROMAJI_TABLE: &[(&str, &str)] = &[
     ("whu", "う"),
     ("whe", "うぇ"),
     ("who", "うぉ"),
-    // V
+    // ゔ
     ("va", "ヴぁ"),
     ("vi", "ヴぃ"),
     ("vu", "ヴ"),
     ("ve", "ヴぇ"),
     ("vo", "ヴぉ"),
-    // Small kana (x / l)
+    // 小さい仮名(x と l)
     ("xa", "ぁ"),
     ("xi", "ぃ"),
     ("xu", "ぅ"),
@@ -494,7 +494,7 @@ const ROMAJI_TABLE: &[(&str, &str)] = &[
     ("ltsu", "っ"),
     ("xwa", "ゎ"),
     ("lwa", "ゎ"),
-    // C fallback
+    // c の代わりの入力
     ("ca", "か"),
     ("ci", "し"),
     ("cu", "く"),
