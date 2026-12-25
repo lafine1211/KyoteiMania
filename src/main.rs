@@ -19,6 +19,7 @@ mod odds;
 mod quiz;
 mod romaji;
 mod start_game;
+mod theme;
 mod ui;
 
 use data::{Race, Racer};
@@ -303,7 +304,13 @@ fn build_day(ymd: &str, prog_lzh: &[u8], fan: &HashMap<u32, Racer>, table: Optio
     let races = data::parse_program(&text);
     let items = races
         .into_iter()
-        .map(|race| {
+        .map(|mut race| {
+            for b in race.boats.iter_mut().flatten() {
+                if let Some(q) = fan.get(&b.toban) {
+                    b.full = q.name.clone();
+                    b.female = q.sex.map(|v| v == 2.0);
+                }
+            }
             let fixed = pr.rclass_fixed();
             let xf = model::features(&race, fan, ymd, table, fixed);
             let mut pred = xf.as_ref().map(|x| model::predict(pr, perms, x));
@@ -1078,7 +1085,8 @@ struct App {
     /// 詳細を開いている間、「これから」の一覧の基準の時刻を固める(締切が過ぎても、見ているレースの並びを変えない)。
     frozen_from: Option<i64>,
     scroll: usize,
-    show_box: bool,
+    /// 詳細の画面のページ: 0 本線、1 ボックス、2 選手。
+    detail_page: usize,
     marks: HashSet<String>,
     alerted: HashSet<(String, u8)>,
     /// 直前情報の自動取得: レースのキー → (取った回数、最後に取りに行った時刻)。
@@ -1297,11 +1305,22 @@ fn venues_of(day: &Day) -> Vec<u32> {
     v
 }
 
+/// 待っている間の絵を進める秒。
+fn spin_secs() -> f32 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as f32 / 1000.0
+}
+
+/// 夜の水面を背景にする画面か(ゲームは、自分の背景を描く)。
+fn is_night(app: &App) -> bool {
+    !matches!(app.screen, Screen::GameMenu | Screen::Game | Screen::Quiz)
+}
+
 fn header(fb: &mut Fb, t: &Text, app: &App, title: &str) {
     let (_, sod) = jst_now();
-    fb.rect(0, 0, fb.w as i32, 16, rgb(20, 20, 30));
-    t.draw(fb, 2.0, 0.0, &format!("{:02}:{:02}", sod / 3600, sod / 60 % 60), 13.0, FG);
-    t.draw(fb, 42.0, 0.0, title, 13.0, FG);
+    theme::header_board(fb);
+    t.draw(fb, 2.0, -1.5, &format!("{:02}:{:02}", sod / 3600, sod / 60 % 60), 13.0, ORANGE);
+    t.draw(fb, 42.0, -1.5, title, 13.0, FG);
     let x = draw_status(fb, t, &app.status);
     let snd = if app.muted { "音×".to_string() } else { format!("音{}", app.vol + 1) };
     t.draw_right(fb, x - 6.0, 1.0, &snd, 12.0, DIM);
@@ -1347,7 +1366,12 @@ fn star_stat(pr: &Params, star: u8) -> Option<&model::StarStat> {
 }
 
 fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms: &[[usize; 3]]) {
-    fb.clear(BG);
+    const DIM: u16 = theme::PALE;
+    if is_night(app) {
+        theme::night(fb);
+    } else {
+        fb.clear(BG);
+    }
     let (today, sod) = jst_now();
     let ymd = add_days(&today, app.day_ofs);
     let dname = match app.day_ofs {
@@ -1429,8 +1453,17 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
         } else {
             "番組表を待っています".to_string()
         };
-        t.draw(fb, 8.0, 60.0, &msg, 14.0, FG);
+        // 失敗の知らせと、まだ出ていない番組表は、待っても変わらないので、文字だけにする
+        let busy = if store.message.is_empty() { app.day_ofs != 1 } else { store.message.ends_with("取得中") || store.message.ends_with("つなぎ直しています") };
+        if busy {
+            theme::waiting(fb, t, &msg, spin_secs());
+        } else {
+            t.draw(fb, 8.0, 60.0, &msg, 14.0, FG);
+        }
         footer(fb, t, "Z←C→ 日付  T 今日  A 明日  R 再取得  Y ゲーム  Q 終了");
+        if busy {
+            FOOT_SCROLL.store(true, Ordering::Relaxed); // 艇が回る間は、細かく描き直す
+        }
         return;
     };
     let vs = venues_of(day);
@@ -1452,29 +1485,36 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
             for (i, v) in vs.iter().enumerate().skip(app.scroll).take(rows) {
                 let y = 18 + (i - app.scroll) as i32 * ROW;
                 if i == app.venue_sel {
-                    fb.rect(0, y, fb.w as i32, ROW, SEL);
+                    theme::selected(fb, y, ROW);
                 }
                 let its: Vec<&Item> = day.items.iter().filter(|it| it.race.venue == *v).collect();
                 let next = its.iter().find(|it| app.day_ofs != 0 || deadline_sec(&it.race).map(|d| d - sod > -60).unwrap_or(false));
                 let n5 = its.iter().filter(|it| it.pred.as_ref().map(|p| p.star == 5).unwrap_or(false)).count();
                 let yf = y as f32;
-                t.draw(fb, 4.0, yf, data::VENUES[(*v as usize).saturating_sub(1).min(23)], 13.0, FG);
+                t.draw(fb, theme::LANE + 2.0, yf, data::VENUES[(*v as usize).saturating_sub(1).min(23)], 13.0, FG);
                 let vt = day.results.as_ref().map(|_| tally(day, perms, Some(*v)));
                 match (vt, next) {
                     (Some(tl), _) if tl.races > 0 => {
-                        t.draw(fb, 70.0, yf, &format!("本線 的中 {}/{}", tl.line_hits, tl.races), 13.0, FG);
+                        t.draw(fb, 76.0, yf, &format!("本線 的中 {}/{}", tl.line_hits, tl.races), 13.0, FG);
                     }
                     (_, Some(it)) => {
-                        t.draw(fb, 70.0, yf, &format!("次 {}R {}", it.race.rno, it.race.deadline), 13.0, FG);
+                        t.draw(fb, 76.0, yf, &format!("次 {}R {}", it.race.rno, it.race.deadline), 13.0, FG);
+                        // 締切まで 30 分以内なら、大時計と残りの分
+                        let left = deadline_sec(&it.race).unwrap_or(0) - sod;
+                        if app.day_ofs == 0 && (0..=1800).contains(&left) {
+                            theme::clock(fb, 224, y + 2, left as f32 / 60.0);
+                            let c = if left < 180 { RED } else if left < 300 { HI } else { FG };
+                            t.draw(fb, 240.0, yf, &format!("{}分", (left + 59) / 60), 13.0, c);
+                        }
                     }
                     _ => {
-                        t.draw(fb, 70.0, yf, "終了", 13.0, DIM);
+                        t.draw(fb, 76.0, yf, "終了", 13.0, DIM);
                     }
                 }
                 let s5 = format!("★×{n5}"); // この会場の★5 のレース数
                 // 黄色の★のレースが 1 つでもある場は黄色、ほかは灰色(★5 がなければ暗い灰色)
                 let any_b1 = its.iter().any(|it| it.pred.as_ref().map(|p| p.yellow > 0).unwrap_or(false));
-                t.draw(fb, 180.0, yf, &s5, 13.0, if any_b1 { HI } else if n5 > 0 { STAR } else { DIM });
+                t.draw(fb, 186.0, yf, &s5, 13.0, if any_b1 { HI } else if n5 > 0 { STAR } else { DIM });
                 let marked = its.iter().filter(|it| app.marks.contains(&race_key(&ymd, &it.race))).count();
                 if marked > 0 {
                     t.draw_right(fb, fb.w as f32 - 4.0, yf, &format!("通知{marked}"), 13.0, HI);
@@ -1521,28 +1561,28 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
                 for (i, it) in its.iter().enumerate().skip(app.scroll).take(rows) {
                     let y = 18 + (i - app.scroll) as i32 * ROW;
                     if i == app.race_sel {
-                        fb.rect(0, y, fb.w as i32, ROW, SEL);
+                        theme::selected(fb, y, ROW);
                     } else if app.mac_on && app.mac.actions.mark && mac_match(&app.mac, it, perms) {
                         // マクロに当てはまるレースの印: 行の地の色
                         fb.rect(0, y, fb.w as i32, ROW, MAC_BG);
                     }
                     let yf = y as f32;
                     // 場ごとの一覧は R・時刻・★・4艇、時間順の一覧は 時刻・場・R・★・4艇 の並び
-                    let (x_star, x_boat, x_mark) = if app.by_time { (112.0, 180.0, 246.0) } else { (72.0, 140.0, 210.0) };
+                    let (x_star, x_boat, x_mark) = if app.by_time { (120.0, 183.0, 248.0) } else { (86.0, 150.0, 216.0) };
                     if app.by_time {
-                        t.draw(fb, 2.0, yf, &it.race.deadline, 13.0, FG);
-                        t.draw(fb, 42.0, yf, venue_name(it.race.venue), 13.0, FG);
-                        t.draw_right(fb, 106.0, yf, &format!("{}R", it.race.rno), 13.0, FG);
+                        t.draw(fb, theme::LANE, yf, &it.race.deadline, 13.0, FG);
+                        t.draw(fb, 54.0, yf, venue_name(it.race.venue), 13.0, FG);
+                        t.draw_right(fb, 117.0, yf, &format!("{}R", it.race.rno), 13.0, FG);
                     } else {
-                        t.draw_right(fb, 26.0, yf, &format!("{}R", it.race.rno), 13.0, FG);
-                        t.draw(fb, 32.0, yf, &it.race.deadline, 13.0, FG);
+                        t.draw_right(fb, 40.0, yf, &format!("{}R", it.race.rno), 13.0, FG);
+                        t.draw(fb, 46.0, yf, &it.race.deadline, 13.0, FG);
                     }
                     match &it.pred {
                         Some(p) => {
                             let (sc, col) = star_cell(p);
                             t.draw(fb, x_star, yf, &sc, 12.0, col);
                             for (k, &b) in p.four.iter().enumerate() {
-                                boat_badge(fb, t, x_boat as i32 + k as i32 * 16, y + 2, b as u32 + 1, 13);
+                                theme::flag(fb, t, x_boat as i32 + k as i32 * 16, y + 2, b as u32 + 1);
                             }
                         }
                         None => {
@@ -1684,6 +1724,7 @@ fn tally_items(day: &Day, perms: &[[usize; 3]], its: &[&Item], direct: bool) -> 
 
 /// "1-2-4 ◎" 形式の文字列。◎ は本線的中、○ はボックス的中、× ははずれ。
 fn result_mark(perms: &[[usize; 3]], p: Option<&Prediction>, r: &data::RaceResult) -> (String, u16) {
+    const DIM: u16 = theme::PALE;
     if r.void {
         return ("返還".into(), DIM);
     }
@@ -1708,6 +1749,7 @@ fn wait_left(st: Option<&BeforeState>) -> Option<u64> {
 }
 
 fn draw_before(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
+    const DIM: u16 = theme::PALE;
     let Some((ymd, venue, rno, vname)) = app.before_race.as_ref() else { return };
     header(fb, t, app, &format!("直前情報 {vname} {rno}R"));
     let key = format!("{ymd}-{venue}-{rno}");
@@ -1719,8 +1761,16 @@ fn draw_before(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
             (Some(s), _) => s.note.clone().unwrap_or_else(|| "取得できませんでした".into()),
             (None, _) => "取得を待っています".to_string(),
         };
-        t.draw(fb, 8.0, 56.0, &msg, 14.0, FG);
+        let busy = wait_left(st).is_none() && st.is_none_or(|s| s.pending);
+        if busy {
+            theme::waiting(fb, t, &msg, spin_secs());
+        } else {
+            t.draw(fb, 8.0, 56.0, &msg, 14.0, FG);
+        }
         footer(fb, t, "R 再取得  E 展開  Esc 戻る");
+        if busy {
+            FOOT_SCROLL.store(true, Ordering::Relaxed); // 艇が回る間は、細かく描き直す
+        }
         return;
     };
     // 見出し
@@ -1730,7 +1780,8 @@ fn draw_before(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
     }
     for (i, b) in info.boats.iter().enumerate().take(6) {
         let y = 30 + i as i32 * 15;
-        boat_badge(fb, t, 2, y, b.frame as u32, 13);
+        theme::entry_row(fb, y - 1, fb.w as i32, 15, (b.frame as usize).clamp(1, 6) - 1, i % 2 == 0);
+        theme::flag(fb, t, 6, y, b.frame as u32);
         let yf = y as f32 - 1.0;
         let f1 = |v: Option<f64>, d: usize| v.map(|x| format!("{x:.d$}")).unwrap_or_else(|| "-".into());
         t.draw(fb, 24.0, yf, &f1(b.et, 2), 12.0, FG);
@@ -1929,6 +1980,7 @@ fn late_from(it: &Item, d: sim::Direct, stab: bool, seq: u32, perms: &[[usize; 3
 #[allow(clippy::needless_range_loop)]
 /// 展開シミュレータ。スタート → 1M → 2M → ゴールの 4 つの場面を、水面の上に並べる。
 fn draw_sim(fb: &mut Fb, t: &Text, app: &App, store: &Store) {
+    const DIM: u16 = theme::PALE;
     let Some(cx) = app.sim.as_ref() else { return };
     header(fb, t, app, &format!("展開ボード {} {}R", cx.vname, cx.rno));
     let sess = &cx.sess;
@@ -2233,6 +2285,7 @@ fn draw_scene(fb: &mut Fb, t: &Text, inp: &sim::Input, o: &sim::Output, sess: &s
 /// 展開の「もし」: いちばん多い展開と、ほかの艇が 1着になる展開(外の艇の展開を含む)を、起きたときの 2着・3着の偏りと一緒に出す。
 /// 可能性の試算で、予想の確率を変えるものではない。
 fn draw_if(fb: &mut Fb, t: &Text, inp: &sim::Input, pred: Option<&model::Prediction>, o: &sim::Output) {
+    const DIM: u16 = theme::PALE;
     let base: &[f64] = pred.map(|p| &p.p[..]).unwrap_or(&o.tri[..]);
     let all = sim::branches(inp, o, base);
     let picked = sim::pick_branches(inp, &all);
@@ -2240,39 +2293,41 @@ fn draw_if(fb: &mut Fb, t: &Text, inp: &sim::Input, pred: Option<&model::Predict
     let names = |v: &[(usize, f64)]| -> String { v.iter().take(2).map(|(j, p)| format!("{}号艇{:.0}%", j + 1, p * 100.0)).collect::<Vec<_>>().join(" ") };
     for (i, b) in picked.iter().enumerate() {
         let y = 30 + i as i32 * 25;
-        boat_badge(fb, t, 2, y + 1, b.winner as u32 + 1, 12);
+        theme::flag(fb, t, 2, y + 1, b.winner as u32 + 1);
         let tag = if i == 0 { "最も多い" } else { "もし" };
         let p = if b.prob < 0.1 { format!("{:.1}%", b.prob * 100.0) } else { format!("{:.0}%", b.prob * 100.0) };
         let col = if i == 0 { FG } else if inp.course[b.winner] >= 4 { ORANGE } else { HI };
         // 直前版の予想の展開の確率では、抜きと恵まれを分けていない
         let kname = if o.dev.is_some() && b.kim == 4 { "抜き・恵まれ" } else { sim::KIM[b.kim] };
-        t.draw(fb, 18.0, y as f32, &format!("{tag} {}号艇が{kname} {p}", b.winner + 1), 12.0, col);
+        t.draw(fb, 20.0, y as f32, &format!("{tag} {}号艇が{kname} {p}", b.winner + 1), 12.0, col);
         if let Some(&(idx, cp)) = b.combos.first() {
             let c = perms[idx];
             t.draw_right(fb, 318.0, y as f32, &format!("{}-{}-{} {:.0}%", c[0] + 1, c[1] + 1, c[2] + 1, cp * 100.0), 12.0, FG);
         }
-        t.draw(fb, 18.0, y as f32 + 12.0, &format!("2着 {}  3着 {}", names(&b.second), names(&b.third)), 10.0, DIM);
+        t.draw(fb, 20.0, y as f32 + 12.0, &format!("2着 {}  3着 {}", names(&b.second), names(&b.third)), 10.0, DIM);
     }
 }
 
 /// 事故の可能性: フライング・落水・転覆・失格などの割合と、その艇が脱落したときの 1着の見込み。
 fn draw_risk(fb: &mut Fb, t: &Text, inp: &sim::Input, o: &sim::Output) {
+    const DIM: u16 = theme::PALE;
     let r = sim::risk(inp);
     t.draw(fb, 4.0, 30.0, &format!("どれかの事故 {:.1}%  (F {:.1}%  落水・転覆・失格など {:.1}%)", r.any * 100.0, r.any_f * 100.0, r.any_s * 100.0), 11.0, FG);
     let mut idx = [0usize, 1, 2, 3, 4, 5];
     idx.sort_by(|&a, &b| (r.boats[b].f + r.boats[b].s).partial_cmp(&(r.boats[a].f + r.boats[a].s)).unwrap_or(std::cmp::Ordering::Equal));
     for (row, &j) in idx.iter().take(4).enumerate() {
         let y = 45 + row as i32 * 22;
-        boat_badge(fb, t, 2, y + 1, j as u32 + 1, 12);
-        t.draw(fb, 18.0, y as f32, &format!("F {:.1}%  事故 {:.1}%", r.boats[j].f * 100.0, r.boats[j].s * 100.0), 12.0, FG);
+        theme::flag(fb, t, 2, y + 1, j as u32 + 1);
+        t.draw(fb, 20.0, y as f32, &format!("F {:.1}%  事故 {:.1}%", r.boats[j].f * 100.0, r.boats[j].s * 100.0), 12.0, FG);
         let w = sim::win_without(o, j);
         let rest = w.iter().map(|(i, p)| format!("{}号艇{:.0}%", i + 1, p * 100.0)).collect::<Vec<_>>().join(" ");
-        t.draw(fb, 18.0, y as f32 + 11.0, &format!("{}号艇が抜けたら 1着は {rest}", j + 1), 10.0, DIM);
+        t.draw(fb, 20.0, y as f32 + 11.0, &format!("{}号艇が抜けたら 1着は {rest}", j + 1), 10.0, DIM);
     }
 }
 
 /// 厳選: 確率(補正後)が 12% 以上の買い目を、確率の高い順に最大 SELECT_MAX 点(2 点)と、過去 1 年の回収率で出す。なければ「厳選なし」。
 fn draw_picks(fb: &mut Fb, t: &Text, x: f32, y: f32, p: &model::Prediction, perms: &[[usize; 3]], direct: bool) {
+    const DIM: u16 = theme::PALE;
     let mut sel: Vec<(usize, f64)> = (0..120).filter(|&i| p.p[i] >= SELECT_TH).map(|i| (i, p.p[i])).collect();
     sel.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     if sel.is_empty() {
@@ -2371,8 +2426,43 @@ fn sim_bottom(fb: &mut Fb, t: &Text, sess: &sim::Session, o: &sim::Output, movin
     }
 }
 
+/// 詳細の画面のページの数(本線、ボックス、選手)。
+const DETAIL_PAGES: usize = 3;
+
+/// 詳細の画面の選手のページ: 艇ごとの 登録番号・氏名・性別・年齢。
+fn draw_racers(fb: &mut Fb, t: &Text, r: &Race, scr: &[usize]) {
+    const DIM: u16 = theme::PALE;
+    let w = fb.w as i32;
+    for (x, s) in [(28.0, "登録番号"), (92.0, "選手名"), (184.0, "性別"), (226.0, "年齢")] {
+        t.draw(fb, x, 17.0, s, 11.0, DIM);
+    }
+    for (j, b) in r.boats.iter().enumerate().take(6) {
+        let y = 31 + j as i32 * 15;
+        let yf = y as f32 - 2.0;
+        theme::entry_row(fb, y - 1, w, 15, j, j % 2 == 0);
+        theme::flag(fb, t, 6, y, j as u32 + 1);
+        let Some(b) = b else {
+            t.draw(fb, 92.0, yf, "番組表に載っていません", 12.0, DIM);
+            continue;
+        };
+        t.draw(fb, 28.0, yf, &b.toban.to_string(), 13.0, FG);
+        t.draw(fb, 92.0, yf, if b.full.is_empty() { &b.name } else { &b.full }, 13.0, FG);
+        let (sex, c) = match b.female {
+            Some(true) => ("女", theme::PINK),
+            Some(false) => ("男", FG),
+            None => ("-", DIM),
+        };
+        t.draw(fb, 188.0, yf, sex, 13.0, c);
+        t.draw(fb, 226.0, yf, &format!("{:.0}歳", b.age), 13.0, FG);
+        if scr.contains(&j) {
+            t.draw_right(fb, w as f32 - 4.0, yf, "欠場", 12.0, RED);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_detail(fb: &mut Fb, t: &Text, app: &App, ymd: &str, it: &Item, res: Option<&data::RaceResult>, sod: i64, pr: &Params, perms: &[[usize; 3]], vname: &str, dp: Option<model::Prediction>, page_scr: &[usize], od: Option<&OddsState>) {
+    const DIM: u16 = theme::PALE;
     let r = &it.race;
     header(fb, t, app, &format!("{vname} {}R {}", r.rno, r.deadline));
     let mark = app.marks.contains(&race_key(ymd, r));
@@ -2401,67 +2491,70 @@ fn draw_detail(fb: &mut Fb, t: &Text, app: &App, ymd: &str, it: &Item, res: Opti
     });
     let Some(p) = &adjusted else {
         t.draw(fb, 8.0, 60.0, "このレースは番組表を読めなかったため予想がありません", 12.0, FG);
-        footer(fb, t, "Esc戻る Z←C→前後");
+        footer(fb, t, "Esc戻る F↑X↓前後");
         return;
     };
-    // 左: 6 艇
-    t.draw(fb, 22.0, 17.0, "級", 11.0, DIM);
-    t.draw_right(fb, 74.0, 17.0, "勝率", 11.0, DIM);
-    t.draw_right(fb, 112.0, 17.0, "3着内%", 11.0, DIM);
-    for j in 0..6 {
-        let y = 31 + j as i32 * 15;
-        let yf = y as f32 - 1.0;
-        let inset = p.four.contains(&j);
-        if inset {
-            fb.rect(0, y - 1, 116, 15, rgb(28, 36, 52));
-        }
-        boat_badge(fb, t, 3, y, j as u32 + 1, 13);
-        if scr.contains(&j) {
-            t.draw(fb, 22.0, yf, "欠場", 12.0, RED);
-            continue;
-        }
-        if let Some(b) = &r.boats[j] {
-            t.draw(fb, 22.0, yf, &b.grade, 12.0, FG);
-            t.draw_right(fb, 74.0, yf, &format!("{:.2}", b.nw), 12.0, FG);
-        }
-        t.draw_right(fb, 112.0, yf, &format!("{:.0}", p.top3[j] * 100.0), 12.0, if inset { HI } else { FG });
-    }
-    // 右: 星、本線またはボックス
-    let x0 = 124.0;
-    let (sc, col) = star_cell(p);
-    t.draw(fb, x0, 17.0, &sc, 14.0, col);
-    if direct {
-        t.draw(fb, x0 + 78.0, 18.0, "直前の予想", 11.0, GUIDE_BLUE);
-    }
-    if mark {
-        t.draw_right(fb, fb.w as f32 - 4.0, 17.0, "通知", 13.0, HI);
-    }
-    let ss = star_stat(pr, p.star);
-    if !app.show_box {
-        let hit = ss.map(|s| format!("本線6点 的中約{:.0}% 回収約{:.0}%", s.line_hit * 100.0, s.line_roi * 100.0)).unwrap_or_default();
-        t.draw(fb, x0, 34.0, &hit, 11.0, FG);
-        // 厳選があるレースでは、厳選以外の買い目を 50% 暗くして、厳選の買い目を目立たせる
-        let has_pick = p.p.iter().any(|&v| v >= SELECT_TH);
-        for (k, &i) in line_by_shown_prob(p).iter().enumerate() {
-            let x = x0 + (k / 3) as f32 * 98.0;
-            let y = 52.0 + (k % 3) as f32 * 17.0;
-            let dim_it = has_pick && !is_pick(p, i);
-            let (c1, c2) = if dim_it { (half_bright(FG), half_bright(DIM)) } else { (FG, DIM) };
-            t.draw(fb, x, y, &combo_text(perms, i), 14.0, c1);
-            t.draw(fb, x + 50.0, y + 2.0, &format!("{:.1}%", p.p[i] * 100.0), 11.0, c2);
-        }
-        draw_picks(fb, t, x0, 108.0, p, perms, direct);
+    if app.detail_page == 2 {
+        draw_racers(fb, t, r, &scr);
     } else {
-        let hit = ss.map(|s| format!("ボックス24点 的中 約{:.0}%", s.box_hit * 100.0)).unwrap_or_default();
-        t.draw(fb, x0, 34.0, &hit, 12.0, FG);
-        let mut four = p.four.clone();
-        four.sort();
-        let s: Vec<String> = four.iter().map(|b| (b + 1).to_string()).collect();
-        t.draw(fb, x0, 54.0, &format!("{} ボックス", s.join("・")), 16.0, FG);
-        let roi = ss.map(|s| format!("過去の回収率 約{:.0}%", s.box_roi * 100.0)).unwrap_or_default();
-        t.draw(fb, x0, 80.0, &roi, 11.0, DIM);
-        draw_picks(fb, t, x0, 108.0, p, perms, direct);
+        // 左: 6 艇
+        t.draw(fb, 25.0, 17.0, "級", 11.0, DIM);
+        t.draw_right(fb, 74.0, 17.0, "勝率", 11.0, DIM);
+        t.draw_right(fb, 112.0, 17.0, "3着内%", 11.0, DIM);
+        for j in 0..6 {
+            let y = 31 + j as i32 * 15;
+            let yf = y as f32 - 1.0;
+            let inset = p.four.contains(&j);
+            theme::entry_row(fb, y - 1, 117, 15, j, inset);
+            theme::flag(fb, t, 6, y, j as u32 + 1);
+            if scr.contains(&j) {
+                t.draw(fb, 25.0, yf, "欠場", 12.0, RED);
+                continue;
+            }
+            if let Some(b) = &r.boats[j] {
+                t.draw(fb, 25.0, yf, &b.grade, 12.0, FG);
+                t.draw_right(fb, 74.0, yf, &format!("{:.2}", b.nw), 12.0, FG);
+            }
+            t.draw_right(fb, 112.0, yf, &format!("{:.0}", p.top3[j] * 100.0), 12.0, if inset { HI } else { FG });
+        }
+        // 右: 星、本線またはボックス
+        let x0 = 124.0;
+        let (sc, col) = star_cell(p);
+        t.draw(fb, x0, 17.0, &sc, 14.0, col);
+        if direct {
+            t.draw(fb, x0 + 78.0, 18.0, "直前の予想", 11.0, GUIDE_BLUE);
+        }
+        if mark {
+            t.draw_right(fb, fb.w as f32 - 4.0, 17.0, "通知", 13.0, HI);
+        }
+        let ss = star_stat(pr, p.star);
+        if app.detail_page == 0 {
+            let hit = ss.map(|s| format!("本線6点 的中約{:.0}% 回収約{:.0}%", s.line_hit * 100.0, s.line_roi * 100.0)).unwrap_or_default();
+            t.draw(fb, x0, 34.0, &hit, 11.0, FG);
+            // 厳選があるレースでは、厳選以外の買い目を 50% 暗くして、厳選の買い目を目立たせる
+            let has_pick = p.p.iter().any(|&v| v >= SELECT_TH);
+            for (k, &i) in line_by_shown_prob(p).iter().enumerate() {
+                let x = x0 + (k / 3) as f32 * 98.0;
+                let y = 52.0 + (k % 3) as f32 * 17.0;
+                let dim_it = has_pick && !is_pick(p, i);
+                let (c1, c2) = if dim_it { (half_bright(FG), half_bright(DIM)) } else { (FG, DIM) };
+                t.draw(fb, x, y, &combo_text(perms, i), 14.0, c1);
+                t.draw(fb, x + 50.0, y + 2.0, &format!("{:.1}%", p.p[i] * 100.0), 11.0, c2);
+            }
+            draw_picks(fb, t, x0, 108.0, p, perms, direct);
+        } else {
+            let hit = ss.map(|s| format!("ボックス24点 的中 約{:.0}%", s.box_hit * 100.0)).unwrap_or_default();
+            t.draw(fb, x0, 34.0, &hit, 12.0, FG);
+            let mut four = p.four.clone();
+            four.sort();
+            let s: Vec<String> = four.iter().map(|b| (b + 1).to_string()).collect();
+            t.draw(fb, x0, 54.0, &format!("{} ボックス", s.join("・")), 16.0, FG);
+            let roi = ss.map(|s| format!("過去の回収率 約{:.0}%", s.box_roi * 100.0)).unwrap_or_default();
+            t.draw(fb, x0, 80.0, &roi, 11.0, DIM);
+            draw_picks(fb, t, x0, 108.0, p, perms, direct);
+        }
     }
+    theme::pages(fb, 268, 23, app.detail_page, DETAIL_PAGES);
     let note = if let Some(r) = res {
         let (txt, _) = result_mark(perms, Some(p), r);
         let line_ret = model::settle(perms, &p.line, r);
@@ -2476,11 +2569,12 @@ fn draw_detail(fb: &mut Fb, t: &Text, app: &App, ymd: &str, it: &Item, res: Opti
     if let Some(line) = odds_line(od, p, perms) {
         t.draw(fb, 2.0, 138.0, &line.0, 10.0, line.1);
     }
-    footer(fb, t, "B本線/ボックス E展開 I直前情報 Oオッズ S通知 Z←C→前後 Esc戻る H説明");
+    footer(fb, t, "Z←C→画面 F↑X↓前後 E展開 I直前情報 Oオッズ S通知 Esc戻る H説明");
 }
 
 /// 詳細の画面のオッズの行: 厳選の買い目ごとに「読んだオッズ → 予想した確定のオッズ、EV(確率 × 予想した確定のオッズ)」。
 fn odds_line(od: Option<&OddsState>, p: &Prediction, perms: &[[usize; 3]]) -> Option<(String, u16)> {
+    const DIM: u16 = theme::PALE;
     let od = od?;
     if od.pending {
         return Some(("オッズを読んでいます".into(), DIM));
@@ -2582,6 +2676,7 @@ fn about_rows() -> &'static Vec<(String, [String; 4])> {
 }
 
 fn draw_about(fb: &mut Fb, t: &Text, app: &App) {
+    const DIM: u16 = theme::PALE;
     let page = app.about_page.min(ABOUT_PAGES - 1);
     header(fb, t, app, &format!("アプリについて {}/{}", page + 1, ABOUT_PAGES));
     if page == 0 {
@@ -2638,9 +2733,9 @@ fn draw_settings(fb: &mut Fb, t: &Text, app: &App) {
     for (i, (name, val)) in rows.iter().enumerate() {
         let y = 18 + i as i32 * 15;
         if i == app.settings_sel {
-            fb.rect(0, y, fb.w as i32, 15, SEL);
+            theme::selected(fb, y, 15);
         }
-        t.draw(fb, 4.0, y as f32, name, if i == 1 || i == 3 { 11.0 } else { 13.0 }, FG);
+        t.draw(fb, theme::LANE + 2.0, y as f32, name, if i == 1 || i == 3 { 11.0 } else { 13.0 }, FG);
         t.draw_right(fb, fb.w as f32 - 4.0, y as f32, val, 13.0, HI);
     }
     let sleep_text = if sleep == 0 {
@@ -2747,13 +2842,14 @@ fn text_in_push(ti: &mut TextIn, c: char) {
 }
 
 fn draw_notify(fb: &mut Fb, t: &Text, app: &App) {
+    const DIM: u16 = theme::PALE;
     header(fb, t, app, "通知の送り先");
     for (i, (name, _)) in NOTIFY_ROWS.iter().enumerate() {
         let y = 18 + i as i32 * 15;
         if i == app.notify_sel {
-            fb.rect(0, y, fb.w as i32, 15, SEL);
+            theme::selected(fb, y, 15);
         }
-        t.draw(fb, 4.0, y as f32, name, 13.0, FG);
+        t.draw(fb, theme::LANE + 2.0, y as f32, name, 13.0, FG);
         t.draw_right(fb, fb.w as f32 - 4.0, y as f32, &notify_value(&app.ncfg, i), 13.0, HI);
     }
     let name = NOTIFY_ROWS[app.notify_sel.min(5)].1;
@@ -2822,6 +2918,7 @@ fn save_sample_actions(app: &mut App) {
 }
 
 fn draw_macro(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, perms: &[[usize; 3]], ymd: &str) {
+    const DIM: u16 = theme::PALE;
     match app.screen {
         Screen::MacroLoad => {
             header(fb, t, app, "マクロを読み込む(SD)");
@@ -2832,9 +2929,9 @@ fn draw_macro(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, perms: &[[usi
             for (i, (stem, n)) in app.load_names.iter().enumerate().skip(top).take(8) {
                 let y = 18 + (i - top) as i32 * 17;
                 if i == app.load_sel {
-                    fb.rect(0, y, fb.w as i32, 17, SEL);
+                    theme::selected(fb, y, 17);
                 }
-                t.draw(fb, 6.0, y as f32, n, 13.0, FG);
+                t.draw(fb, theme::LANE + 2.0, y as f32, n, 13.0, FG);
                 if macros::is_sample(stem) {
                     let w = t.width("サンプル", 11.0);
                     t.draw(fb, fb.w as f32 - w - 6.0, y as f32 + 2.0, "サンプル", 11.0, DIM);
@@ -2887,7 +2984,7 @@ fn draw_macro(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, perms: &[[usi
         let y = 18 + (i - app.mac_scroll) as i32 * 17;
         let sel = i == app.mac_sel;
         if sel {
-            fb.rect(0, y, fb.w as i32, 17, SEL);
+            theme::selected(fb, y, 17);
         }
         let yf = y as f32;
         if i < nc {
@@ -2895,7 +2992,7 @@ fn draw_macro(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, perms: &[[usi
             // 並びは 項目・値・比べ方(「★の数 3 以上」)。選んでいる所(0 項目、1 比べ方、2 値)を黄色に
             let op = if sel && app.mac_part == 1 { c.op.name() } else { c.op.text() };
             let parts = [(macros::field_name(c.field), 0u8), (c.value_text(), 2), (op.to_string(), 1)];
-            let mut x = 6.0;
+            let mut x = theme::LANE + 2.0;
             let (join, col) = match (i, c.or) {
                 (0, _) => ("IF", DIM),
                 (_, false) => ("AND", DIM),
@@ -2921,7 +3018,7 @@ fn draw_macro(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, perms: &[[usi
             }
         } else {
             let a = i - nc;
-            t.draw(fb, 6.0, yf, ACTION_NAMES[a], 12.0, FG);
+            t.draw(fb, theme::LANE + 2.0, yf, ACTION_NAMES[a], 12.0, FG);
             t.draw_right(fb, fb.w as f32 - 4.0, yf, if action_value(&app.mac.actions, a) { "する" } else { "しない" }, 13.0, HI);
         }
     }
@@ -2977,6 +3074,7 @@ fn draw_macro(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, perms: &[[usi
 
 /// 名前の入力の欄(画面の下)。確定した文字・打っているかな(下線)・変換中の文節(今の文節は色を変える)。
 fn draw_name_input(fb: &mut Fb, t: &Text, ni: &name_input::NameInput) {
+    const DIM: u16 = theme::PALE;
     let (y, size) = (fb.h as i32 - 40, 13.0_f32);
     fb.rect(0, y - 2, fb.w as i32, 40, BG);
     fb.rect(0, y - 2, fb.w as i32, 1, DIM);
@@ -3074,9 +3172,9 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
         vec![
             "キー操作".into(),
             "F↑ X↓: 選ぶ  Enter: 開く  Esc: 戻る".into(),
-            "Z← C→: 一覧で日付、詳細で前後のレース".into(),
+            "Z← C→: 一覧で日付、詳細で本線/ボックス/選手".into(),
             "Tab: 場→これから→時間順→黄色の★のみ".into(),
-            "T: 今日  A: 明日  B: 本線とボックス".into(),
+            "T: 今日  A: 明日  詳細の F↑ X↓: 前後のレース".into(),
             "S: 締切の5分前と3分前に、音と表示で知らせる".into(),
             "1〜6: 欠場の艇を入れて、予想し直す".into(),
             "M: 音 V: 音量 R: 再取得 P: 設定 Y: ゲーム".into(),
@@ -3144,7 +3242,7 @@ fn draw_help(fb: &mut Fb, t: &Text, app: &App, pr: &Params) {
     debug_assert_eq!(pages.len(), HELP_PAGES);
     let page = &pages[app.help_page.min(pages.len() - 1)];
     for (i, l) in page.iter().enumerate() {
-        t.draw(fb, 6.0, 20.0 + i as f32 * 17.0, l, 13.0, FG);
+        t.draw(fb, 6.0, 20.0 + i as f32 * 17.0, l, 13.0, if i == 0 { HI } else { FG });
     }
     footer(fb, t, &format!("Z←C→ ページ {}/{}  Esc戻る", app.help_page + 1, pages.len()));
 }
@@ -3482,7 +3580,7 @@ fn main() {
         race_sel: 0,
         frozen_from: None,
         scroll: 0,
-        show_box: false,
+        detail_page: 0,
         marks: HashSet::new(),
         alerted: HashSet::new(), auto_try: HashMap::new(), odds_try: HashMap::new(), jump_to: None, auto_hour: std::collections::VecDeque::new(),
         banner: None,
@@ -4064,9 +4162,10 @@ fn main() {
                     app.screen = Screen::Detail;
                 }
                 (Screen::Detail, KEY_ESC | KEY_BACKSPACE) => app.screen = Screen::Races,
-                (Screen::Detail, KEY_LEFT | KEY_Z | KEY_UP | KEY_F) => app.race_sel = app.race_sel.saturating_sub(1),
-                (Screen::Detail, KEY_RIGHT | KEY_C | KEY_DOWN | KEY_X) => app.race_sel += 1,
-                (Screen::Detail, KEY_B) => app.show_box = !app.show_box,
+                (Screen::Detail, KEY_UP | KEY_F) => app.race_sel = app.race_sel.saturating_sub(1),
+                (Screen::Detail, KEY_DOWN | KEY_X) => app.race_sel += 1,
+                (Screen::Detail, KEY_LEFT | KEY_Z) => app.detail_page = (app.detail_page + DETAIL_PAGES - 1) % DETAIL_PAGES,
+                (Screen::Detail, KEY_RIGHT | KEY_C) => app.detail_page = (app.detail_page + 1) % DETAIL_PAGES,
                 (Screen::Detail, KEY_I) => {
                     // 直前情報(展示のあとのページ)。今日と過去のレース。取るのは、押したレースの 1 ページ
                     if app.day_ofs > 0 {
@@ -4530,7 +4629,7 @@ mod scratched_before_tests {
     /// 画面の状態だけの App(試験用)。
     fn bare_app() -> App {
         App {
-            screen: Screen::Macro, back: Screen::Races, overlay_back: Screen::Venues, day_ofs: 0, venue_sel: 0, race_sel: 0, frozen_from: None, scroll: 0, show_box: false,
+            screen: Screen::Macro, back: Screen::Races, overlay_back: Screen::Venues, day_ofs: 0, venue_sel: 0, race_sel: 0, frozen_from: None, scroll: 0, detail_page: 0,
             marks: HashSet::new(), alerted: HashSet::new(), auto_try: HashMap::new(), odds_try: HashMap::new(), jump_to: None, auto_hour: std::collections::VecDeque::new(), banner: None, before_race: None, sim: None, before_goto_sim: false, sim_refetch: None, muted: false, vol: 1, status: Status::default(), help_page: 0,
             scratched: HashMap::new(), by_time: false, upcoming: false, only_b1: false, settings_sel: 0, about_page: 0, notifier: None, ncfg: notify::Config::default(), notify_sel: 0, text_in: None, banner_origin: None, banner_seen: None, banner_hold: false,
             mac: macros::Macro::default(), mac_stem: None, mac_on: false, mac_sel: 0, mac_part: 0, mac_scroll: 0, only_mac: false, input: None,
@@ -4831,7 +4930,7 @@ mod day_tests {
     fn days_go_from_a_week_ago_to_tomorrow() {
         let st = Store::default();
         let mut app = App {
-            screen: Screen::Venues, back: Screen::Venues, overlay_back: Screen::Venues, day_ofs: 0, venue_sel: 3, race_sel: 2, frozen_from: None, scroll: 1, show_box: false,
+            screen: Screen::Venues, back: Screen::Venues, overlay_back: Screen::Venues, day_ofs: 0, venue_sel: 3, race_sel: 2, frozen_from: None, scroll: 1, detail_page: 0,
             marks: HashSet::new(), alerted: HashSet::new(), auto_try: HashMap::new(), odds_try: HashMap::new(), jump_to: None, auto_hour: std::collections::VecDeque::new(), banner: None, before_race: None, sim: None, before_goto_sim: false, sim_refetch: None, muted: false, vol: 1, status: Status::default(), help_page: 0,
             scratched: HashMap::new(), by_time: false, upcoming: false, only_b1: false, settings_sel: 0, about_page: 0, notifier: None, ncfg: notify::Config::default(), notify_sel: 0, text_in: None, banner_origin: None, banner_seen: None, banner_hold: false,
             mac: macros::Macro::default(), mac_stem: None, mac_on: false, mac_sel: 0, mac_part: 0, mac_scroll: 0, only_mac: false,
@@ -4912,7 +5011,7 @@ mod preview {
         let mut store = Store::default();
         store.days.insert(ymd.clone(), Day { ymd: ymd.clone(), prog: vec![], table_asof: String::new(), items, results: Some(results) });
         let mut app = App {
-            screen: Screen::Macro, back: Screen::Venues, overlay_back: Screen::Macro, day_ofs: -1, venue_sel: 0, race_sel: 0, frozen_from: None, scroll: 0, show_box: false,
+            screen: Screen::Macro, back: Screen::Venues, overlay_back: Screen::Macro, day_ofs: -1, venue_sel: 0, race_sel: 0, frozen_from: None, scroll: 0, detail_page: 0,
             marks: HashSet::new(), alerted: HashSet::new(), auto_try: HashMap::new(), odds_try: HashMap::new(), jump_to: None, auto_hour: std::collections::VecDeque::new(), banner: None, before_race: None, sim: None, before_goto_sim: false, sim_refetch: None, muted: false, vol: 1, status: Status::default(), help_page: 6 - 1,
             scratched: HashMap::new(), by_time: false, upcoming: false, only_b1: false, settings_sel: 0, about_page: 0, notifier: None, ncfg: notify::Config::default(), notify_sel: 0, text_in: None, banner_origin: None, banner_seen: None, banner_hold: false,
             mac: macros::Macro { name: "A1in1".into(), conds: vec![
@@ -4974,6 +5073,66 @@ mod preview {
         app.only_mac = true;
         draw(&mut fb, &t, &mut app, &store, &pr, &perms);
         png(&fb, &out.join("races_macro_only.png"));
+        // 今日の開催場、レース一覧、詳細(締切までの残りがいろいろな場)
+        let sod = jst_now().1;
+        let mut live = store.days[&ymd].items.clone();
+        for (i, it) in live.iter_mut().enumerate() {
+            let at = sod + [60, 200, 600, 1500, 3000, 5000, 9000, 9000, 9000, -600, 7000, 8000][i];
+            it.race.venue = [3, 24, 12, 4, 5, 8, 10, 11, 13, 17, 24, 24][i];
+            it.race.deadline = format!("{:02}:{:02}", at / 3600, at / 60 % 60);
+        }
+        store.days.insert(today.clone(), Day { ymd: today.clone(), prog: vec![], table_asof: String::new(), items: live, results: None });
+        (app.day_ofs, app.only_mac, app.mac_on, app.scroll) = (0, false, false, 0);
+        for (name, screen, by_time, sel) in [("night_venues", Screen::Venues, false, 2), ("night_races", Screen::Races, true, 3), ("night_detail", Screen::Detail, true, 3)] {
+            (app.screen, app.by_time, app.venue_sel, app.race_sel) = (screen, by_time, sel, sel);
+            draw(&mut fb, &t, &mut app, &store, &pr, &perms);
+            png(&fb, &out.join(format!("{name}.png")));
+        }
+        for (page, name) in [(1, "night_box"), (2, "night_racers")] {
+            app.detail_page = page;
+            draw(&mut fb, &t, &mut app, &store, &pr, &perms);
+            png(&fb, &out.join(format!("{name}.png")));
+        }
+        app.detail_page = 0;
+        // 直前情報、展開ボードの「もし」と「事故」、アプリについて
+        let key = format!("{today}-3-1");
+        let info = before::BeforeInfo {
+            boats: (1..=6u8).map(|k| before::BoatInfo { frame: k, weight: Some(52.0), et: Some(6.7 + k as f64 / 100.0), tilt: Some(-0.5), parts: if k == 3 { vec!["リング×2".into(), "電気".into()] } else { vec![] }, ..Default::default() }).collect(),
+            start_exh: (1..=6u8).map(|k| before::StartExh { boat: k, course: if k == 5 { 6 } else if k == 6 { 5 } else { k }, st: Some(if k == 2 { -0.03 } else { 0.12 }), flag: (k == 2).then_some('F') }).collect(),
+            weather: before::Weather { weather: Some("晴".into()), wind: Some(3.0), wave: Some(2.0), air_temp: Some(9.0), ..Default::default() },
+        };
+        store.before.insert(key, BeforeState { info: Some(info), at: Some(Instant::now()), ..Default::default() });
+        app.before_race = Some((today.clone(), 3, 1, "江戸川".into()));
+        app.screen = Screen::Before;
+        draw(&mut fb, &t, &mut app, &store, &pr, &perms);
+        png(&fb, &out.join("night_before.png"));
+        app.screen = Screen::Sim;
+        let mut cx = sim_ctx_for(&store.days[&today].items[0], &today).unwrap();
+        for stage in [0, 1, 3, STAGE_IF, STAGE_RISK] {
+            (cx.sess.stage, cx.from_stage) = (stage, stage);
+            app.sim = Some(cx);
+            draw(&mut fb, &t, &mut app, &store, &pr, &perms);
+            png(&fb, &out.join(format!("night_sim{stage}.png")));
+            cx = app.sim.take().unwrap();
+        }
+        app.screen = Screen::About;
+        for page in 0..ABOUT_PAGES {
+            app.about_page = page;
+            draw(&mut fb, &t, &mut app, &store, &pr, &perms);
+            png(&fb, &out.join(format!("night_about{page}.png")));
+        }
+        // 番組表と直前情報を待っている間
+        (app.day_ofs, app.screen) = (-3, Screen::Venues);
+        draw(&mut fb, &t, &mut app, &store, &pr, &perms);
+        for (i, secs) in [0.3, 0.9, 1.5, 2.1].iter().enumerate() {
+            theme::night(&mut fb);
+            theme::waiting(&mut fb, &t, "番組表を待っています", *secs);
+            png(&fb, &out.join(format!("night_wait{i}.png")));
+        }
+        (app.day_ofs, app.by_time) = (-1, true);
+        app.screen = Screen::Races;
+        draw(&mut fb, &t, &mut app, &store, &pr, &perms);
+        png(&fb, &out.join("night_races_past.png"));
         // 展開ボードの場面。a は標準のまま、b は 4 号艇が早いスタート
         app.screen = Screen::Sim;
         for (case, st) in [("a", [0.16; 6]), ("b", [0.19, 0.20, 0.18, 0.08, 0.15, 0.17])] {

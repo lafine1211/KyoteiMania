@@ -101,7 +101,11 @@ pub fn sjis(bytes: &[u8]) -> String {
 #[derive(Clone, Debug, Default)]
 pub struct Boat {
     pub toban: u32,
+    /// 番組表の氏名(4 文字まで)。
     pub name: String,
+    /// 期別成績の氏名(省略なし)と、女子か。期別成績にない選手は、空と None。
+    pub full: String,
+    pub female: Option<bool>,
     pub age: f64,
     pub weight: f64,
     pub grade: String,
@@ -184,6 +188,7 @@ pub fn parse_program(text: &str) -> Vec<Race> {
                 l2: f(11),
                 motor2: f(13),
                 boat2: f(15),
+                ..Default::default()
             });
         }
     }
@@ -220,6 +225,7 @@ pub struct Course {
 
 #[derive(Clone, Debug, Default)]
 pub struct Racer {
+    pub name: String,                 // 字の間の空白は除く
     pub avg_st: Option<f64>,          // 92 バイト以上の行
     pub sex: Option<f64>,             // 386 バイト以上の行(コース別成績つき)
     pub ability: Option<f64>,         // 今期の能力指数(100 倍)、同じ行
@@ -246,7 +252,8 @@ pub fn parse_fan(raw: &[u8]) -> HashMap<u32, Racer> {
             continue;
         }
         let toban: u32 = std::str::from_utf8(&line[..4]).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-        let mut r = Racer { avg_st: num(&line[79..82], 100.0), ..Default::default() };
+        let name = sjis(&line[4..20]).split_whitespace().collect::<String>();
+        let mut r = Racer { name, avg_st: num(&line[79..82], 100.0), ..Default::default() };
         if line.len() >= 386 {
             r.sex = num(&line[48..49], 1.0);
             r.ability = num(&line[170..174], 1.0);
@@ -761,5 +768,21 @@ mod maintenance_tests {
         assert!(is_race_page(html, "20261222", 1, 5));
         assert!(!is_race_page(html, "20261222", 1, 6));
         assert!(!is_race_page("<html><body>メンテナンス中</body></html>", "20261222", 1, 5));
+    }
+}
+
+#[cfg(test)]
+mod racer_name_tests {
+    use super::*;
+
+    #[test]
+    fn the_period_file_gives_the_full_name_and_the_sex() {
+        let mut line = vec![b' '; 420];
+        line[..4].copy_from_slice(b"4999");
+        let (name, _, _) = encoding_rs::SHIFT_JIS.encode("競艇\u{3000}\u{3000}花子郎\u{3000}");
+        line[4..20].copy_from_slice(&name);
+        line[48] = b'2';
+        let r = parse_fan(&line).remove(&4999).unwrap();
+        assert_eq!((r.name.as_str(), r.sex), ("競艇花子郎", Some(2.0)));
     }
 }
