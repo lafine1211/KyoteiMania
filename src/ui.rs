@@ -310,6 +310,12 @@ pub fn tone_wav(freqs: &[(f32, u32)], volume: f32) -> Vec<u8> {
             pcm.push((v * 20000.0) as i16);
         }
     }
+    wav(&pcm)
+}
+
+/// 22,050 Hz、1 チャンネル、16 ビットの WAV にする。
+pub fn wav(pcm: &[i16]) -> Vec<u8> {
+    let rate = 22050u32;
     let data_len = (pcm.len() * 2) as u32;
     let mut w = Vec::with_capacity(44 + data_len as usize);
     w.extend_from_slice(b"RIFF");

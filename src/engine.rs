@@ -5,7 +5,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
-const RATE: u32 = 22050;
+pub const RATE: u32 = 22050;
 /// 1 回に作る長さ(標本の数。約 10 ミリ秒)。
 const CHUNK: usize = 220;
 /// 回転の高さ 1.0 のときの、爆発の回数(毎秒)。2 気筒 2 サイクルの 6,600 回転ほど。
@@ -102,32 +102,38 @@ fn player() -> Option<Child> {
         .or_else(|| spawn("aplay", &["-q", "-t", "raw", "-f", "S16_LE", "-r", &rate, "-c", "1", "--buffer-time", "60000", "-"]))
 }
 
+/// 再生プログラムと、波形を流し込む管。
+pub fn open_player() -> Option<(Child, std::process::ChildStdin)> {
+    let mut child = player()?;
+    let pipe = child.stdin.take()?;
+    // 管にたまる量を小さくする(初めの大きさのままでは、1 秒以上遅れて聞こえる)
+    #[cfg(target_os = "linux")]
+    unsafe {
+        use std::os::fd::AsRawFd;
+        libc::fcntl(pipe.as_raw_fd(), libc::F_SETPIPE_SZ, 4096);
+    }
+    Some((child, pipe))
+}
+
 fn run(sh: Arc<Shared>) {
-    let Some(mut child) = player() else { return };
-    if let Some(mut pipe) = child.stdin.take() {
-        // 管にたまる量を小さくする(初めの大きさのままでは、1 秒以上遅れて聞こえる)
-        #[cfg(target_os = "linux")]
-        unsafe {
-            use std::os::fd::AsRawFd;
-            libc::fcntl(pipe.as_raw_fd(), libc::F_SETPIPE_SZ, 4096);
+    let Some((mut child, mut pipe)) = open_player() else { return };
+    let (mut syn, mut buf) = (Synth::new(), Vec::with_capacity(CHUNK * 2));
+    let mut tail = 0;
+    // 止めるときは、約 0.7 秒かけて消す
+    while tail < 70 {
+        let get = |a: &AtomicU32| f32::from_bits(a.load(Ordering::Relaxed));
+        let (mut rev, mut gain) = (get(&sh.rev), get(&sh.gain));
+        if sh.stop.load(Ordering::Relaxed) {
+            tail += 1;
+            rev *= 0.6;
+            gain *= if tail < 30 { 0.6 } else { 0.0 };
         }
-        let (mut syn, mut buf) = (Synth::new(), Vec::with_capacity(CHUNK * 2));
-        let mut tail = 0;
-        // 止めるときは、約 0.7 秒かけて消す
-        while tail < 70 {
-            let get = |a: &AtomicU32| f32::from_bits(a.load(Ordering::Relaxed));
-            let (mut rev, mut gain) = (get(&sh.rev), get(&sh.gain));
-            if sh.stop.load(Ordering::Relaxed) {
-                tail += 1;
-                rev *= 0.6;
-                gain *= if tail < 30 { 0.6 } else { 0.0 };
-            }
-            syn.chunk(rev, gain, &mut buf);
-            if pipe.write_all(&buf).is_err() {
-                break;
-            }
+        syn.chunk(rev, gain, &mut buf);
+        if pipe.write_all(&buf).is_err() {
+            break;
         }
     }
+    drop(pipe); // 閉じると、再生プログラムが終わる
     let _ = child.wait();
 }
 

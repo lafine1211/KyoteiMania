@@ -5,6 +5,7 @@
 
 mod anthy;
 mod before;
+mod bgm;
 mod board;
 mod deadline;
 mod dev;
@@ -20,6 +21,7 @@ mod quiz;
 mod romaji;
 mod start_game;
 mod theme;
+mod title;
 mod ui;
 
 use data::{Race, Racer};
@@ -157,6 +159,9 @@ fn next_sleep(cur: u32, dir: i32) -> u32 {
 fn sleep_label(s: u32) -> String {
     if s == 0 { "しない".into() } else { format!("{s}秒") }
 }
+/// 消音と、音量の番号(VOLUMES)。次の起動でも、そのまま使う。
+static MUTED: AtomicBool = AtomicBool::new(false);
+static VOLUME: AtomicU32 = AtomicU32::new(VOL_START);
 /// 設定を「する」に変えた直後に立てる。読み込み済みの番組表と表を、SDに書き直す。
 static RESAVE: AtomicBool = AtomicBool::new(false);
 
@@ -177,6 +182,9 @@ fn load_settings() {
         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b) {
             CACHE_SD.store(v.get("cache_sd").and_then(|x| x.as_bool()).unwrap_or(false), Ordering::SeqCst);
             WIFI_RESET.store(v.get("wifi_reset").and_then(|x| x.as_bool()).unwrap_or(false), Ordering::SeqCst);
+            MUTED.store(v.get("muted").and_then(|x| x.as_bool()).unwrap_or(false), Ordering::SeqCst);
+            let vol = v.get("volume").and_then(|x| x.as_u64()).map(|x| x as u32).unwrap_or(VOL_START);
+            VOLUME.store(if (vol as usize) < VOLUMES.len() { vol } else { VOL_START }, Ordering::SeqCst);
             let s = v.get("sleep_secs").and_then(|x| x.as_u64()).map(|x| x as u32).unwrap_or(30);
             SLEEP_SECS.store(if SLEEP_CHOICES.contains(&s) { s } else { 30 }, Ordering::SeqCst);
         }
@@ -188,13 +196,13 @@ fn load_settings() {
     }
 }
 
-/// 設定を書くのは、設定の画面で変えたときだけ。
+/// 設定を書くのは、設定の画面、消音、音量で変えたときだけ。
 fn save_settings() {
     let p = settings_path();
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    let _ = std::fs::write(p, serde_json::json!({ "cache_sd": CACHE_SD.load(Ordering::SeqCst), "wifi_reset": WIFI_RESET.load(Ordering::SeqCst), "sleep_secs": SLEEP_SECS.load(Ordering::SeqCst) }).to_string());
+    let _ = std::fs::write(p, serde_json::json!({ "cache_sd": CACHE_SD.load(Ordering::SeqCst), "wifi_reset": WIFI_RESET.load(Ordering::SeqCst), "sleep_secs": SLEEP_SECS.load(Ordering::SeqCst), "muted": MUTED.load(Ordering::SeqCst), "volume": VOLUME.load(Ordering::SeqCst) }).to_string());
 }
 
 /// 番組表と、選手と場の表の置き場所。設定に従う。
@@ -1214,6 +1222,8 @@ fn macro_day_result(app: &App, day: &Day, perms: &[[usize; 3]]) -> macros::DayRe
 }
 
 const VOLUMES: [f32; 3] = [0.3, 0.6, 1.0];
+/// 初めて使うときの音量の番号。
+const VOL_START: u32 = 1;
 
 
 fn deadline_sec(r: &Race) -> Option<i64> {
@@ -3553,6 +3563,8 @@ fn main() {
         eprintln!("kyoteimania: font not found: {FONT_PATH}");
         std::process::exit(1);
     };
+    let (muted, vol) = (MUTED.load(Ordering::SeqCst), VOLUME.load(Ordering::SeqCst) as usize);
+    let music = (!muted).then(|| bgm::Bgm::start(VOLUMES[vol]));
     let pr = model::params();
     let perms = model::perms();
     let mut keys = Keys::open();
@@ -3585,8 +3597,8 @@ fn main() {
         alerted: HashSet::new(), auto_try: HashMap::new(), odds_try: HashMap::new(), jump_to: None, auto_hour: std::collections::VecDeque::new(),
         banner: None,
         before_race: None, sim: None, before_goto_sim: false, sim_refetch: None,
-        muted: false,
-        vol: 1,
+        muted,
+        vol,
         status: read_status(),
         help_page: 0,
         scratched: HashMap::new(),
@@ -3620,6 +3632,8 @@ fn main() {
             app.mac_on = true;
         }
     }
+    // 番組表は、この間も別のスレッドで読んでいる
+    title::play(&mut fb, &text, &mut keys, music, || STOP.load(Ordering::SeqCst));
     let mut history_at = Instant::now() - Duration::from_secs(3600);
     let mut backlight = Backlight::new();
     let mut engine = engine::Engine::default();
@@ -3789,9 +3803,15 @@ fn main() {
             }
             match (app.screen, k) {
                 (_, KEY_Q) => STOP.store(true, Ordering::SeqCst),
-                (_, KEY_M) => app.muted = !app.muted,
+                (_, KEY_M) => {
+                    app.muted = !app.muted;
+                    MUTED.store(app.muted, Ordering::SeqCst);
+                    save_settings();
+                }
                 (_, KEY_V) => {
                     app.vol = (app.vol + 1) % VOLUMES.len();
+                    VOLUME.store(app.vol as u32, Ordering::SeqCst);
+                    save_settings();
                     // ミニゲームで走っている間は、唸りの大きさで分かるので、確認の音は鳴らさない
                     if !app.muted && !(app.screen == Screen::Game && app.game.running()) {
                         play(SOUND_CHECK, VOLUMES[app.vol]);
@@ -5120,6 +5140,10 @@ mod preview {
             app.about_page = page;
             draw(&mut fb, &t, &mut app, &store, &pr, &perms);
             png(&fb, &out.join(format!("night_about{page}.png")));
+        }
+        for (i, secs) in [0.3, 0.6, 0.9, 1.2, 1.5, 1.9, 2.8, 3.7].iter().enumerate() {
+            title::draw(&mut fb, &t, *secs, *secs);
+            png(&fb, &out.join(format!("title{i}.png")));
         }
         // 番組表と直前情報を待っている間
         (app.day_ofs, app.screen) = (-3, Screen::Venues);

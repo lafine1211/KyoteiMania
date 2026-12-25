@@ -1,8 +1,10 @@
-//! 画面の CG(ナイターのボートレース場)を描く。アプリには、描いた結果だけを入れる。同じ場面の部品と光で、3 種類を描く。
+//! 画面の CG(ナイターのボートレース場)を描く。アプリには、描いた結果だけを入れる。同じ場面の部品と光で描く。
 //!   rustc -O -o cg scripts/cg.rs
 //!   ./cg menu 10  | gzip -9 -n > model/menu_bg.gz      ゲームのメニューの背景(320×170 の RGB565)
 //!   ./cg water 6  | gzip -9 -n > model/board_water.gz  展開を見せる画面の水面(320×138 の RGB565)
 //!   ./cg pieces 8 | gzip -9 -n > model/board_pieces.gz 斜め上から見た艇(32 方向)とターンマーク(形式は draw_pieces)
+//!   ./cg title 10 | gzip -9 -n > model/title_bg.gz     起動の画面の背景(320×170 の RGB565)
+//!   ./cg side 10  | gzip -9 -n > model/title_boats.gz  真横から見た艇の、大・中・小(形式は draw_side)
 //! 2 つ目の引数は、1 画素あたりの光線の数の平方根。
 use std::io::Write;
 use std::ops::{Add, Mul, Sub};
@@ -172,6 +174,11 @@ enum Only {
     Nothing,
     Boat(Boat),
     Mark,
+    /// 艇とターンマークのないレース場。
+    Venue,
+}
+fn venue_only() -> bool {
+    matches!(ONLY.get(), Only::Venue)
 }
 thread_local! {
     static ONLY: std::cell::Cell<Only> = const { std::cell::Cell::new(Only::All) };
@@ -187,7 +194,7 @@ fn mark_sdf(p: V) -> (f64, Mat) {
 
 fn scene(p: V) -> (f64, Mat) {
     match ONLY.get() {
-        Only::All => {}
+        Only::All | Only::Venue => {}
         Only::Nothing => return (1e9, Mat::Pole),
         Only::Boat(b) => return boat_sdf(&b, p),
         Only::Mark => return mark_sdf(p),
@@ -198,12 +205,14 @@ fn scene(p: V) -> (f64, Mat) {
             best = (d, m);
         }
     };
-    for b in &BOATS {
-        let (d, m) = boat_sdf(b, p);
+    if !venue_only() {
+        for b in &BOATS {
+            let (d, m) = boat_sdf(b, p);
+            add(d, m);
+        }
+        let (d, m) = mark_sdf(p);
         add(d, m);
     }
-    let (d, m) = mark_sdf(p);
-    add(d, m);
     // スタンド: 段のある観客席、上の階、屋根
     let s = p - V(38.0, 0.0, 92.0);
     let tier = ((s.2 + 8.0) / 1.6).floor().clamp(0.0, 6.0) * 0.9;
@@ -403,6 +412,9 @@ fn shade(p: V, d: V, m: Mat, t: f64) -> V {
 
 /// 引き波: 艇の後ろに残る白い泡(0〜1)。旋回の道すじに沿う。
 fn foam(x: f64, z: f64) -> f64 {
+    if venue_only() {
+        return 0.0;
+    }
     let mut best = 0.0f64;
     for b in &BOATS {
         // 旋回の中心(ターンマーク)のまわりの角度で、後ろの長さを測る
@@ -441,6 +453,9 @@ fn water_normal(x: f64, z: f64, t: f64) -> V {
 
 /// 水しぶき: 艇の後ろと外側に上がる霧。光線に沿って濃さを足す。
 fn spray(o: V, d: V, tmax: f64) -> (f64, V) {
+    if venue_only() {
+        return (1.0, V(0.0, 0.0, 0.0));
+    }
     let mut thru = 1.0;
     let mut c = V(0.0, 0.0, 0.0);
     let (a, b) = (7.0, tmax.min(32.0));
@@ -561,13 +576,22 @@ fn rgb565(img: &[[f64; 4]], w: usize, gain: f64) -> Vec<u8> {
 
 fn draw_menu(ss: usize) -> Vec<u8> {
     // 水面に近い目の高さで、ターンマークを右に置く(左はメニューの札が入る)
-    let eye = V(-1.6, 1.75, 3.2);
-    let look = (V(-1.35, 2.35, 14.0) - eye).unit();
+    view(ss, Only::All, V(-1.6, 1.75, 3.2), V(-1.35, 2.35, 14.0))
+}
+
+fn draw_title(ss: usize) -> Vec<u8> {
+    // 空を広く取り(題が入る)、手前の水面を艇が横切る
+    view(ss, Only::Venue, V(9.0, 2.4, 3.2), V(9.6, 3.8, 14.0))
+}
+
+/// `eye` から `to` を見た、画面いっぱいの絵。
+fn view(ss: usize, only: Only, eye: V, to: V) -> Vec<u8> {
+    let look = (to - eye).unit();
     let right = V(look.2, 0.0, -look.0).unit();
     let up = V(look.1 * right.2, look.2 * right.0 - look.0 * right.2, -look.1 * right.0);
     let up = if up.1 < 0.0 { up * -1.0 } else { up };
     let half = W as f64 / 2.0 * 1.18;
-    let img = render(W, H, ss, Only::All, |x, y| {
+    let img = render(W, H, ss, only, |x, y| {
         let d = (look + right * ((x - W as f64 / 2.0) / half) + up * ((H as f64 / 2.0 - y) / half)).unit();
         let c = trace(eye, d);
         [c.0, c.1, c.2, 1.0]
@@ -631,6 +655,37 @@ fn draw_pieces(ss: usize) -> Vec<u8> {
     out
 }
 
+/// 真横から見た、右へ走る艇。水面から上だけ。112×44 画素の大(1m が 30 画素)、86×35 画素の中(23 画素)、64×26 画素の小(17 画素)。
+/// 1 画素は、draw_pieces の艇と同じ 3 バイト。
+fn draw_side(ss: usize) -> Vec<u8> {
+    let byte = |v: f64| (v * 255.0).round().clamp(0.0, 255.0) as u8;
+    let mut out = vec![];
+    for (w, h, scale) in [(112, 44, 30.0), (86, 35, 23.0), (64, 26, 17.0)] {
+        let one = |no: usize| {
+            render(w, h, ss, Only::Boat(Boat { no, x: 0.0, z: 0.0, dir: 0.0, bank: 0.0 }), |x, y| {
+                // 少し上から見下ろす、平行な光線
+                let (s, c) = 11f64.to_radians().sin_cos();
+                let d = V(0.0, -s, c);
+                let (sx, sy) = ((x - w as f64 / 2.0) / scale, (h as f64 - 5.0 - y) / scale);
+                let o = V(sx, c * sy, s * sy) - d * 12.0;
+                match march(o, d, 40.0) {
+                    Some((t, m)) if (o + d * t).1 > -0.02 => {
+                        let c = shade(o + d * t, d, m, t);
+                        [(c.0 + c.1 + c.2) / 3.0, 0.0, 0.0, 1.0]
+                    }
+                    _ => [0.0; 4],
+                }
+            })
+        };
+        for (a, b) in one(6).iter().zip(one(7).iter()) {
+            let n = a[3].max(1e-9);
+            let (p, q) = (tone(a[0] / n, 0.8), tone(b[0] / n, 0.8));
+            out.extend([byte(p), byte(q - p), byte(a[3])]);
+        }
+    }
+    out
+}
+
 fn main() {
     let arg: Vec<String> = std::env::args().collect();
     let ss: usize = arg.get(2).and_then(|a| a.parse().ok()).unwrap_or(4);
@@ -638,8 +693,10 @@ fn main() {
         Some("menu") => draw_menu(ss),
         Some("water") => draw_water(ss),
         Some("pieces") => draw_pieces(ss),
+        Some("title") => draw_title(ss),
+        Some("side") => draw_side(ss),
         _ => {
-            eprintln!("使い方: cg menu|water|pieces [光線の数の平方根]");
+            eprintln!("使い方: cg menu|water|pieces|title|side [光線の数の平方根]");
             std::process::exit(2);
         }
     };

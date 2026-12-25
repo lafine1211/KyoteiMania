@@ -11,7 +11,7 @@ const DIRS: usize = 32;
 /// ターンマークの絵の幅。底の中心は、左から 14、上から 26。
 const MARK_W: usize = 28;
 
-fn unpack_gz(gz: &[u8]) -> Vec<u8> {
+pub fn unpack_gz(gz: &[u8]) -> Vec<u8> {
     use std::io::Read;
     let mut b = vec![];
     let _ = flate2::read::GzDecoder::new(gz).read_to_end(&mut b);
