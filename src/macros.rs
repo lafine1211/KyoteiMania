@@ -45,9 +45,9 @@ pub enum Field {
     Bottom2,
     /// 軸が1着で、2・3着が4艇の残りの 3 艇、の 6 通りの確率の合計。
     AxisLine,
-    /// 本日の的中の目安の水準(全レースの 1 日分を、普段と比べたもの)。
+    /// 廃止: 本日の目安(全レース)。古いマクロと共有コードを読むために残す(`migrate` で読み替える)。
     DayGuide,
-    /// 本日の的中の目安の水準(黄色の★のレースの 1 日分。5 本に満たない日は、どれにも当てはまらない)。
+    /// 廃止: 本日の目安(黄色の★)。同じ扱い。
     YellowGuide,
     // ---- 直前情報の項目(直前情報を取ったレースだけ。取っていないレースは、条件を満たさない) ----
     /// 展示タイム(秒)。
@@ -132,12 +132,12 @@ pub fn all_fields() -> Vec<Field> {
         v[i] = Field::YellowN;
     }
     let at = v.iter().position(|f| *f == Field::InFour).map(|i| i + 1).unwrap_or(v.len());
-    // 「本日の目安(黄色の★)」は廃止(番号だけ、古い共有コードを読むために残す)
-    for (k, f) in NEW_FIELDS.iter().filter(|f| **f != Field::YellowGuide).enumerate() {
+    // 「本日の目安」の 2 つは廃止(番号だけ、古い共有コードを読むために残す)
+    for (k, f) in NEW_FIELDS.iter().filter(|f| !matches!(f, Field::DayGuide | Field::YellowGuide)).enumerate() {
         v.insert(at + k, *f);
     }
     // 厳選の点数は、新しい項目の後ろ(直前の予想の点数は、直前の予想の本線の確率の次)
-    let at = v.iter().position(|f| *f == Field::DayGuide).map(|i| i + 1).unwrap_or(v.len());
+    let at = v.iter().position(|f| *f == Field::AxisLine).map(|i| i + 1).unwrap_or(v.len());
     v.insert(at, Field::Picks);
     v.extend(late_fields());
     let at = v.iter().position(|f| *f == Field::DPLine).map(|i| i + 1).unwrap_or(v.len());
@@ -149,17 +149,8 @@ pub fn all_fields() -> Vec<Field> {
     v
 }
 
-/// 本日の的中の目安の水準(画面では「低め・普段並み・高め」)。
+/// 廃止した「本日の目安」の値の名前(古い共有コードを読むため)。
 pub const LEVELS: [&str; 3] = ["低め", "普段並み", "高め"];
-
-/// 水準を、選ぶ値の番号にする。
-pub fn level_index(l: crate::model::Level) -> f64 {
-    match l {
-        crate::model::Level::Low => 0.0,
-        crate::model::Level::Normal => 1.0,
-        crate::model::Level::High => 2.0,
-    }
-}
 
 pub const GRADES: [&str; 8] = ["SG", "G1", "G2", "G3", "女子戦", "ルーキー", "マスターズ", "一般"];
 pub const CLASSES: [&str; 5] = ["優勝", "準優", "特選", "予選", "一般"];
@@ -504,8 +495,6 @@ pub struct RaceView<'a> {
     /// 節のグレード(表の値: SG、G1、G2、G3、Lady、Venus、Rookie、Takumi、Ippan)。
     pub grade: &'a str,
     pub perms: &'a [[usize; 3]],
-    /// その日の的中の目安の水準(全レース、黄色の★のレース)。分からない・本数が足りないときは None。
-    pub day_level: Option<crate::model::Level>,
     /// 直前情報(取っていないレースは None)。
     pub late: Option<&'a Late>,
 }
@@ -581,8 +570,7 @@ impl RaceView<'_> {
                 let ax = p.axis()?;
                 pct(self.perms.iter().enumerate().filter(|(_, c)| c[0] == ax && c.iter().all(|j| p.four.contains(j))).map(|(i, _)| p.p[i]).sum())
             }
-            DayGuide => level_index(self.day_level?),
-            YellowGuide => return None, // 廃止(古いマクロは、読み込むときに読み替える)
+            DayGuide | YellowGuide => return None, // 廃止(古いマクロは、読み込むときに読み替える)
             BoatGrade(l) => {
                 let g = boat(l)?.grade.clone();
                 BOAT_GRADES.iter().position(|x| *x == g)? as f64
@@ -739,7 +727,18 @@ pub fn load(stem: &str) -> Result<Macro, String> {
 
 /// 前の版にあった「黄色の★(はい・いいえ)」と「本日の目安(黄色の★)」の条件を、前日の黄色の★の数に読み替える。
 /// 「黄色の★ はい」は 1 以上、「いいえ」は 0。目安は数に直せないので、1 以上(黄色の★のあるレース)にする。
+/// 「本日の目安(全レース)」は、条件がなかったのと同じ選び方になるように読み替える。かっこの数を変えないため、条件は消さない。
+/// OR でつながっていれば、その相手と同じ条件に、そうでなければ、予想のある全レースが当てはまる「前日の★の数 1 以上」にする。
 pub fn migrate(m: &mut Macro) {
+    let of = |c: Option<&Cond>| c.filter(|c| !matches!(c.field, Field::DayGuide | Field::Yellow | Field::YellowGuide)).map(|c| (c.field, c.op, c.value));
+    for i in 0..m.conds.len() {
+        if m.conds[i].field == Field::DayGuide {
+            let prev = if i > 0 && m.conds[i].or { of(m.conds.get(i - 1)) } else { None };
+            let next = of(m.conds.get(i + 1).filter(|n| n.or));
+            let c = &mut m.conds[i];
+            (c.field, c.op, c.value) = prev.or(next).unwrap_or((Field::Star, Op::Ge, 1.0));
+        }
+    }
     for c in m.conds.iter_mut() {
         match c.field {
             Field::Yellow => {
@@ -769,7 +768,7 @@ pub struct DayResult {
     pub line_ret: f64,
     pub box_hits: u32,
     pub box_ret: f64,
-    /// 当てはまったレースの、本線の的中確率の合計(的中の目安の線に使う)。古い記録にはない。
+    /// 当てはまったレースの、本線の的中確率の合計(実際の的中率と比べるために出す)。古い記録にはない。
     #[serde(default)]
     pub p_sum: f64,
     /// 厳選のあるレースの数、そのうち厳選が当たったレースの数、厳選の買い目の数と払戻(100 円ごと)。古い記録にはない。
@@ -1183,11 +1182,11 @@ mod tests {
     }
 
     #[test]
-    fn spread_axis_top3_and_day_level_conditions() {
+    fn spread_axis_and_top3_conditions() {
         let perms = crate::model::perms();
         let (r, p) = (race(), pred(&perms));
         let c = |f, op, value| Cond { field: f, op, value, or: false, open: 0, close: 0 };
-        let v = RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, day_level: Some(crate::model::Level::High), late: None };
+        let v = RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, late: None };
         // 4位 0.46、5位 0.20、6位 0.12: 差 26、4位と5・6位の平均 0.16 の差 30、5・6位の平均 16
         assert!(v.matches_cond(&c(Field::Spread45, Op::Ge, 26.0)) && !v.matches_cond(&c(Field::Spread45, Op::Ge, 28.0)));
         assert!(v.matches_cond(&c(Field::Spread4B, Op::Ge, 30.0)) && !v.matches_cond(&c(Field::Spread4B, Op::Ge, 32.0)));
@@ -1200,16 +1199,13 @@ mod tests {
         assert!(!v.matches_cond(&c(Field::InTop3, Op::Eq, 4.0)) && v.matches_cond(&c(Field::InTop3, Op::Ne, 4.0)));
         assert!(v.matches_cond(&c(Field::InFour, Op::Eq, 4.0)));
         assert!(!v.matches_cond(&c(Field::InTop3, Op::Eq, 6.0)));
-        // 本日の目安(全レース)。水準が分からない日(レースが 5 本に満たない等)は、どちらの比べ方でも当てはまらない
-        assert!(v.matches_cond(&c(Field::DayGuide, Op::Eq, 2.0)) && !v.matches_cond(&c(Field::DayGuide, Op::Eq, 0.0)));
-        let nv = RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, day_level: None, late: None };
-        assert!(!nv.matches_cond(&c(Field::DayGuide, Op::Eq, 1.0)) && !nv.matches_cond(&c(Field::DayGuide, Op::Ne, 1.0)));
-        // 廃止した「本日の目安(黄色の★)」は、どのレースにも当てはまらない
+        // 廃止した「本日の目安」は、どのレースにも当てはまらない(読み込むときに読み替える)
+        assert!(!v.matches_cond(&c(Field::DayGuide, Op::Eq, 2.0)) && !v.matches_cond(&c(Field::DayGuide, Op::Ne, 2.0)));
         assert!(!v.matches_cond(&c(Field::YellowGuide, Op::Eq, 0.0)) && !v.matches_cond(&c(Field::YellowGuide, Op::Ne, 2.0)));
         // 欠場の艇がいる(下位が 2 艇に満たない)ときは、絞れ具合は分からない
         let mut q = pred(&perms);
         q.raw_top3[5] = 0.0;
-        let sv = RaceView { race: &r, pred: Some(&q), grade: "G1", perms: &perms, day_level: None, late: None };
+        let sv = RaceView { race: &r, pred: Some(&q), grade: "G1", perms: &perms, late: None };
         assert!(!sv.matches_cond(&c(Field::Spread45, Op::Ge, 0.0)));
     }
 
@@ -1220,7 +1216,7 @@ mod tests {
         let (r, p) = (race(), pred(&perms));
         let m = Macro { name: "EV".into(), conds: vec![Cond { field: Field::DEv, op: Op::Ge, value: 1.0, or: false, open: 0, close: 0 }], actions: Actions::default() };
         fn view<'a>(r: &'a Race, p: &'a Prediction, perms: &'a [[usize; 3]], late: Option<&'a Late>) -> RaceView<'a> {
-            RaceView { race: r, pred: Some(p), grade: "G1", perms, day_level: None, late }
+            RaceView { race: r, pred: Some(p), grade: "G1", perms, late }
         }
         let mut l = Late { et: [None; 6], wind: None, wave: None, stab: false, changed: false, pred: Some(p.clone()), ev: None, seq: 1 };
         assert!(!view(&r, &p, &perms, None).matches(&m) && view(&r, &p, &perms, None).may_match(&m), "直前情報の前");
@@ -1245,13 +1241,13 @@ mod tests {
         assert_eq!(&f[pick_at + PICK_FIELDS.len()..], &EV_FIELDS, "EV の項目は、そのあとに続ける");
         // 画面の並びには、新しい項目が 4艇に入る艇番の次に入り、項目は全部で同じ
         let ui = all_fields();
-        // 画面の項目は、共有コードの表より 2 つ少ない(「黄色の★(はい・いいえ)」と「本日の目安(黄色の★)」は、画面から外した)
-        assert_eq!(ui.len(), f.len() - 2);
-        assert!(!ui.contains(&Field::Yellow) && !ui.contains(&Field::YellowGuide));
+        // 画面の項目は、共有コードの表より 3 つ少ない(「黄色の★(はい・いいえ)」と「本日の目安」の 2 つは、画面から外した)
+        assert_eq!(ui.len(), f.len() - 3);
+        assert!(!ui.contains(&Field::Yellow) && !ui.contains(&Field::DayGuide) && !ui.contains(&Field::YellowGuide));
         assert!(ui.contains(&Field::YellowN) && ui.contains(&Field::DYellowN));
         assert_eq!(ui[1], Field::YellowN, "黄色の★の数は、★の数の次");
         assert_eq!(ui[13], Field::Axis);
-        assert!(NEW_FIELDS.iter().filter(|x| **x != Field::YellowGuide).all(|x| ui.contains(x)));
+        assert!(NEW_FIELDS.iter().filter(|x| !matches!(x, Field::DayGuide | Field::YellowGuide)).all(|x| ui.contains(x)));
         assert!(PICK_FIELDS.iter().all(|x| ui.contains(x)));
         let at = ui.iter().position(|x| *x == Field::DPicks).unwrap();
         assert_eq!(ui[at + 1], Field::DEv, "直前の EV は、直前の厳選の点数の次");
@@ -1259,7 +1255,7 @@ mod tests {
         let m = Macro {
             name: "絞れた".into(),
             conds: vec![c(Field::YellowN, Op::Ge, 1.0, false), c(Field::Spread45, Op::Ge, 20.0, false), c(Field::Axis, Op::Eq, 1.0, false),
-                        c(Field::InTop3, Op::Ne, 5.0, false), c(Field::DayGuide, Op::Eq, 2.0, true), c(Field::AxisLine, Op::Ge, 24.0, false)],
+                        c(Field::InTop3, Op::Ne, 5.0, false), c(Field::Picks, Op::Eq, 2.0, true), c(Field::AxisLine, Op::Ge, 24.0, false)],
             actions: Actions::default(),
         };
         assert_eq!(from_share_code(&share_code(&m)).unwrap(), m);
@@ -1275,7 +1271,7 @@ mod tests {
     fn conditions_read_the_race_the_prediction_and_the_boats() {
         let perms = crate::model::perms();
         let (r, p) = (race(), pred(&perms));
-        let v = RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, day_level: None, late: None };
+        let v = RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, late: None };
         let c = |f, op, value| Cond { field: f, op, value, or: false, open: 0, close: 0 };
         assert!(v.matches_cond(&c(Field::Star, Op::Ge, 4.0)));
         assert!(!v.matches_cond(&c(Field::Star, Op::Ge, 5.0)));
@@ -1283,7 +1279,7 @@ mod tests {
         assert!(!v.matches_cond(&c(Field::Yellow, Op::Eq, 1.0)));
         let mut yp = p.clone();
         yp.yellow = 2;
-        let yv = RaceView { race: &r, pred: Some(&yp), grade: "G1", perms: &perms, day_level: None, late: None };
+        let yv = RaceView { race: &r, pred: Some(&yp), grade: "G1", perms: &perms, late: None };
         assert!(yv.matches_cond(&c(Field::Yellow, Op::Eq, 1.0)));
         assert!(v.matches_cond(&c(Field::Venue, Op::Eq, 23.0))); // 大村 = 24 = index 23
         assert!(v.matches_cond(&c(Field::RaceNo, Op::Ge, 10.0)));
@@ -1338,7 +1334,7 @@ mod tests {
         assert!(!v.matches(&mm(vec![p(t.clone(), 0, 1), p(t.clone(), 1, 0)])));
         assert!(parens_ok(&[p(t.clone(), 1, 0), p(t.clone(), 0, 1)]));
         // 予想がないときは、予想についての条件は満たされない
-        let nv = RaceView { race: &r, pred: None, grade: "G1", perms: &perms, day_level: None, late: None };
+        let nv = RaceView { race: &r, pred: None, grade: "G1", perms: &perms, late: None };
         assert!(!nv.matches_cond(&c(Field::Star, Op::Ge, 1.0)));
         assert!(nv.matches_cond(&c(Field::RaceNo, Op::Eq, 11.0)));
     }
@@ -1387,6 +1383,24 @@ mod tests {
     }
 
     #[test]
+    fn the_retired_day_guide_condition_no_longer_narrows_or_widens_a_macro() {
+        let c = |field, op, value, or| Cond { field, op, value, or, open: 0, close: 0 };
+        let guide = |or| c(Field::DayGuide, Op::Eq, 2.0, or);
+        let read = |conds: Vec<Cond>| {
+            let mut m = Macro { name: "古い".into(), conds, actions: Actions::default() };
+            // SD のファイルと共有コードの、どちらから読んでも同じ
+            let shared = from_share_code(&share_code(&m)).unwrap();
+            migrate(&mut m);
+            assert_eq!(shared, m);
+            m.conds.iter().map(|x| (x.field, x.op, x.value)).collect::<Vec<_>>()
+        };
+        let (venue, all) = ((Field::RaceNo, Op::Le, 8.0), (Field::Star, Op::Ge, 1.0));
+        assert_eq!(read(vec![c(venue.0, venue.1, venue.2, false), guide(false)]), vec![venue, all], "AND: 目安の分だけ、しばりがなくなる");
+        assert_eq!(read(vec![c(venue.0, venue.1, venue.2, false), guide(true)]), vec![venue, venue], "OR: 全レースには広がらない");
+        assert_eq!(read(vec![guide(false), c(venue.0, venue.1, venue.2, true)]), vec![venue, venue]);
+    }
+
+    #[test]
     fn the_retired_guide_sample_is_removed_only_when_untouched() {
         let _g = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = std::env::temp_dir().join(format!("km-samples-retire-{}", std::process::id()));
@@ -1416,7 +1430,7 @@ mod tests {
         let m = samples().into_iter().find(|m| m.name == "前日も直前も黄色の★3つ以上").expect("サンプル");
         p.yellow = 3;
         let mut l = Late { et: [None; 6], wind: None, wave: None, stab: false, changed: false, pred: Some(p.clone()), ev: None, seq: 1 };
-        let view = |pre: &Prediction, late: &Late| RaceView { race: &r, pred: Some(pre), grade: "G1", perms: &perms, day_level: None, late: Some(late) }.matches(&m);
+        let view = |pre: &Prediction, late: &Late| RaceView { race: &r, pred: Some(pre), grade: "G1", perms: &perms, late: Some(late) }.matches(&m);
         assert!(view(&p, &l), "前日も直前も 3");
         let mut day_of = p.clone();
         day_of.yellow = 2;
@@ -1427,7 +1441,7 @@ mod tests {
         day_before.yellow = 2;
         assert!(!view(&day_before, &l), "前日が 2 なら当てはまらない");
         // 直前情報のないレースは、条件を満たさない
-        assert!(!RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, day_level: None, late: None }.matches(&m));
+        assert!(!RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, late: None }.matches(&m));
     }
 
     #[test]
@@ -1436,7 +1450,7 @@ mod tests {
         let (r, mut p) = (race(), pred(&perms));
         p.star = 5;
         let c = |f, op, value| Cond { field: f, op, value, or: false, open: 0, close: 0 };
-        let ok = |pre: &Prediction, late: Option<&Late>, cond: Cond| RaceView { race: &r, pred: Some(pre), grade: "G1", perms: &perms, day_level: None, late }.matches_cond(&cond);
+        let ok = |pre: &Prediction, late: Option<&Late>, cond: Cond| RaceView { race: &r, pred: Some(pre), grade: "G1", perms: &perms, late }.matches_cond(&cond);
         // 黄色の★が出ない(灰色の★ 5 のまま)レース: 灰色の★の条件が働く
         assert!(ok(&p, None, c(Field::Star, Op::Eq, 5.0)) && ok(&p, None, c(Field::Star, Op::Ne, 3.0)));
         // 黄色の★が出るレース: 灰色の★は出ないので、どの比べ方でも満たさない(「以外」も)
@@ -1465,7 +1479,7 @@ mod tests {
             ],
             actions: Actions::default(),
         };
-        let matches = |pre: &Prediction, late: &Late| RaceView { race: &r, pred: Some(pre), grade: "G1", perms: &perms, day_level: None, late: Some(late) }.matches(&m);
+        let matches = |pre: &Prediction, late: &Late| RaceView { race: &r, pred: Some(pre), grade: "G1", perms: &perms, late: Some(late) }.matches(&m);
         assert!(matches(&yp, &late_yellow), "前日も直前も黄色の★が出るレース");
         assert!(matches(&p, &late_grey), "前日も直前も灰色の★ 5 のレース");
         let mut four = p.clone();
@@ -1491,7 +1505,7 @@ mod tests {
         let hits: Vec<u32> = (1..=6)
             .filter(|&n| {
                 r.rno = n;
-                RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, day_level: None, late: None }.matches_cond(&c)
+                RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, late: None }.matches_cond(&c)
             })
             .collect();
         assert_eq!(hits, vec![1, 2, 3, 5, 6]);
@@ -1531,7 +1545,7 @@ mod tests {
         let perms = crate::model::perms();
         let (r, mut p) = (race(), pred(&perms));
         p.yellow = 3;
-        let v = RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, day_level: None, late: None };
+        let v = RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, late: None };
         let c = |f, op, value| Cond { field: f, op, value, or: false, open: 0, close: 0 };
         assert!(v.matches_cond(&c(Field::YellowN, Op::Ge, 3.0)) && !v.matches_cond(&c(Field::YellowN, Op::Ge, 4.0)) && v.matches_cond(&c(Field::YellowN, Op::Eq, 3.0)));
         assert_eq!(field_name(Field::YellowN), "前日の黄色の★の数(0 はなし)");
@@ -1674,7 +1688,7 @@ mod tests {
         let c = |field, op, value| Cond { field, op, value, or: false, open: 0, close: 0 };
         let m = Macro { name: "x".into(), conds: vec![c(Field::Star, Op::Ge, 4.0), c(Field::Wind, Op::Ge, 5.0), c(Field::Stab, Op::Eq, 1.0)], actions: Actions::default() };
         // 直前情報がないレースは、条件を満たさない。ただし、取りに行く候補にはなる(「満たすかもしれない」)
-        let none = RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, day_level: None, late: None };
+        let none = RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, late: None };
         assert!(!none.matches(&m));
         assert!(none.may_match(&m));
         // 直前情報のない条件が合わなければ、候補にもならない
@@ -1682,7 +1696,7 @@ mod tests {
         assert!(!none.may_match(&low));
         // 取ったあとは、ふつうの判定
         let l = late_values();
-        let got = RaceView { late: Some(&l), ..RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, day_level: None, late: None } };
+        let got = RaceView { late: Some(&l), ..RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, late: None } };
         assert!(got.matches(&m));
         let calm = Macro { conds: vec![c(Field::Wind, Op::Le, 3.0)], ..m.clone() };
         assert!(!got.matches(&calm) && !got.may_match(&calm));
@@ -1693,7 +1707,7 @@ mod tests {
         // 6 艇そろっていなければ順位は分からない
         let mut part = late_values();
         part.et[3] = None;
-        let pv = RaceView { late: Some(&part), ..RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, day_level: None, late: None } };
+        let pv = RaceView { late: Some(&part), ..RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, late: None } };
         assert!(!pv.matches_cond(&c(Field::ExhRank(0), Op::Ge, 1.0)));
         assert!(pv.matches_cond(&c(Field::Exh(0), Op::Ge, 6.0)));
         assert!(m.uses_late() && !Macro::default().uses_late());
@@ -1725,13 +1739,13 @@ mod tests {
         let mut p = pred(&perms);
         p.p = vec![0.01; 120];
         let c = |f, op, value| Cond { field: f, op, value, or: false, open: 0, close: 0 };
-        let none = RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, day_level: None, late: None };
+        let none = RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, late: None };
         assert!(none.matches_cond(&c(Field::Picks, Op::Eq, 0.0)));
         assert!(!none.matches_cond(&c(Field::Picks, Op::Ge, 1.0)));
         p.p[0] = 0.20;
         p.p[1] = 0.15;
         p.p[2] = 0.13;
-        let some = RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, day_level: None, late: None };
+        let some = RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, late: None };
         assert!(some.matches_cond(&c(Field::Picks, Op::Eq, 2.0)), "3 つあっても最大 2 点");
         // 直前の予想の点数は、直前情報がないと分からない
         assert!(!some.matches_cond(&c(Field::DPicks, Op::Ge, 1.0)) && !some.matches_cond(&c(Field::DPicks, Op::Eq, 0.0)));
@@ -1748,7 +1762,7 @@ mod tests {
         p.star = 5;
         let mut late = Late { et: [Some(6.70), Some(6.72), Some(6.73), Some(6.74), Some(6.75), Some(6.76)], wind: None, wave: None, stab: false, changed: false, pred: Some(p.clone()), ev: None, seq: 1 };
         late.pred.as_mut().unwrap().star = 5;
-        let view = |r: &Race, p: &Prediction, l: &Late| RaceView { race: r, pred: Some(p), grade: "G1", perms: &perms, day_level: None, late: Some(l) }.matches(&m);
+        let view = |r: &Race, p: &Prediction, l: &Late| RaceView { race: r, pred: Some(p), grade: "G1", perms: &perms, late: Some(l) }.matches(&m);
         // 展示が最速で、5R、予選、モーター 30: 特選でもモーター 40 以上でもないので、外れる
         r.rno = 5;
         r.name = "予選".into();

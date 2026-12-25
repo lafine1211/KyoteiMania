@@ -290,6 +290,10 @@ pub struct RaceResult {
     pub course: [Option<usize>; 6],
     pub wind: Option<f64>,
     pub wave: Option<f64>,
+    /// 着(1〜6。完走しなかった艇はなし)、スタートのタイミング(秒)、決まり手。ゲームの出題に使う。
+    pub rank: [Option<u8>; 6],
+    pub st: [Option<f64>; 6],
+    pub kim: String,
 }
 
 /// 結果ファイルの文(Shift_JIS を復号したもの) → (場, レース) → 結果。
@@ -299,7 +303,8 @@ pub fn parse_results(text: &str) -> HashMap<(u32, u32), RaceResult> {
     let boat_re = Regex::new(r"^\s+(0[1-6]|[FLKS][0-9]?)\s+([1-6]) (\d{4})").unwrap();
     let tri_re = Regex::new(r"^3連単\s+([1-6])-([1-6])-([1-6])\s+(\d+)").unwrap();
     let wind_re = Regex::new(r"風\s*\S+\s+(\d+)m\s+波\s*(\d+)cm").unwrap();
-    let et_re = Regex::new(r"\s(\d+)\s+(\d+)\s+(\d\.\d\d)\s+([1-6])\s+\S+").unwrap();
+    let et_re = Regex::new(r"\s(\d+)\s+(\d+)\s+(\d\.\d\d)\s+([1-6])\s+(\S+)").unwrap();
+    let kim_re = Regex::new(r"レースタイム\s*(\S+)").unwrap();
     let mut out = HashMap::new();
     let mut venue: Option<u32> = None;
     let mut cur: Option<(u32, u32)> = None;
@@ -328,11 +333,17 @@ pub fn parse_results(text: &str) -> HashMap<(u32, u32), RaceResult> {
             if matches!(m[1].chars().next(), Some('F' | 'L' | 'K')) {
                 r.refund.push(boat);
             }
+            r.rank[boat] = m[1].parse().ok();
             // 展示タイムと進入(スタートしなかった艇には、ない)
             if let Some(e) = et_re.captures(&line) {
                 r.et[boat] = e[3].parse().ok();
                 r.course[boat] = e[4].parse().ok();
+                r.st[boat] = e[5].parse().ok();
             }
+            continue;
+        }
+        if let Some(m) = kim_re.captures(&line) {
+            r.kim = m[1].to_string();
             continue;
         }
         let t = line.trim();
@@ -381,9 +392,6 @@ pub struct Table {
     /// 選手 → 直近 300 日でフライング(F)のあった日。
     #[serde(default)]
     pub f: HashMap<String, Vec<String>>,
-    /// 「本日の的中の目安」の高め・低めの線(重みの版つき)。ない、null、壊れている: なし(同梱の線を使う)。
-    #[serde(default, deserialize_with = "lenient_day_ref")]
-    pub day_ref: Option<crate::model::RemoteRef>,
     /// 終わったレースの直前情報(締切前に公表された値): "YYYYMMDD-場-R" → 風・波・スタート展示の進入。直近の数日ぶん。
     /// 古い表にはない。壊れた項目は読み飛ばす。
     #[serde(default, deserialize_with = "lenient_pv")]
@@ -431,12 +439,6 @@ fn lenient_pv<'de, D: serde::Deserializer<'de>>(d: D) -> Result<HashMap<String, 
         }
     }
     Ok(out)
-}
-
-/// 壊れた `day_ref` があっても、表全体が読めなくなってはいけない。
-fn lenient_day_ref<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<crate::model::RemoteRef>, D::Error> {
-    let v = <serde_json::Value as serde::Deserialize>::deserialize(d)?;
-    Ok(serde_json::from_value(v).ok())
 }
 
 /// YYYYMMDD の `n` 日後。
@@ -688,7 +690,7 @@ mod table_field_tests {
     }
 
     #[test]
-    fn day_ref_field_and_an_old_trend_field() {
+    fn retired_fields_are_skipped_and_pv_is_read() {
         // 古い表(項目なし)も、日付の横の印の項目(廃止)がある表も、読める
         let old = parse_table(&table_gz("")).unwrap();
         assert!(parse_table(&table_gz(r#","trend":{"for":"20261216","on":true,"r7":0.9,"r28":0.7}"#)).is_ok());
@@ -713,12 +715,10 @@ mod table_field_tests {
         assert_eq!(t.pv.get("z"), Some(&PreView { course: [1, 2, 3, 4, 5, 6], ..Default::default() }));
         assert_eq!(t.pv.len(), 2, "古い 3 つの並びと、形の違う項目は読み飛ばす");
         assert!(parse_table(&table_gz(r#","pv":"broken""#)).unwrap().pv.is_empty());
-        // day_ref: 無い・null・壊れている・ある
-        assert!(old.day_ref.is_none());
-        assert!(parse_table(&table_gz(r#","day_ref":null"#)).unwrap().day_ref.is_none());
-        assert!(parse_table(&table_gz(r#","day_ref":{"version":1}"#)).unwrap().day_ref.is_none());
-        let with = parse_table(&table_gz(r#","day_ref":{"version":"w","version_b1":"b","all":{"lo":0.33,"hi":0.35},"yellow":{"lo":0.25,"hi":0.32},"note":"n"}"#)).unwrap();
-        assert_eq!(with.day_ref.as_ref().unwrap().version, "w");
+        // day_ref(廃止した目安の線)は、どんな形でも読み飛ばす
+        for v in ["null", r#"{"version":1}"#, r#"{"version":"w","all":{"lo":0.33,"hi":0.35}}"#] {
+            assert!(parse_table(&table_gz(&format!(r#","day_ref":{v}"#))).is_ok());
+        }
     }
 }
 
@@ -736,6 +736,8 @@ mod result_direct_tests {
         assert_eq!(x.course, [Some(1), Some(2), Some(4), Some(3), None, Some(5)]);
         assert_eq!(x.refund, vec![4], "欠場の艇の舟券は返還");
         assert_eq!(x.combo, Some([0, 1, 3]));
+        assert_eq!(x.rank, [Some(1), Some(2), Some(4), Some(3), None, Some(5)]);
+        assert_eq!((x.st[0], x.st[4], x.kim.as_str()), (Some(0.08), None, "逃げ"));
     }
 }
 

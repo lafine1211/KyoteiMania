@@ -104,9 +104,9 @@ pub const SEL: u16 = rgb(30, 60, 110);
 pub const BAR: u16 = rgb(40, 40, 40);
 pub const RED: u16 = rgb(230, 60, 60);
 pub const GREEN: u16 = rgb(60, 200, 90);
-/// 的中の目安が「低め」のときの色。
+/// 注意を引く橙。
 pub const ORANGE: u16 = rgb(240, 150, 40);
-/// 的中の目安が「普段並み」のとき(と、比べる線がないとき)の色。操作の案内の白と見分けがつく水色。
+/// 補足の水色。操作の案内の白と見分けがつく。
 pub const GUIDE_BLUE: u16 = rgb(110, 170, 255);
 pub const BOAT: [(u16, u16); 6] = [
     (rgb(255, 255, 255), rgb(0, 0, 0)),
@@ -189,6 +189,22 @@ pub struct Keys {
     ctrl: bool,
     /// 押しっぱなしのキー(このドライバはリピートを出さないので、こちらで作る)
     held: Option<(u16, std::time::Instant, std::time::Instant)>,
+    /// 前回の poll で押されたキーと、ドライバが記録した押した時刻(自動の繰り返しは含まない)
+    pub pressed_at: Vec<(u16, std::time::Instant)>,
+    /// 前回の poll で放されたキーと、その時刻
+    pub released_at: Vec<(u16, std::time::Instant)>,
+}
+
+/// 入力の記録についている時刻(時計の秒とマイクロ秒)を、`Instant` に直す。
+/// 時計が途中で合わせ直されて差がおかしいときは、いまの時刻にする。
+fn event_instant(ev: &[u8; 24]) -> std::time::Instant {
+    let n = |i: usize| u64::from_le_bytes(ev[i..i + 8].try_into().unwrap_or([0; 8]));
+    let now = std::time::Instant::now();
+    let at = UNIX_EPOCH + std::time::Duration::from_secs(n(0) & 0xffff_ffff_ffff) + std::time::Duration::from_micros(n(8) % 1_000_000);
+    match SystemTime::now().duration_since(at) {
+        Ok(d) if d.as_millis() < 1000 => now.checked_sub(d).unwrap_or(now),
+        _ => now,
+    }
 }
 
 /// リピートするキー(カーソルの役のキーと Backspace)。Enter・Esc・そのほかの文字は、
@@ -217,11 +233,13 @@ impl Keys {
     pub fn open() -> Keys {
         let file = find_keyboard()
             .and_then(|p| OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(p).ok());
-        Keys { file, ctrl: false, held: None }
+        Keys { file, ctrl: false, held: None, pressed_at: vec![], released_at: vec![] }
     }
     /// 前回の呼び出しから、押された(または自動で繰り返された)キーコード。
     pub fn poll(&mut self) -> Vec<u16> {
         let mut out = vec![];
+        self.pressed_at.clear();
+        self.released_at.clear();
         let Some(f) = self.file.as_mut() else { return out };
         let mut ev = [0u8; 24];
         while let Ok(24) = f.read(&mut ev) {
@@ -237,8 +255,12 @@ impl Keys {
                 out.push(if self.ctrl && code == KEY_J { KEY_CTRL_J } else { code });
             }
             if typ == 1 && val == 1 {
+                self.pressed_at.push((code, event_instant(&ev)));
                 let now = std::time::Instant::now();
                 self.held = repeats(code).then_some((code, now, now));
+            }
+            if typ == 1 && val == 0 {
+                self.released_at.push((code, event_instant(&ev)));
             }
             if typ == 1 && val == 0 && self.held.is_some_and(|h| h.0 == code) {
                 self.held = None;
@@ -308,14 +330,30 @@ pub fn tone_wav(freqs: &[(f32, u32)], volume: f32) -> Vec<u8> {
     w
 }
 
+/// 音量を変えたときの確かめの音(短い)。
+pub const SOUND_CHECK: u8 = 0;
+
+/// 予想ゲームで当たったときの音。
+pub const SOUND_HIT: u8 = 9;
+
+/// 鳴らす音の並び(高さ Hz、長さ ms)。通知は、離れていても気づけるように 1.5 秒ほど鳴らす。
+fn pattern(stage: u8) -> Vec<(f32, u32)> {
+    match stage {
+        SOUND_CHECK => vec![(660.0, 180), (0.0, 120), (660.0, 180)],
+        SOUND_HIT => vec![(784.0, 110), (988.0, 110), (1175.0, 110), (1568.0, 320)],
+        // 低い音を 4 回
+        5 => vec![(660.0, 280), (0.0, 130), (660.0, 280), (0.0, 130), (660.0, 280), (0.0, 130), (660.0, 280)],
+        // 高い音 3 回を 2 度
+        _ => {
+            let three = [(1046.0, 170), (0.0, 90), (1046.0, 170), (0.0, 90), (1046.0, 170)];
+            [&three[..], &[(0.0, 240)], &three[..]].concat()
+        }
+    }
+}
+
 pub fn play(stage: u8, volume: f32) {
-    let pattern: Vec<(f32, u32)> = if stage == 5 {
-        vec![(660.0, 180), (0.0, 120), (660.0, 180)]
-    } else {
-        vec![(1046.0, 140), (0.0, 90), (1046.0, 140), (0.0, 90), (1046.0, 140)]
-    };
     let path = format!("{SHM_DIR}/kyoteimania-{}-{stage}.wav", std::process::id());
-    if std::fs::write(&path, tone_wav(&pattern, volume)).is_err() {
+    if std::fs::write(&path, tone_wav(&pattern(stage), volume)).is_err() {
         return;
     }
     std::thread::spawn(move || {
@@ -423,17 +461,72 @@ impl Backlight {
             let _ = std::fs::write(p, "0");
         }
     }
+    /// 画面を点ける。暗くする前の明るさに戻す。その値が 0 か分からず、いまも消えているときは、最大の 4 割にする
+    /// (ほかの原因で消えていても、通知のときに必ず見えるようにする)。
     pub fn on(&mut self) {
-        if let (Some(p), Some(v)) = (&self.path, self.saved.take()) {
-            let _ = std::fs::write(p, v);
-        }
+        let Some(p) = &self.path else { return };
+        let read = |p: &std::path::Path| std::fs::read_to_string(p).ok().and_then(|s| s.trim().parse::<u32>().ok());
+        let value = match self.saved.take().and_then(|v| v.parse::<u32>().ok()).filter(|v| *v > 0) {
+            Some(v) => v,
+            None if read(p) == Some(0) => (read(&p.with_file_name("max_brightness")).unwrap_or(100) * 2 / 5).max(1),
+            None => return,
+        };
+        let _ = std::fs::write(p, value.to_string());
     }
 }
 
 
 pub const KEY_T: u16 = 20;
 pub const KEY_TAB: u16 = 15;
+pub const KEY_Y: u16 = 21;
 pub const KEY_P: u16 = 25;
 pub const KEY_S: u16 = 31;
 pub const KEY_H: u16 = 35;
 pub const KEY_B: u16 = 48;
+
+#[cfg(test)]
+mod backlight_tests {
+    use super::*;
+
+    #[test]
+    fn waking_always_leaves_the_screen_lit() {
+        let d = std::env::temp_dir().join(format!("km-backlight-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("brightness");
+        std::fs::write(d.join("max_brightness"), "100\n").unwrap();
+        let get = || std::fs::read_to_string(&p).unwrap().trim().to_string();
+        let mut b = Backlight { path: Some(p.clone()), saved: None };
+        // ふつうの消灯と点灯: 元の明るさに戻る
+        std::fs::write(&p, "70\n").unwrap();
+        b.off();
+        assert_eq!(get(), "0");
+        b.on();
+        assert_eq!(get(), "70");
+        // 点いているときに呼んでも、変えない
+        b.on();
+        assert_eq!(get(), "70");
+        // ほかの原因で消えていたあとに暗くした・こちらは暗くしていないのに消えている: 見える明るさにする
+        std::fs::write(&p, "0\n").unwrap();
+        b.off();
+        b.on();
+        assert_eq!(get(), "40");
+        std::fs::write(&p, "0\n").unwrap();
+        b.on();
+        assert_eq!(get(), "40");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod sound_tests {
+    use super::*;
+
+    #[test]
+    fn alerts_ring_longer_than_the_volume_check() {
+        let ms = |s: u8| pattern(s).iter().map(|x| x.1).sum::<u32>();
+        assert_eq!(ms(SOUND_CHECK), 480);
+        for s in [5, 1] {
+            assert!((1400..=1800).contains(&ms(s)), "{s}: {}", ms(s));
+        }
+    }
+}

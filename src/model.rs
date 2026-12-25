@@ -138,7 +138,7 @@ pub fn pick_features(p: &Prediction, race_name: &str, venue: u32, rno: u32) -> O
 
 impl Params {
     /// 当たりにくい条件(優勝戦、江戸川、戸田、波の高さ)に当てはまるぶん、本線の確率をずらして★をつけ直す。
-    /// 確率や買い目、的中の目安(日の水準)は変えない。波は直前情報があるときだけ(wave が None なら見ない)。
+    /// 確率や買い目は変えない。波は直前情報があるときだけ(wave が None なら見ない)。
     pub fn restar(&self, p: &mut Prediction, race_name: &str, venue: u32, rno: u32, wave: Option<f64>) {
         let g = |k: &str| self.star_shift.get(k).copied().unwrap_or(0.0);
         let mut s = 0.0;
@@ -172,85 +172,6 @@ impl Params {
     pub fn rclass_fixed(&self) -> bool {
         self.rclass == "fixed"
     }
-}
-
-/// 日の「的中の目安」(その日のレースの本線の的中確率の平均)を、普段と比べるための線。
-#[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
-pub struct Band {
-    pub lo: f64,
-    pub hi: f64,
-}
-
-#[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
-pub struct DayRef {
-    pub all: Band,
-}
-
-/// 毎日の表で配られる線。線は、その重みの確率に対するものなので、重みの版(`version`)を添える。
-/// 表にある黄色の★の線などの、ほかの項目は読まない。
-#[derive(Deserialize, Clone, Debug, PartialEq)]
-pub struct RemoteRef {
-    pub version: String,
-    pub all: Band,
-}
-
-impl RemoteRef {
-    /// このアプリの重みの版と同じときだけ、線を使う(重みが変わったあとに、古い線が残っても使わない)。
-    pub fn for_weights(&self, weights: &str) -> Option<DayRef> {
-        (self.version == weights).then_some(DayRef { all: self.all })
-    }
-}
-
-/// 使う線: 表で配られた線(重みの版が同じもの)があればそれ、なければ同梱の線。
-pub fn effective_ref(from_table: Option<DayRef>) -> Option<DayRef> {
-    from_table.or_else(|| day_ref().copied())
-}
-
-/// 全レースの線(同梱。読めなければ None で、比べずに平均だけを出す)。
-pub fn day_ref() -> Option<&'static DayRef> {
-    static R: std::sync::OnceLock<Option<DayRef>> = std::sync::OnceLock::new();
-    R.get_or_init(|| serde_json::from_str(include_str!("../model/day_ref.json")).ok()).as_ref()
-}
-
-/// 「高め」「低め」を付ける最小のレース数(検定はこの本数以上の日で行った)。これより少ない一覧は、平均だけを出す。
-pub const GUIDE_MIN_RACES: usize = 5;
-/// マクロの線を作るのに要る、記録の日数。
-pub const GUIDE_MIN_DAYS: usize = 28;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Level {
-    High,
-    Normal,
-    Low,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Guide {
-    pub mean: f64,
-    pub level: Option<Level>,
-}
-
-/// 一覧のレースの本線の的中確率(p_line)から、的中の目安。band があれば普段と比べる(上位・下位 2 割の線)。
-/// レースが 1 本もなければ None。GUIDE_MIN_RACES 本に満たなければ、比べずに平均だけ。
-pub fn guide(p_lines: &[f64], band: Option<Band>) -> Option<Guide> {
-    if p_lines.is_empty() {
-        return None;
-    }
-    let mean = p_lines.iter().sum::<f64>() / p_lines.len() as f64;
-    let band = band.filter(|_| p_lines.len() >= GUIDE_MIN_RACES);
-    let level = band.map(|b| if mean >= b.hi { Level::High } else if mean <= b.lo { Level::Low } else { Level::Normal });
-    Some(Guide { mean, level })
-}
-
-/// 自分の記録(日ごとの平均)から線を作る。GUIDE_MIN_DAYS 日に満たなければ None。
-pub fn band_from_means(means: &[f64]) -> Option<Band> {
-    if means.len() < GUIDE_MIN_DAYS {
-        return None;
-    }
-    let mut v = means.to_vec();
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
-    Some(Band { lo: at(0.2), hi: at(0.8) })
 }
 
 pub fn params() -> Params {
@@ -608,61 +529,6 @@ mod yellow_tests {
         assert_eq!(tier(&c, 3.5), 3);
         assert_eq!(tier(&c, 5.0), 5);
         assert_eq!(tier(&c, 9.0), 5);
-    }
-}
-
-#[cfg(test)]
-mod guide_tests {
-    use super::*;
-
-    #[test]
-    fn guide_needs_a_race_and_compares_only_with_enough() {
-        assert!(guide(&[], None).is_none());
-        let g = guide(&[0.3; GUIDE_MIN_RACES], None).unwrap();
-        assert!((g.mean - 0.3).abs() < 1e-12);
-        assert_eq!(g.level, None);
-        // 少ない本数は、線があっても平均だけ
-        let b = Band { lo: 0.32, hi: 0.35 };
-        assert_eq!(guide(&[0.4; GUIDE_MIN_RACES - 1], Some(b)).unwrap().level, None);
-        assert_eq!(guide(&[0.4; GUIDE_MIN_RACES], Some(b)).unwrap().level, Some(Level::High));
-    }
-
-    #[test]
-    fn guide_levels_against_a_band() {
-        let b = Band { lo: 0.32, hi: 0.35 };
-        let lvl = |m: f64| guide(&vec![m; 10], Some(b)).unwrap().level;
-        assert_eq!(lvl(0.36), Some(Level::High));
-        assert_eq!(lvl(0.35), Some(Level::High));
-        assert_eq!(lvl(0.335), Some(Level::Normal));
-        assert_eq!(lvl(0.32), Some(Level::Low));
-        assert_eq!(lvl(0.30), Some(Level::Low));
-    }
-
-    #[test]
-    fn band_from_own_record_needs_28_days() {
-        let v: Vec<f64> = (0..GUIDE_MIN_DAYS - 1).map(|i| 0.3 + i as f64 * 0.001).collect();
-        assert!(band_from_means(&v).is_none());
-        let v: Vec<f64> = (0..100).map(|i| 0.3 + i as f64 * 0.001).collect();
-        let b = band_from_means(&v).unwrap();
-        assert!((b.lo - 0.32).abs() < 0.002 && (b.hi - 0.38).abs() < 0.002, "{b:?}");
-    }
-
-    #[test]
-    fn table_lines_are_used_only_for_the_apps_own_weights() {
-        // 表に、黄色の★の線や旧い版の項目があっても、読める(使わない)
-        let r: RemoteRef = serde_json::from_str(r#"{"version":"w1","version_b1":"2026-12-14","all":{"lo":0.33,"hi":0.35},"yellow":{"lo":0.25,"hi":0.32},"note":"x"}"#).unwrap();
-        let own = r.for_weights("w1").unwrap();
-        assert_eq!(own.all, Band { lo: 0.33, hi: 0.35 });
-        assert!(r.for_weights("w2").is_none(), "other main weights");
-        // 表の線が使えないときは、同梱の線
-        assert_eq!(effective_ref(None), day_ref().copied());
-        assert_eq!(effective_ref(Some(own)), Some(own));
-    }
-
-    #[test]
-    fn shipped_reference_is_readable_and_ordered() {
-        let r = day_ref().expect("day_ref.json");
-        assert!(r.all.lo < r.all.hi);
     }
 }
 
