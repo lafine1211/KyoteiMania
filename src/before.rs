@@ -242,6 +242,11 @@ impl Limiter {
     pub fn forget_race(&mut self, key: &str) {
         self.per_race.remove(key);
     }
+
+    /// サイトに接続する前に失敗した取得は、1 時間の回数にも数えない。
+    pub fn forget_hour(&mut self) {
+        self.hour.pop_back();
+    }
 }
 
 static LIMITER: OnceLock<Mutex<Limiter>> = OnceLock::new();
@@ -261,6 +266,13 @@ pub static LAST_NET_FAIL: AtomicBool = AtomicBool::new(false);
 
 pub fn take_net_fail() -> bool {
     LAST_NET_FAIL.swap(false, Ordering::SeqCst)
+}
+
+/// 直前の取得が、サイトに接続する前に失敗したか(取り出すと false に戻す)。
+static UNREACHED: AtomicBool = AtomicBool::new(false);
+
+pub fn take_unreached() -> bool {
+    UNREACHED.swap(false, Ordering::SeqCst)
 }
 
 /// 制限を確かめて、そのレースのページを取り、読む。
@@ -289,9 +301,14 @@ pub fn fetch(ymd: &str, venue: u32, rno: u32) -> Result<BeforeInfo, String> {
             // 通信そのものの失敗。サイトには届いていないので、再取得の待ちは付けない。Wi-Fi のつなぎ直しの数え方にも足す
             crate::data::NET_FAILS.fetch_add(1, Ordering::SeqCst);
             LAST_NET_FAIL.store(true, Ordering::SeqCst);
+            let unreached = crate::data::is_unreached(out.status.code(), &String::from_utf8_lossy(&out.stderr));
+            UNREACHED.store(unreached, Ordering::SeqCst);
             if let Some(l) = LIMITER.get() {
                 if let Ok(mut l) = l.lock() {
                     l.forget_race(&key);
+                    if unreached {
+                        l.forget_hour();
+                    }
                 }
             }
         }

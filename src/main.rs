@@ -513,8 +513,6 @@ fn add_days(ymd: &str, n: i64) -> String {
     format!("{:04}{:02}{:02}", yr, mo, dd)
 }
 
-/// Wi-Fi をつなぎ直す。NetworkManager の切断と接続を試し、許可がなければ電波の入れ直しを試す。
-/// 成功したかどうかを返す。
 /// 公式の最新の締切予定時刻を、その日のレースに当てる(番組表の時刻は前日の予定)。
 fn apply_deadlines(day: &mut Day, ymd: &str, all: &HashMap<(String, u32), Vec<String>>) {
     for it in day.items.iter_mut() {
@@ -583,26 +581,39 @@ fn deadline_worker(store: Arc<Mutex<Store>>) {
     }
 }
 
-/// 前にWi-Fiをつなぎ直した時刻(番組表の取得と、直前情報の取得で共有する)。
-static LAST_WIFI_RESET: Mutex<Option<Instant>> = Mutex::new(None);
+/// 前に Wi-Fi をつなぎ直した時刻(終わった時刻)と、つながったか。つなぎ直しは 1 つずつ行い、取得の係の全部で共有する。
+static LAST_WIFI_RESET: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
 
-/// 設定が「する」で、前のつなぎ直しから 10 分たっていれば、今回の分として記録して true。
-fn take_wifi_reset_turn() -> bool {
-    if !WIFI_RESET.load(Ordering::SeqCst) {
-        return false;
-    }
-    let Ok(mut last) = LAST_WIFI_RESET.lock() else { return false };
-    if last.map(|t| t.elapsed() >= Duration::from_secs(600)).unwrap_or(true) {
-        *last = Some(Instant::now());
-        true
-    } else {
-        false
-    }
+/// 今つなぎ直してよいか。つながっているのに通信できないときは、ほかの通信を切ることになるので 10 分に 1 回まで。
+/// 切れているときは、切るものがないので 30 秒あければよい。
+fn may_reset_wifi(since_last: Option<Duration>, connected: bool) -> bool {
+    let gap = Duration::from_secs(if connected { 600 } else { 30 });
+    since_last.map(|d| d >= gap).unwrap_or(true)
 }
 
-/// 直前情報の取得の係。番組表などの取得(loader)が通信の失敗で長く待たされていても、押した分をすぐ取りに行く。
-/// 通信そのものの失敗で、設定が「する」なら、Wi-Fi をつなぎ直して、もう 1 回だけ取る。
+/// 通信に失敗したあと(`failed_at` は取りに行った時刻)、設定が「する」なら Wi-Fi をつなぎ直す。
+/// Some(つながったか)。つなぎ直さなかったときは None。ほかの係がその間につなぎ直していれば、それを使う。
+fn recover_wifi(failed_at: Instant, on_start: impl FnOnce()) -> Option<bool> {
+    if !WIFI_RESET.load(Ordering::SeqCst) {
+        return None;
+    }
+    let mut last = LAST_WIFI_RESET.lock().ok()?;
+    if last.is_some_and(|(t, ok)| ok && t >= failed_at) {
+        return Some(true);
+    }
+    let connected = wifi_device(&nmcli(&["-t", "-f", "DEVICE,TYPE,STATE", "device"])?).is_some_and(|(_, st)| wifi_connected(&st));
+    if !may_reset_wifi(last.map(|(t, _)| t.elapsed()), connected) {
+        return None;
+    }
+    on_start();
+    let ok = reset_wifi(&nmcli, &std::thread::sleep);
+    data::NET_FAILS.store(0, Ordering::SeqCst);
+    *last = Some((Instant::now(), ok));
+    Some(ok)
+}
+
 /// 3 連単オッズを 1 ページ読む(依頼があったときだけ)。読んだオッズは Store に置くだけで、ファイルには残さない。
+/// 通信そのものの失敗で、設定が「する」なら、Wi-Fi をつなぎ直して、もう 1 回だけ取る。
 fn odds_worker(store: Arc<Mutex<Store>>) {
     let perms = model::perms();
     loop {
@@ -615,7 +626,12 @@ fn odds_worker(store: Arc<Mutex<Store>>) {
         };
         let key = format!("{ymd}-{venue}-{rno}");
         store.lock().unwrap().odds.entry(key.clone()).or_default().pending = true;
-        let res = data::fetch(&odds::url(&ymd, venue, rno)).and_then(|b| {
+        let started = Instant::now();
+        let mut page = data::fetch(&odds::url(&ymd, venue, rno));
+        if page.is_err() && data::take_net_fail() && recover_wifi(started, || {}) == Some(true) {
+            page = data::fetch(&odds::url(&ymd, venue, rno));
+        }
+        let res = page.and_then(|b| {
             let html = String::from_utf8_lossy(&b);
             odds::parse(&html, &perms).ok_or_else(|| if data::is_race_page(&html, &ymd, venue, rno) { "オッズを読めませんでした" } else { data::MAINTENANCE }.to_string())
         });
@@ -635,6 +651,8 @@ fn odds_worker(store: Arc<Mutex<Store>>) {
     }
 }
 
+/// 直前情報の取得の係。番組表などの取得(loader)が通信の失敗で長く待たされていても、押した分をすぐ取りに行く。
+/// 通信そのものの失敗で、設定が「する」なら、Wi-Fi をつなぎ直して、もう 1 回だけ取る。
 fn before_worker(store: Arc<Mutex<Store>>) {
     loop {
         if STOP.load(Ordering::SeqCst) {
@@ -651,18 +669,28 @@ fn before_worker(store: Arc<Mutex<Store>>) {
             e.pending = true;
             e.note = None;
         }
+        let started = Instant::now();
         let mut res = before::fetch(&ymd, venue, rno);
-        if res.is_err() && before::take_net_fail() && take_wifi_reset_turn() {
-            if let Ok(mut st) = store.lock() {
-                st.before.entry(key.clone()).or_default().note = Some("Wi-Fiをつなぎ直しています".into());
+        if res.is_err() && before::take_net_fail() {
+            let note = || {
+                if let Ok(mut st) = store.lock() {
+                    st.before.entry(key.clone()).or_default().note = Some("Wi-Fiをつなぎ直しています".into());
+                }
+            };
+            match recover_wifi(started, note) {
+                Some(true) => {
+                    // 早くつながったときも、続けて取るときの間隔をあける
+                    std::thread::sleep((before::MIN_GAP + Duration::from_millis(200)).saturating_sub(started.elapsed()));
+                    res = before::fetch(&ymd, venue, rno);
+                    before::take_net_fail();
+                }
+                Some(false) => res = Err("Wi-Fiをつなぎ直せませんでした".into()),
+                None => {}
             }
-            let ok = reset_wifi();
-            data::NET_FAILS.store(0, Ordering::SeqCst);
-            if ok {
-                res = before::fetch(&ymd, venue, rno);
-                before::take_net_fail();
-            } else {
-                res = Err("Wi-Fiをつなぎ直せませんでした".into());
+        }
+        if before::take_unreached() && res.is_err() {
+            if let Ok(mut g) = UNREACHED.lock() {
+                g.push(key.clone());
             }
         }
         let mut st = store.lock().unwrap();
@@ -779,37 +807,64 @@ fn apply_before_info(st: &mut Store) {
     }
 }
 
-fn reset_wifi() -> bool {
-    let run = |args: &[&str]| {
-        std::process::Command::new("nmcli")
-            .args(args)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    };
-    let dev = std::process::Command::new("nmcli")
-        .args(["-t", "-f", "DEVICE,TYPE", "device"])
-        .output()
-        .ok()
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .find_map(|l| l.strip_suffix(":wifi").map(|d| d.to_string()))
-        });
-    let Some(dev) = dev else { return false };
-    let ok = if run(&["device", "disconnect", &dev]) {
-        std::thread::sleep(Duration::from_secs(3));
-        run(&["device", "connect", &dev])
-    } else {
-        run(&["radio", "wifi", "off"]) && {
-            std::thread::sleep(Duration::from_secs(3));
-            run(&["radio", "wifi", "on"])
+/// nmcli を実行し、成功したら出力を返す(状態の名前は英語で読む)。
+fn nmcli(args: &[&str]) -> Option<String> {
+    let o = std::process::Command::new("nmcli").env("LC_ALL", "C").args(args).output().ok()?;
+    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// `nmcli -t -f DEVICE,TYPE,STATE device` の出力から、Wi-Fi の機器の名前と状態。
+fn wifi_device(out: &str) -> Option<(String, String)> {
+    out.lines().find_map(|l| {
+        let (dev, st) = l.split_once(":wifi:")?;
+        Some((dev.to_string(), st.to_string()))
+    })
+}
+
+fn wifi_connected(state: &str) -> bool {
+    state == "connected" || state.starts_with("connected ")
+}
+
+/// Wi-Fi をつなぎ直し、つながったかを返す。つながっていれば切ってから、切れていればそのまま接続を頼む。
+/// 電波が切ってあれば入れる。接続できなければ、電波を入れ直してもう一度頼む(電波を入れ直すだけでは、つながらないことがある)。
+fn reset_wifi(run: &dyn Fn(&[&str]) -> Option<String>, sleep: &dyn Fn(Duration)) -> bool {
+    let device = || run(&["-t", "-f", "DEVICE,TYPE,STATE", "device"]).and_then(|o| wifi_device(&o));
+    let Some((dev, state)) = device() else { return false };
+    // 電波を入れた直後は、機器が使えるようになるまで接続を頼めない
+    let radio_on = || {
+        run(&["radio", "wifi", "on"]);
+        for _ in 0..10 {
+            sleep(Duration::from_secs(1));
+            if device().is_some_and(|(_, st)| st != "unavailable") {
+                break;
+            }
         }
     };
+    let connect = || {
+        for i in 0..3 {
+            if i > 0 {
+                sleep(Duration::from_secs(4)); // 近くの電波を探し終わるのを待つ
+            }
+            if run(&["-w", "20", "device", "connect", &dev]).is_some() {
+                return true;
+            }
+        }
+        false
+    };
+    if wifi_connected(&state) {
+        run(&["device", "disconnect", &dev]);
+        sleep(Duration::from_secs(3));
+    } else if state == "unavailable" {
+        radio_on();
+    }
+    let ok = connect() || {
+        run(&["radio", "wifi", "off"]);
+        sleep(Duration::from_secs(3));
+        radio_on();
+        connect()
+    };
     if ok {
-        std::thread::sleep(Duration::from_secs(15)); // 接続し直して、アドレスをもらうまで
+        sleep(Duration::from_secs(2)); // 名前を引けるようになるまで
     }
     ok
 }
@@ -839,14 +894,14 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
             return;
         }
         let manual = refresh.swap(false, Ordering::SeqCst);
-        // 通信の失敗が 3 回続いたら(設定が「する」のときだけ)Wi-Fi をつなぎ直す。10 分に 1 回まで
-        if data::NET_FAILS.load(Ordering::SeqCst) >= 3 && take_wifi_reset_turn() {
-            store.lock().unwrap().message = "Wi-Fiをつなぎ直しています".into();
-            let ok = reset_wifi();
-            data::NET_FAILS.store(0, Ordering::SeqCst);
-            store.lock().unwrap().message = if ok { "Wi-Fiをつなぎ直しました".into() } else { "Wi-Fiをつなぎ直せませんでした".into() };
-            if ok {
-                refresh.store(true, Ordering::SeqCst);
+        // 通信の失敗が 3 回続いたら(設定が「する」のときだけ)Wi-Fi をつなぎ直す
+        if data::NET_FAILS.load(Ordering::SeqCst) >= 3 {
+            let done = recover_wifi(Instant::now(), || store.lock().unwrap().message = "Wi-Fiをつなぎ直しています".into());
+            if let Some(ok) = done {
+                store.lock().unwrap().message = if ok { "Wi-Fiをつなぎ直しました".into() } else { "Wi-Fiをつなぎ直せませんでした".into() };
+                if ok {
+                    refresh.store(true, Ordering::SeqCst);
+                }
             }
         }
         let (today, sod) = jst_now();
@@ -2783,16 +2838,16 @@ fn draw_settings(fb: &mut Fb, t: &Text, app: &App) {
             "SDカードへの書き込みが増え、寿命を縮めます。",
         ],
         (_, _, true) => [
-            "通信の失敗が3回続いたら、Wi-Fiを切って、",
-            "つなぎ直します(10分に1回まで)。",
-            "つなぎ直している間は、ほかのアプリの通信も",
-            "途切れます。端末のnmcliを使い、許可がなければ",
-            "何もしません。",
+            "通信に失敗したら、Wi-Fiをつなぎ直します。",
+            "切れているときは、すぐにつなぎます。つながって",
+            "いるのに通信できないときは、いったん切ります",
+            "(10分に1回まで)。その間は、ほかのアプリの",
+            "通信も途切れます。",
         ],
         (_, _, false) => [
             "通信の失敗が続いても、Wi-Fiには触りません。",
-            "「する」にすると、3回続けて通信に失敗したとき、",
-            "Wi-Fiを切って、つなぎ直します(10分に1回まで)。",
+            "「する」にすると、通信に失敗したとき、",
+            "Wi-Fiをつなぎ直します。",
             "つなぎ直している間は、ほかのアプリの通信も",
             "途切れます。",
         ],
@@ -3389,6 +3444,9 @@ fn alert_body(it: &Item, p: Option<&Prediction>, perms: &[[usize; 3]], mac: Opti
     lines.join("\n")
 }
 
+/// 通信が切れていて、サイトに届かなかった直前情報の取得(レースのキー)。
+static UNREACHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 /// 直前情報を使うマクロ(「直前情報を自動で取り、当てはまったら通知」がする)のとき、締切の近いレースの直前情報を自動で取りに行く。
 /// 取りに行くのは、直前情報の条件を「満たすかもしれない」として数えて当てはまり、まだ展示タイムがそろっていないレースだけ。
 /// 締切の 15 分前から 1 分前まで、75 秒あけて最大 8 回。自動の取得は 1 時間に 18 回までで、残りは手で取る分に残す。
@@ -3400,6 +3458,13 @@ fn auto_before(app: &mut App, store: &Store, perms: &[[usize; 3]]) {
         return;
     }
     let now = Instant::now();
+    // サイトに届かなかった分は、回数に数えない(間隔はそのまま)
+    for key in UNREACHED.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default() {
+        if let Some((n, _)) = app.auto_try.get_mut(&key).filter(|(n, _)| *n > 0) {
+            *n -= 1;
+            app.auto_hour.pop_back();
+        }
+    }
     while app.auto_hour.front().is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(3600)) {
         app.auto_hour.pop_front();
     }
@@ -5004,6 +5069,57 @@ mod preview {
         chunk(b"IDAT", &idat);
         chunk(b"IEND", &[]);
         std::fs::write(path, out).unwrap();
+    }
+
+    /// 端末の NetworkManager の動きをまねる: 切れた状態では「切断」は失敗し、電波を入れ直すだけではつながらない。
+    fn fake_wifi(state: &'static str, fail_connects: u32) -> (bool, Vec<String>) {
+        let st = std::cell::Cell::new(state);
+        let fails = std::cell::Cell::new(fail_connects);
+        let log = std::cell::RefCell::new(Vec::new());
+        let run = |a: &[&str]| -> Option<String> {
+            if a[0] == "-t" {
+                return Some(format!("p2p-dev-wlan0:wifi-p2p:disconnected\nwlan0:wifi:{}\nlo:loopback:connected (externally)\n", st.get()));
+            }
+            log.borrow_mut().push(a.join(" "));
+            match a {
+                ["device", "disconnect", _] if st.get() != "connected" => return None,
+                ["device", "disconnect", _] => st.set("disconnected"),
+                ["radio", "wifi", "off"] => st.set("unavailable"),
+                ["radio", "wifi", "on"] => st.set("disconnected"),
+                ["-w", _, "device", "connect", _] => {
+                    if st.get() == "unavailable" || fails.get() > 0 {
+                        fails.set(fails.get().saturating_sub(1));
+                        return None;
+                    }
+                    st.set("connected");
+                }
+                _ => panic!("{a:?}"),
+            }
+            Some(String::new())
+        };
+        let ok = reset_wifi(&run, &|_| {});
+        assert_eq!(ok, st.get() == "connected");
+        (ok, log.into_inner())
+    }
+
+    #[test]
+    fn a_disconnected_wifi_is_connected_without_toggling_the_radio() {
+        let c = "-w 20 device connect wlan0";
+        assert_eq!(fake_wifi("disconnected", 0), (true, vec![c.to_string()]));
+        assert_eq!(fake_wifi("connected", 0), (true, vec!["device disconnect wlan0".to_string(), c.to_string()]));
+        assert_eq!(fake_wifi("unavailable", 0), (true, vec!["radio wifi on".to_string(), c.to_string()]));
+        // 1 回で見つからなければ頼み直し、だめなら電波を入れ直して、もう一度頼む
+        assert!(fake_wifi("disconnected", 2).0);
+        assert!(fake_wifi("connected", 4).0);
+        assert!(!fake_wifi("disconnected", 99).0);
+    }
+
+    #[test]
+    fn a_disconnected_wifi_does_not_wait_ten_minutes() {
+        let s = |n| Some(Duration::from_secs(n));
+        assert!(may_reset_wifi(None, true) && may_reset_wifi(None, false));
+        assert!(!may_reset_wifi(s(599), true) && may_reset_wifi(s(600), true));
+        assert!(!may_reset_wifi(s(29), false) && may_reset_wifi(s(30), false));
     }
 
     #[test]

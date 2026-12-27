@@ -34,7 +34,9 @@ pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("curl: {e}"))?;
     if !out.status.success() {
         // 通信そのものの失敗(名前を引けない、つながらない、時間切れなど)が続いた数。成功すると 0 に戻る
-        if is_net_code(out.status.code()) {
+        let net = is_net_code(out.status.code());
+        LAST_NET_FAIL.with(|f| f.set(net));
+        if net {
             NET_FAILS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         return Err(fetch_error(out.status.code(), &String::from_utf8_lossy(&out.stderr)));
@@ -46,6 +48,25 @@ pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
 /// curl の終了コードが、通信そのものの失敗(名前を引けない、つながらない、時間切れなど)か。
 pub fn is_net_code(code: Option<i32>) -> bool {
     matches!(code, Some(6 | 7 | 28 | 35 | 52 | 55 | 56))
+}
+
+/// サイトに接続する前の失敗か(名前を引けない、つながらない)。時間切れは、curl の文で接続の前かを見分ける。
+pub fn is_unreached(code: Option<i32>, stderr: &str) -> bool {
+    match code {
+        Some(6 | 7) => true,
+        Some(28) => stderr.contains("Resolving timed out") || stderr.contains("Connection timed out") || stderr.contains("Failed to connect"),
+        _ => false,
+    }
+}
+
+thread_local! {
+    /// このスレッドの直前の取得が、通信そのものの失敗で終わったか。
+    static LAST_NET_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// このスレッドの直前の `fetch` の失敗が、通信そのものの失敗だったか(取り出すと false に戻す)。
+pub fn take_net_fail() -> bool {
+    LAST_NET_FAIL.with(|f| f.replace(false))
 }
 
 /// 続けて通信に失敗した回数(取得に成功すると 0)。
@@ -605,6 +626,16 @@ mod program_tests {
 #[cfg(test)]
 mod fetch_error_tests {
     use super::fetch_error;
+
+    #[test]
+    fn only_failures_before_the_connection_are_unreached() {
+        use super::is_unreached;
+        assert!(is_unreached(Some(6), "") && is_unreached(Some(7), ""));
+        assert!(is_unreached(Some(28), "curl: (28) Resolving timed out after 10001 milliseconds"));
+        assert!(is_unreached(Some(28), "curl: (28) Connection timed out after 10002 milliseconds"));
+        assert!(!is_unreached(Some(28), "curl: (28) Operation timed out after 25001 milliseconds with 0 bytes received"));
+        assert!(!is_unreached(Some(56), "") && !is_unreached(Some(22), ""));
+    }
 
     #[test]
     fn a_dead_wifi_says_so_in_one_short_line() {
