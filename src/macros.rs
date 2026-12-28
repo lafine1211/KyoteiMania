@@ -74,6 +74,10 @@ pub enum Field {
     YellowN,
     /// 直前の予想の黄色の★の数(前日と同じ割合の決め方)。
     DYellowN,
+    /// その艇が 3 着以内に入る確率(%)。詳細の画面の「3着内%」と同じ値。
+    Top3Prob(Lane),
+    /// 直前の予想で、その艇が 3 着以内に入る確率(%)。
+    DTop3Prob(Lane),
     /// 直前の予想の厳選の EV(確率 × 確定オッズの見込み。2 点のときは高いほう)。オッズを読んだレースだけ。
     DEv,
 }
@@ -105,6 +109,11 @@ const PICK_FIELDS: [Field; 4] = [Field::Picks, Field::DPicks, Field::YellowN, Fi
 /// EV の項目(共有コードの番号は、厳選の項目の後ろに続ける)。
 const EV_FIELDS: [Field; 1] = [Field::DEv];
 
+/// 3 着内率の項目(共有コードの番号は、EV の項目の後ろに続ける。前日の 1〜6 号艇、直前の 1〜6 号艇の順)。
+fn top3_fields() -> Vec<Field> {
+    (0..6).map(Field::Top3Prob).chain((0..6).map(Field::DTop3Prob)).collect()
+}
+
 /// 直前情報の項目(共有コードの番号は、NEW_FIELDS の後ろに続ける。艇ごとの項目は 1〜6 号艇の順)。
 fn late_fields() -> Vec<Field> {
     let mut v = vec![Field::Wind, Field::Wave, Field::Stab, Field::Changed, Field::DStar, Field::DPLine];
@@ -121,6 +130,7 @@ fn code_fields() -> Vec<Field> {
     v.extend(late_fields());
     v.extend(PICK_FIELDS);
     v.extend(EV_FIELDS);
+    v.extend(top3_fields());
     v
 }
 
@@ -146,6 +156,13 @@ pub fn all_fields() -> Vec<Field> {
     // 直前の黄色の★の数は、直前の★の数の次
     let at = v.iter().position(|f| *f == Field::DStar).map(|i| i + 1).unwrap_or(v.len());
     v.insert(at, Field::DYellowN);
+    // 3 着内率は、同じ艇の 1 着確率と、展示タイムの順位の次
+    for l in 0..6 {
+        for (prev, f) in [(Field::WinProb(l), Field::Top3Prob(l)), (Field::ExhRank(l), Field::DTop3Prob(l))] {
+            let at = v.iter().position(|x| *x == prev).map(|i| i + 1).unwrap_or(v.len());
+            v.insert(at, f);
+        }
+    }
     v
 }
 
@@ -177,7 +194,7 @@ fn kind(f: Field) -> Kind {
         Grade => Kind::Choice(&GRADES),
         Class => Kind::Choice(&CLASSES),
         Day => Kind::Num(1.0, 7.0, 1.0),
-        PLine | PBox | TopWin | WinProb(_) => Kind::Num(0.0, 100.0, 5.0),
+        PLine | PBox | TopWin | WinProb(_) | Top3Prob(_) | DTop3Prob(_) => Kind::Num(0.0, 100.0, 5.0),
         TopBoat | InFour | Axis | InTop3 => Kind::Num(1.0, 6.0, 1.0),
         Spread45 | Spread4B | Bottom2 | AxisLine => Kind::Num(0.0, 100.0, 2.0),
         DayGuide | YellowGuide => Kind::Choice(&LEVELS),
@@ -233,6 +250,8 @@ pub fn field_name(f: Field) -> String {
         Age(l) => format!("{}年齢", lane(l)),
         Weight(l) => format!("{}体重", lane(l)),
         WinProb(l) => format!("{}1着確率(%)", lane(l)),
+        Top3Prob(l) => format!("{}3着内率(%)", lane(l)),
+        DTop3Prob(l) => format!("直前の{}3着内率(%)", lane(l)),
         Exh(l) => format!("{}展示タイム", lane(l)),
         ExhRank(l) => format!("{}展示タイム順位", lane(l)),
         Wind => "風速(m)・直前".into(),
@@ -251,7 +270,7 @@ pub fn field_name(f: Field) -> String {
 
 /// 直前情報の項目か(取るまでは分からない項目)。
 pub fn is_late(f: Field) -> bool {
-    matches!(f, Field::Exh(_) | Field::ExhRank(_) | Field::Wind | Field::Wave | Field::Stab | Field::Changed | Field::DStar | Field::DPLine | Field::DPicks | Field::DYellowN | Field::DEv)
+    matches!(f, Field::Exh(_) | Field::ExhRank(_) | Field::Wind | Field::Wave | Field::Stab | Field::Changed | Field::DStar | Field::DPLine | Field::DPicks | Field::DYellowN | Field::DEv | Field::DTop3Prob(_))
 }
 
 impl Macro {
@@ -374,7 +393,7 @@ impl Cond {
         let value = match kind(field) {
             Kind::Num(lo, hi, _) => match field {
                 Field::Star => 4.0,
-                Field::PLine | Field::PBox | Field::TopWin | Field::WinProb(_) => 50.0,
+                Field::PLine | Field::PBox | Field::TopWin | Field::WinProb(_) | Field::Top3Prob(_) | Field::DTop3Prob(_) => 50.0,
                 Field::Spread45 => 20.0,
                 Field::Spread4B | Field::Bottom2 | Field::AxisLine => 24.0,
                 Field::NatWin(_) | Field::LocalWin(_) => 6.0,
@@ -584,6 +603,13 @@ impl RaceView<'_> {
             Age(l) => boat(l)?.age,
             Weight(l) => boat(l)?.weight,
             WinProb(l) => pct(win_probs(self.pred?, self.perms)[l as usize]),
+            // 画面の「3着内%」と同じ、整数にした値で比べる
+            Top3Prob(l) => (self.pred?.top3[l as usize] * 100.0).round(),
+            DTop3Prob(l) => {
+                let late = self.late?;
+                late.et[l as usize]?; // 欠場の艇
+                (late.pred.as_ref()?.top3[l as usize] * 100.0).round()
+            }
             Exh(l) => self.late?.et[l as usize]?,
             ExhRank(l) => {
                 let et = &self.late?.et;
@@ -1234,13 +1260,15 @@ mod tests {
     fn share_codes_keep_the_old_field_numbers_and_carry_the_new_fields() {
         let f = code_fields();
         assert_eq!((f[0], f[12], f[13], f[60]), (Field::Star, Field::InFour, Field::BoatGrade(0), Field::WinProb(5)), "今までの項目の番号は変えない");
-        assert_eq!(f.len(), 61 + NEW_FIELDS.len() + late_fields().len() + PICK_FIELDS.len() + EV_FIELDS.len());
+        assert_eq!(f.len(), 61 + NEW_FIELDS.len() + late_fields().len() + PICK_FIELDS.len() + EV_FIELDS.len() + 12);
         assert_eq!(&f[61..61 + NEW_FIELDS.len()], &NEW_FIELDS);
         let late_at = 61 + NEW_FIELDS.len();
         assert_eq!(&f[late_at..late_at + late_fields().len()], &late_fields()[..], "直前情報の項目は、そのあとに続ける");
         let pick_at = late_at + late_fields().len();
         assert_eq!(&f[pick_at..pick_at + PICK_FIELDS.len()], &PICK_FIELDS, "厳選の項目は、そのあとに続ける");
-        assert_eq!(&f[pick_at + PICK_FIELDS.len()..], &EV_FIELDS, "EV の項目は、そのあとに続ける");
+        let ev_at = pick_at + PICK_FIELDS.len();
+        assert_eq!(&f[ev_at..ev_at + EV_FIELDS.len()], &EV_FIELDS, "EV の項目は、そのあとに続ける");
+        assert_eq!(&f[ev_at + EV_FIELDS.len()..], &top3_fields()[..], "3 着内率の項目は、そのあとに続ける");
         // 画面の並びには、新しい項目が 4艇に入る艇番の次に入り、項目は全部で同じ
         let ui = all_fields();
         // 画面の項目は、共有コードの表より 3 つ少ない(「黄色の★(はい・いいえ)」と「本日の目安」の 2 つは、画面から外した)
@@ -1267,6 +1295,33 @@ mod tests {
             x.next_field(1);
         }
         assert_eq!(x.field, Field::Star);
+    }
+
+    #[test]
+    fn the_top3_rate_of_each_boat_is_a_condition() {
+        let perms = crate::model::perms();
+        let r = race();
+        let mut p = pred(&perms);
+        p.top3 = [0.796, 0.62, 0.5, 0.4, 0.35, 0.334];
+        let c = |f, op, value| Cond { field: f, op, value, or: false, open: 0, close: 0 };
+        let none = RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, late: None };
+        assert!(none.matches_cond(&c(Field::Top3Prob(0), Op::Ge, 80.0)), "画面に 80 と出る艇は、80 以上に入る");
+        assert!(!none.matches_cond(&c(Field::Top3Prob(1), Op::Ge, 65.0)));
+        assert!(none.matches_cond(&c(Field::Top3Prob(5), Op::Le, 35.0)));
+        // 直前の値は、直前の予想から読む。直前情報がないレースと、欠場の艇は、条件を満たさない
+        assert!(!none.matches_cond(&c(Field::DTop3Prob(0), Op::Le, 100.0)));
+        let mut late = late_values();
+        late.pred = Some(Prediction { top3: [0.55, 0.9, 0.5, 0.4, 0.35, 0.0], ..p.clone() });
+        late.et[5] = None;
+        let v = RaceView { late: Some(&late), ..RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, late: None } };
+        assert!(v.matches_cond(&c(Field::DTop3Prob(1), Op::Ge, 90.0)) && !v.matches_cond(&c(Field::DTop3Prob(0), Op::Ge, 60.0)));
+        assert!(!v.matches_cond(&c(Field::DTop3Prob(5), Op::Le, 10.0)));
+        let m = Macro { name: "3着内".into(), conds: vec![c(Field::Top3Prob(0), Op::Ge, 80.0), c(Field::DTop3Prob(5), Op::Le, 30.0)], actions: Actions::default() };
+        assert!(m.uses_late());
+        assert_eq!(from_share_code(&share_code(&m)).unwrap(), m);
+        let ui = all_fields();
+        let next = |f| ui[ui.iter().position(|x| *x == f).unwrap() + 1];
+        assert_eq!((next(Field::WinProb(2)), next(Field::ExhRank(2))), (Field::Top3Prob(2), Field::DTop3Prob(2)));
     }
 
     #[test]
@@ -1353,7 +1408,7 @@ mod tests {
         assert_eq!(g.value_text(), "一般");
         let mut f = Cond::new(Field::Star);
         f.next_field(-1);
-        assert_eq!(f.field, Field::ExhRank(5));
+        assert_eq!(f.field, Field::DTop3Prob(5));
         let mut o = Cond::new(Field::Stab);
         o.next_op(1);
         assert_eq!(o.op, Op::Ne);
