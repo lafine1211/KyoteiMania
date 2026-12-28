@@ -2039,7 +2039,7 @@ fn late_from(it: &Item, d: sim::Direct, stab: bool, seq: u32, perms: &[[usize; 3
         }
         p
     });
-    macros::Late { et: d.et, wind: d.wind, wave: d.wave, stab, changed, pred, ev: None, seq }
+    macros::Late { done: direct_complete(&d), et: d.et, wind: d.wind, wave: d.wave, stab, changed, pred, ev: None, seq }
 }
 
 #[allow(clippy::needless_range_loop)]
@@ -3480,7 +3480,7 @@ fn auto_before(app: &mut App, store: &Store, perms: &[[usize; 3]]) {
         if !(60..=900).contains(&left) {
             continue;
         }
-        if it.late.as_ref().is_some_and(|l| l.et.iter().all(|e| e.is_some())) {
+        if it.late.as_ref().is_some_and(|l| l.done) {
             continue; // 展示タイムはそろっている
         }
         let key = race_key(&today, &it.race);
@@ -4746,13 +4746,54 @@ mod scratched_before_tests {
     }
 
     #[test]
+    fn a_page_without_exhibition_times_is_fetched_again_automatically() {
+        let perms = model::perms();
+        let (today, sod) = jst_now();
+        let d = sod / 60 + 10;
+        let race = Race { venue: 3, rno: 1, name: "予選".into(), deadline: format!("{}:{:02}", d / 60, d % 60), day: 2, venue_zero: 0.0, boats: vec![Some(data::Boat::default()); 6] };
+        let pred = Prediction { p: vec![0.01; 120], yellow: 5, ..Default::default() };
+        let late = |done: bool, yellow: Option<u8>| macros::Late {
+            done,
+            et: [done.then_some(6.7); 6],
+            wind: None,
+            wave: None,
+            stab: false,
+            changed: false,
+            pred: yellow.map(|y| Prediction { yellow: y, ..pred.clone() }),
+            ev: None,
+            seq: 1,
+        };
+        let cond = |field| macros::Cond { field, op: macros::Op::Ge, value: 3.0, or: false, open: 0, close: 0 };
+        let mut app = bare_app();
+        app.mac = macros::Macro {
+            name: "x".into(),
+            conds: vec![cond(macros::Field::YellowN), cond(macros::Field::DYellowN)],
+            actions: macros::Actions { notify_late: true, ..macros::Actions::default() },
+        };
+        app.mac_on = true;
+        let mut asks = |l: Option<macros::Late>| {
+            let item = Item { race: race.clone(), pred: Some(pred.clone()), grade: "Ippan".into(), avg_st: [0.165; 6], x: None, late: l, yellow_off: 0 };
+            let mut st = Store::default();
+            st.days.insert(today.clone(), Day { ymd: today.clone(), items: vec![item], ..Default::default() });
+            app.auto_try.clear();
+            app.auto_hour.clear();
+            auto_before(&mut app, &st, &perms);
+            BEFORE_REQ.lock().unwrap().take().is_some()
+        };
+        assert!(asks(None), "まだ取っていない");
+        assert!(asks(Some(late(false, None))), "展示タイムが空のページだった");
+        assert!(!asks(Some(late(true, Some(4)))), "そろった");
+        assert!(!asks(Some(late(true, Some(0)))), "そろって、条件に合わない");
+    }
+
+    #[test]
     fn macro_alerts_wait_until_the_macro_screen_is_closed() {
         let perms = model::perms();
         let (today, _) = jst_now();
         let boat = || Some(data::Boat { grade: "B1".into(), nw: 5.0, ..Default::default() });
         let race = Race { venue: 9, rno: 12, name: "予選".into(), deadline: "23:59".into(), day: 2, venue_zero: 0.0, boats: vec![boat(), boat(), boat(), boat(), boat(), boat()] };
         let pred = Prediction { p: vec![0.01; 120], top3: [0.5; 6], four: vec![0, 1, 2, 3], line: vec![0, 1, 2, 3, 4, 5], p_line: 0.3, star: 3, ..Default::default() };
-        let late = macros::Late { et: [None; 6], wind: None, wave: None, stab: false, changed: false, pred: Some(pred.clone()), ev: None, seq: 1 };
+        let late = macros::Late { done: false, et: [None; 6], wind: None, wave: None, stab: false, changed: false, pred: Some(pred.clone()), ev: None, seq: 1 };
         let item = Item { race, pred: Some(pred), grade: "Ippan".into(), avg_st: [0.165; 6], x: None, late: Some(late), yellow_off: 0 };
         let mut st = Store::default();
         st.days.insert(today.clone(), Day { ymd: today.clone(), items: vec![item], ..Default::default() });
@@ -4842,7 +4883,7 @@ mod scratched_before_tests {
             Prediction { p, top3: [0.5; 6], four: vec![0, 1, 2, 3], line: vec![hot], p_line: 0.5, star: 3, ..Default::default() }
         };
         // 前日の予想は 1-2-4、直前の予想は 1-2-3。結果は 1-2-3
-        let late = macros::Late { et: [None; 6], wind: None, wave: None, stab: false, changed: false, pred: Some(mk(0)), ev: None, seq: 0 };
+        let late = macros::Late { done: false, et: [None; 6], wind: None, wave: None, stab: false, changed: false, pred: Some(mk(0)), ev: None, seq: 0 };
         let item = Item { race, pred: Some(mk(1)), grade: "Ippan".into(), avg_st: [0.165; 6], x: None, late: Some(late), yellow_off: 0 };
         let r = data::RaceResult { combo: Some([0, 1, 2]), yen: 500, ..Default::default() };
         let day = Day { ymd: "20261217".into(), items: vec![item], results: Some(HashMap::from([((3, 9), r)])), ..Default::default() };

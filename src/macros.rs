@@ -476,6 +476,8 @@ impl Default for Macro {
 /// 直前情報を取ったレースの値(取るまでは持たない)。直前の予想は、6 艇の展示タイムがそろったときだけ。
 #[derive(Clone, Debug, Default)]
 pub struct Late {
+    /// 出走する艇の展示タイムがそろっているか。そろう前のページは、値が空のまま返る。
+    pub done: bool,
     pub et: [Option<f64>; 6],
     pub wind: Option<f64>,
     pub wave: Option<f64>,
@@ -653,8 +655,8 @@ impl RaceView<'_> {
                 t.push(if c.or { Tok::Or } else { Tok::And });
             }
             t.extend((0..c.open).map(|_| Tok::Open));
-            // まだ分からない直前の項目は「満たすかもしれない」。EV は、直前情報を取っても、オッズを読むまで分からない
-            let unknown = is_late(c.field) && (self.late.is_none() || (c.field == Field::DEv && self.late.is_some_and(|l| l.ev.is_none())));
+            // まだ分からない直前の項目は「満たすかもしれない」。展示タイムがそろう前も、まだ分からないとして扱う。EV は、直前情報を取っても、オッズを読むまで分からない
+            let unknown = is_late(c.field) && (self.late.is_none_or(|l| !l.done) || (c.field == Field::DEv && self.late.is_some_and(|l| l.ev.is_none())));
             t.push(Tok::Val(if maybe && unknown { true } else { self.matches_cond(c) }));
             t.extend((0..c.close).map(|_| Tok::Close));
         }
@@ -1218,7 +1220,7 @@ mod tests {
         fn view<'a>(r: &'a Race, p: &'a Prediction, perms: &'a [[usize; 3]], late: Option<&'a Late>) -> RaceView<'a> {
             RaceView { race: r, pred: Some(p), grade: "G1", perms, late }
         }
-        let mut l = Late { et: [None; 6], wind: None, wave: None, stab: false, changed: false, pred: Some(p.clone()), ev: None, seq: 1 };
+        let mut l = Late { done: true, et: [None; 6], wind: None, wave: None, stab: false, changed: false, pred: Some(p.clone()), ev: None, seq: 1 };
         assert!(!view(&r, &p, &perms, None).matches(&m) && view(&r, &p, &perms, None).may_match(&m), "直前情報の前");
         assert!(!view(&r, &p, &perms, Some(&l)).matches(&m) && view(&r, &p, &perms, Some(&l)).may_match(&m), "直前情報のあと、オッズの前");
         l.ev = Some(1.05);
@@ -1429,7 +1431,7 @@ mod tests {
         let (r, mut p) = (race(), pred(&perms));
         let m = samples().into_iter().find(|m| m.name == "前日も直前も黄色の★3つ以上").expect("サンプル");
         p.yellow = 3;
-        let mut l = Late { et: [None; 6], wind: None, wave: None, stab: false, changed: false, pred: Some(p.clone()), ev: None, seq: 1 };
+        let mut l = Late { done: true, et: [None; 6], wind: None, wave: None, stab: false, changed: false, pred: Some(p.clone()), ev: None, seq: 1 };
         let view = |pre: &Prediction, late: &Late| RaceView { race: &r, pred: Some(pre), grade: "G1", perms: &perms, late: Some(late) }.matches(&m);
         assert!(view(&p, &l), "前日も直前も 3");
         let mut day_of = p.clone();
@@ -1462,7 +1464,7 @@ mod tests {
         }
         assert!(ok(&yp, None, c(Field::YellowN, Op::Ge, 1.0)));
         // 直前の★も同じ
-        let late_with = |yellow: u8| Late { et: [None; 6], wind: None, wave: None, stab: false, changed: false, pred: Some(Prediction { yellow, ..p.clone() }), ev: None, seq: 1 };
+        let late_with = |yellow: u8| Late { done: true, et: [None; 6], wind: None, wave: None, stab: false, changed: false, pred: Some(Prediction { yellow, ..p.clone() }), ev: None, seq: 1 };
         let (late_yellow, late_grey) = (late_with(4), late_with(0));
         assert!(!ok(&p, Some(&late_yellow), c(Field::DStar, Op::Ge, 5.0)));
         assert!(ok(&p, Some(&late_yellow), c(Field::DYellowN, Op::Ge, 4.0)));
@@ -1677,7 +1679,7 @@ mod tests {
     }
 
     fn late_values() -> Late {
-        Late { et: [Some(6.80), Some(6.70), Some(6.75), Some(6.90), Some(6.70), Some(6.95)], wind: Some(5.0), wave: Some(8.0), stab: true, changed: false, pred: None, ev: None, seq: 1 }
+        Late { done: true, et: [Some(6.80), Some(6.70), Some(6.75), Some(6.90), Some(6.70), Some(6.95)], wind: Some(5.0), wave: Some(8.0), stab: true, changed: false, pred: None, ev: None, seq: 1 }
     }
 
     #[test]
@@ -1760,7 +1762,7 @@ mod tests {
         let mut r = race();
         let mut p = pred(&perms);
         p.star = 5;
-        let mut late = Late { et: [Some(6.70), Some(6.72), Some(6.73), Some(6.74), Some(6.75), Some(6.76)], wind: None, wave: None, stab: false, changed: false, pred: Some(p.clone()), ev: None, seq: 1 };
+        let mut late = Late { done: true, et: [Some(6.70), Some(6.72), Some(6.73), Some(6.74), Some(6.75), Some(6.76)], wind: None, wave: None, stab: false, changed: false, pred: Some(p.clone()), ev: None, seq: 1 };
         late.pred.as_mut().unwrap().star = 5;
         let view = |r: &Race, p: &Prediction, l: &Late| RaceView { race: r, pred: Some(p), grade: "G1", perms: &perms, late: Some(l) }.matches(&m);
         // 展示が最速で、5R、予選、モーター 30: 特選でもモーター 40 以上でもないので、外れる
