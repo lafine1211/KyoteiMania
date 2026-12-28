@@ -35,9 +35,9 @@ pub enum Field {
     WinProb(Lane),
     /// 軸の艇番: 4艇の中で、1着の確率が最も高い艇。
     Axis,
-    /// 上位3艇に入る艇番(4艇のうち、3着以内の確率の高い 3 艇)。
+    /// 上位3艇に入る艇番(詳細の画面の「3着内%」の大きい 3 艇)。
     InTop3,
-    /// 4艇の絞れ具合: 3着以内の確率(補正前)を大きい順に並べたときの、4位と5位の差。
+    /// 4艇の絞れ具合: 詳細の画面の「3着内%」を大きい順に並べたときの、4位と5位の差。
     Spread45,
     /// 4位と、下位2艇(5・6位)の平均との差。
     Spread4B,
@@ -601,20 +601,20 @@ impl RaceView<'_> {
             }
             InFour | InTop3 | DInTop3 => return None, // matches_cond() が扱う(値は 1 つでなく集合)
             Axis => self.pred?.axis()? as f64 + 1.0,
-            Spread45 => pct(self.pred?.spread()?.0),
-            Spread4B => pct(self.pred?.spread()?.1),
-            Bottom2 => pct(self.pred?.spread()?.2),
+            Spread45 => self.pred?.spread()?.0,
+            Spread4B => self.pred?.spread()?.1,
+            Bottom2 => self.pred?.spread()?.2,
             DSpread45 | DSpread4B | DBottom2 => {
                 let late = self.late?;
                 if late.et.iter().any(|x| x.is_none()) {
                     return None; // 欠場の艇があるレースには、5・6位がそろわない
                 }
                 let (d45, d4b, bot) = late.pred.as_ref()?.spread()?;
-                pct(match f {
+                match f {
                     DSpread45 => d45,
                     DSpread4B => d4b,
                     _ => bot,
-                })
+                }
             }
             AxisLine => {
                 let p = self.pred?;
@@ -673,7 +673,7 @@ impl RaceView<'_> {
             let p = if c.field == Field::DInTop3 { self.late.and_then(|l| l.pred.as_ref()) } else { self.pred };
             let Some(p) = p else { return false };
             let boat = (c.value as usize).saturating_sub(1);
-            let has = if c.field == Field::InFour { p.four.contains(&boat) } else { p.four.iter().take(3).any(|&b| b == boat) };
+            let has = if c.field == Field::InFour { p.four.contains(&boat) } else { p.best3().contains(&boat) };
             return match c.op {
                 Op::Ne => !has,
                 _ => has,
@@ -1196,15 +1196,14 @@ mod tests {
         let p: Vec<f64> = perms.iter().map(|c| if c[0] == 0 { 0.6 / 20.0 } else { 0.4 / 100.0 }).collect();
         Prediction {
             p,
-            top3: [0.9, 0.5, 0.5, 0.4, 0.4, 0.3],
+            top3: [0.90, 0.72, 0.60, 0.46, 0.20, 0.12],
             four: vec![0, 1, 2, 3],
             line: vec![0],
             p_line: 0.33,
             p_box: 0.6,
             star: 4,
             yellow: 0,
-            // 補正する前の確率: 3着以内の大きい順は 0.90 0.72 0.60 0.46 | 0.20 0.12、1着は 1 号艇が最も高い
-            raw_top3: [0.90, 0.72, 0.60, 0.46, 0.20, 0.12],
+            // 補正する前の1着の確率は、1 号艇が最も高い
             raw_w1: [0.60, 0.15, 0.10, 0.08, 0.05, 0.02],
         }
     }
@@ -1263,7 +1262,7 @@ mod tests {
         assert!(!v.matches_cond(&c(Field::YellowGuide, Op::Eq, 0.0)) && !v.matches_cond(&c(Field::YellowGuide, Op::Ne, 2.0)));
         // 欠場の艇がいる(下位が 2 艇に満たない)ときは、絞れ具合は分からない
         let mut q = pred(&perms);
-        q.raw_top3[5] = 0.0;
+        q.top3[5] = 0.0;
         let sv = RaceView { race: &r, pred: Some(&q), grade: "G1", perms: &perms, late: None };
         assert!(!sv.matches_cond(&c(Field::Spread45, Op::Ge, 0.0)));
     }
@@ -1328,13 +1327,34 @@ mod tests {
         assert_eq!(x.field, Field::Star);
     }
 
+    /// 差と平均は、画面に出る整数の「3着内%」から計算した値と同じになる。
+    #[test]
+    fn the_rank_conditions_match_the_numbers_on_the_screen() {
+        let perms = crate::model::perms();
+        let r = race();
+        let mut p = pred(&perms);
+        // 画面には 94 63 73 17 18 35 と出る: 4位 35、5位 18、6位 17
+        p.top3 = [0.941, 0.632, 0.727, 0.174, 0.176, 0.3535];
+        let c = |f, op, value| Cond { field: f, op, value, or: false, open: 0, close: 0 };
+        let mut late = late_values();
+        late.pred = Some(p.clone());
+        let v = RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, late: Some(&late) };
+        for (f, x) in [(Field::Spread45, 17.0), (Field::Spread4B, 17.5), (Field::Bottom2, 17.5), (Field::DSpread45, 17.0), (Field::DSpread4B, 17.5), (Field::DBottom2, 17.5)] {
+            assert_eq!(v.value(f), Some(x), "{}", field_name(f));
+        }
+        assert!(!v.matches_cond(&c(Field::DSpread45, Op::Ge, 18.0)) && v.matches_cond(&c(Field::DBottom2, Op::Le, 18.0)));
+        // 上位3艇も、画面の 3着内% の大きい 3 艇(4艇の並びには、よらない)
+        p.top3 = [0.9, 0.3, 0.6, 0.5, 0.4, 0.3];
+        let v = RaceView { late: None, ..RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, late: None } };
+        assert!(v.matches_cond(&c(Field::InTop3, Op::Eq, 4.0)) && v.matches_cond(&c(Field::InTop3, Op::Ne, 2.0)));
+    }
+
     #[test]
     fn the_top3_rate_of_each_boat_is_a_condition() {
         let perms = crate::model::perms();
         let r = race();
         let mut p = pred(&perms);
         p.top3 = [0.796, 0.62, 0.5, 0.4, 0.35, 0.334];
-        p.raw_top3 = [0.9, 0.7, 0.6, 0.5, 0.2, 0.1];
         let c = |f, op, value| Cond { field: f, op, value, or: false, open: 0, close: 0 };
         let none = RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, late: None };
         assert!(none.matches_cond(&c(Field::Top3Prob(0), Op::Ge, 80.0)), "画面に 80 と出る艇は、80 以上に入る");
@@ -1353,18 +1373,17 @@ mod tests {
         assert_eq!(from_share_code(&share_code(&m)).unwrap(), m);
         // 5・6位の平均は、前日と直前を別の項目で選ぶ
         let mut late = late_values();
-        late.pred = Some(Prediction { raw_top3: [0.9, 0.6, 0.5, 0.4, 0.35, 0.25], ..p.clone() });
+        late.pred = Some(Prediction { top3: [0.4, 0.9, 0.25, 0.6, 0.5, 0.35], ..p.clone() });
         let v = RaceView { late: Some(&late), ..RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, late: None } };
-        assert!(v.matches_cond(&c(Field::Bottom2, Op::Eq, 15.0)) && v.matches_cond(&c(Field::DBottom2, Op::Eq, 30.0)));
+        assert!(v.matches_cond(&c(Field::Bottom2, Op::Eq, 34.0)) && v.matches_cond(&c(Field::DBottom2, Op::Eq, 30.0)));
         late.et[5] = None;
         let v = RaceView { late: Some(&late), ..RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, late: None } };
         assert!(!v.matches_cond(&c(Field::DBottom2, Op::Le, 100.0)), "欠場の艇があるレース");
         // 順位の項目は、どれも前日と直前を別に選ぶ。直前は 4位 0.40、5位 0.35、6位 0.25
         late.et[5] = Some(6.95);
-        late.pred.as_mut().unwrap().four = vec![1, 3, 4, 0];
         let v = RaceView { late: Some(&late), ..RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, late: None } };
-        assert!(v.matches_cond(&c(Field::Spread45, Op::Eq, 30.0)) && v.matches_cond(&c(Field::DSpread45, Op::Eq, 5.0)));
-        assert!(v.matches_cond(&c(Field::Spread4B, Op::Eq, 35.0)) && v.matches_cond(&c(Field::DSpread4B, Op::Eq, 10.0)));
+        assert!(v.matches_cond(&c(Field::Spread45, Op::Eq, 5.0)) && v.matches_cond(&c(Field::DSpread45, Op::Eq, 5.0)));
+        assert!(v.matches_cond(&c(Field::Spread4B, Op::Eq, 6.0)) && v.matches_cond(&c(Field::DSpread4B, Op::Eq, 10.0)));
         assert!(v.matches_cond(&c(Field::InTop3, Op::Eq, 1.0)) && !v.matches_cond(&c(Field::DInTop3, Op::Eq, 1.0)));
         assert!(v.matches_cond(&c(Field::DInTop3, Op::Eq, 5.0)) && v.matches_cond(&c(Field::DInTop3, Op::Ne, 1.0)));
         for f in RANK_FIELDS {

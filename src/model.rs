@@ -358,22 +358,30 @@ pub struct Prediction {
     pub star: u8,
     /// 黄色の★の数(0〜5)。厳選の回収率の予測の得点が、全レースの上位 5% で 1、4% で 2、3% で 3、2% で 4、1% で 5。
     pub yellow: u8,
-    /// 補正する前の、3着以内の確率と1着の確率(4艇の絞れ具合、軸、上位3艇は、これで決める)。
-    pub raw_top3: [f64; 6],
+    /// 補正する前の、1着の確率(軸は、これで決める)。
     pub raw_w1: [f64; 6],
 }
 
 impl Prediction {
-    /// 4艇の絞れ具合: (4位と5位の差、4位と下位2艇(5・6位)の平均との差、下位2艇の平均)。3着以内の確率(補正前)の大きい順。
+    /// 4艇の絞れ具合: (4位と5位の差、4位と下位2艇(5・6位)の平均との差、下位2艇の平均)。単位は %。
+    /// 詳細の画面に出す「3着内%」(整数)の大きい順に数えるので、画面の数字から計算した値と同じになる。
     /// 欠場の艇がいるとき(下位が 2 艇に満たない)は None。
     pub fn spread(&self) -> Option<(f64, f64, f64)> {
-        let mut t = self.raw_top3;
-        t.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-        if t[5] <= 0.0 {
+        if self.top3.iter().any(|x| *x <= 0.0) {
             return None;
         }
+        let mut t = self.top3.map(|x| (x * 100.0).round());
+        t.sort_by(|a, b| b.total_cmp(a));
         let bot = (t[4] + t[5]) / 2.0;
         Some((t[3] - t[4], t[3] - bot, bot))
+    }
+
+    /// 上位3艇: 詳細の画面に出す「3着内%」の大きい 3 艇(0..6)。欠場の艇は入らない。
+    pub fn best3(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = (0..6).filter(|&j| self.top3[j] > 0.0).collect();
+        v.sort_by(|&a, &b| self.top3[b].total_cmp(&self.top3[a]).then(a.cmp(&b)));
+        v.truncate(3);
+        v
     }
 
     /// 軸: 4艇の中で、1着の確率(補正前)が最も高い艇(0..6)。
@@ -472,7 +480,7 @@ pub fn select(pr: &Params, perms: &[[usize; 3]], mut p: Vec<f64>, scratched: &[u
     for (i, c) in perms.iter().enumerate() {
         raw_w1[c[0]] += p[i];
     }
-    Prediction { p: pc, top3: top3c, four, line, p_line, p_box, star, yellow: 0, raw_top3: top3, raw_w1 }
+    Prediction { p: pc, top3: top3c, four, line, p_line, p_box, star, yellow: 0, raw_w1 }
 }
 
 /// レース結果に対して、`bets` の買い目をそれぞれ 100 円ずつ買ったときの払戻(100 円単位)。
@@ -685,7 +693,7 @@ mod restar_tests {
     use super::*;
 
     fn pred(p_line: f64, star: u8) -> Prediction {
-        Prediction { p: vec![], top3: [0.0; 6], four: vec![], line: vec![], p_line, p_box: 0.0, star, yellow: 0, raw_top3: [0.0; 6], raw_w1: [0.0; 6] }
+        Prediction { p: vec![], top3: [0.0; 6], four: vec![], line: vec![], p_line, p_box: 0.0, star, yellow: 0, raw_w1: [0.0; 6] }
     }
 
     #[test]
