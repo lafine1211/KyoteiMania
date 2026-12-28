@@ -363,15 +363,20 @@ pub struct Prediction {
 }
 
 impl Prediction {
-    /// 4艇の絞れ具合: (4位と5位の差、4位と下位2艇(5・6位)の平均との差、下位2艇の平均)。単位は %。
-    /// 詳細の画面に出す「3着内%」(整数)の大きい順に数えるので、画面の数字から計算した値と同じになる。
-    /// 欠場の艇がいるとき(下位が 2 艇に満たない)は None。
-    pub fn spread(&self) -> Option<(f64, f64, f64)> {
+    /// 詳細の画面に出す「3着内%」(整数)を、大きい順に並べたもの。欠場の艇がいるとき(6 艇そろわない)は None。
+    pub fn ranked(&self) -> Option<[f64; 6]> {
         if self.top3.iter().any(|x| *x <= 0.0) {
             return None;
         }
         let mut t = self.top3.map(|x| (x * 100.0).round());
         t.sort_by(|a, b| b.total_cmp(a));
+        Some(t)
+    }
+
+    /// 4艇の絞れ具合: (4位と5位の差、4位と下位2艇(5・6位)の平均との差、下位2艇の平均)。単位は %。
+    /// 欠場の艇がいるときは None。
+    pub fn spread(&self) -> Option<(f64, f64, f64)> {
+        let t = self.ranked()?;
         let bot = (t[4] + t[5]) / 2.0;
         Some((t[3] - t[4], t[3] - bot, bot))
     }
