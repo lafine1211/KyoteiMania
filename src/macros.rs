@@ -78,6 +78,14 @@ pub enum Field {
     Top3Prob(Lane),
     /// 直前の予想で、その艇が 3 着以内に入る確率(%)。
     DTop3Prob(Lane),
+    /// 直前の予想で、下位2艇(5・6位)の3着以内の確率の平均。
+    DBottom2,
+    /// 直前の予想で、上位3艇に入る艇番。
+    DInTop3,
+    /// 直前の予想で、4位と5位の差。
+    DSpread45,
+    /// 直前の予想で、4位と、下位2艇(5・6位)の平均との差。
+    DSpread4B,
     /// 直前の予想の厳選の EV(確率 × 確定オッズの見込み。2 点のときは高いほう)。オッズを読んだレースだけ。
     DEv,
 }
@@ -109,9 +117,12 @@ const PICK_FIELDS: [Field; 4] = [Field::Picks, Field::DPicks, Field::YellowN, Fi
 /// EV の項目(共有コードの番号は、厳選の項目の後ろに続ける)。
 const EV_FIELDS: [Field; 1] = [Field::DEv];
 
-/// 3 着内率の項目(共有コードの番号は、EV の項目の後ろに続ける。前日の 1〜6 号艇、直前の 1〜6 号艇の順)。
+/// 直前の予想の順位の項目(前日の InTop3・Spread45・Spread4B・Bottom2 にあたる)。画面で並べる順。
+const RANK_FIELDS: [Field; 4] = [Field::DInTop3, Field::DSpread45, Field::DSpread4B, Field::DBottom2];
+
+/// 3 着内率の項目(共有コードの番号は、EV の項目の後ろに続ける。前日の 1〜6 号艇、直前の 1〜6 号艇、直前の順位の項目の順)。
 fn top3_fields() -> Vec<Field> {
-    (0..6).map(Field::Top3Prob).chain((0..6).map(Field::DTop3Prob)).collect()
+    (0..6).map(Field::Top3Prob).chain((0..6).map(Field::DTop3Prob)).chain(RANK_FIELDS).collect()
 }
 
 /// 直前情報の項目(共有コードの番号は、NEW_FIELDS の後ろに続ける。艇ごとの項目は 1〜6 号艇の順)。
@@ -156,6 +167,9 @@ pub fn all_fields() -> Vec<Field> {
     // 直前の黄色の★の数は、直前の★の数の次
     let at = v.iter().position(|f| *f == Field::DStar).map(|i| i + 1).unwrap_or(v.len());
     v.insert(at, Field::DYellowN);
+    // 直前の順位の項目は、直前の厳選の EV の次
+    let at = v.iter().position(|f| *f == Field::DEv).map(|i| i + 1).unwrap_or(v.len());
+    v.splice(at..at, RANK_FIELDS);
     // 3 着内率は、同じ艇の 1 着確率と、展示タイムの順位の次
     for l in 0..6 {
         for (prev, f) in [(Field::WinProb(l), Field::Top3Prob(l)), (Field::ExhRank(l), Field::DTop3Prob(l))] {
@@ -195,8 +209,8 @@ fn kind(f: Field) -> Kind {
         Class => Kind::Choice(&CLASSES),
         Day => Kind::Num(1.0, 7.0, 1.0),
         PLine | PBox | TopWin | WinProb(_) | Top3Prob(_) | DTop3Prob(_) => Kind::Num(0.0, 100.0, 5.0),
-        TopBoat | InFour | Axis | InTop3 => Kind::Num(1.0, 6.0, 1.0),
-        Spread45 | Spread4B | Bottom2 | AxisLine => Kind::Num(0.0, 100.0, 2.0),
+        TopBoat | InFour | Axis | InTop3 | DInTop3 => Kind::Num(1.0, 6.0, 1.0),
+        Spread45 | Spread4B | Bottom2 | DSpread45 | DSpread4B | DBottom2 | AxisLine => Kind::Num(0.0, 100.0, 2.0),
         DayGuide | YellowGuide => Kind::Choice(&LEVELS),
         BoatGrade(_) => Kind::Choice(&BOAT_GRADES),
         NatWin(_) | LocalWin(_) => Kind::Num(0.0, 10.0, 0.5),
@@ -235,10 +249,14 @@ pub fn field_name(f: Field) -> String {
         TopBoat => "本命の艇番".into(),
         InFour => "4艇に入る艇番".into(),
         Axis => "軸の艇番".into(),
-        InTop3 => "上位3艇に入る艇番".into(),
-        Spread45 => "4位と5位の差(%)".into(),
-        Spread4B => "4位と5・6位の差(%)".into(),
-        Bottom2 => "5・6位の3着内平均(%)".into(),
+        InTop3 => "前日の上位3艇に入る艇番".into(),
+        DInTop3 => "直前の上位3艇に入る艇番".into(),
+        Spread45 => "前日の4位と5位の差(%)".into(),
+        DSpread45 => "直前の4位と5位の差(%)".into(),
+        Spread4B => "前日の4位と5・6位の差(%)".into(),
+        DSpread4B => "直前の4位と5・6位の差(%)".into(),
+        Bottom2 => "前日の5・6位の3着内平均(%)".into(),
+        DBottom2 => "直前の5・6位の3着内平均(%)".into(),
         AxisLine => "軸1着流しの確率(%)".into(),
         DayGuide => "本日の目安(全レース)".into(),
         YellowGuide => "本日の目安(黄色の★)".into(),
@@ -250,7 +268,7 @@ pub fn field_name(f: Field) -> String {
         Age(l) => format!("{}年齢", lane(l)),
         Weight(l) => format!("{}体重", lane(l)),
         WinProb(l) => format!("{}1着確率(%)", lane(l)),
-        Top3Prob(l) => format!("{}3着内率(%)", lane(l)),
+        Top3Prob(l) => format!("前日の{}3着内率(%)", lane(l)),
         DTop3Prob(l) => format!("直前の{}3着内率(%)", lane(l)),
         Exh(l) => format!("{}展示タイム", lane(l)),
         ExhRank(l) => format!("{}展示タイム順位", lane(l)),
@@ -270,7 +288,7 @@ pub fn field_name(f: Field) -> String {
 
 /// 直前情報の項目か(取るまでは分からない項目)。
 pub fn is_late(f: Field) -> bool {
-    matches!(f, Field::Exh(_) | Field::ExhRank(_) | Field::Wind | Field::Wave | Field::Stab | Field::Changed | Field::DStar | Field::DPLine | Field::DPicks | Field::DYellowN | Field::DEv | Field::DTop3Prob(_))
+    matches!(f, Field::Exh(_) | Field::ExhRank(_) | Field::Wind | Field::Wave | Field::Stab | Field::Changed | Field::DStar | Field::DPLine | Field::DPicks | Field::DYellowN | Field::DEv | Field::DTop3Prob(_)) || RANK_FIELDS.contains(&f)
 }
 
 impl Macro {
@@ -394,8 +412,8 @@ impl Cond {
             Kind::Num(lo, hi, _) => match field {
                 Field::Star => 4.0,
                 Field::PLine | Field::PBox | Field::TopWin | Field::WinProb(_) | Field::Top3Prob(_) | Field::DTop3Prob(_) => 50.0,
-                Field::Spread45 => 20.0,
-                Field::Spread4B | Field::Bottom2 | Field::AxisLine => 24.0,
+                Field::Spread45 | Field::DSpread45 => 20.0,
+                Field::Spread4B | Field::Bottom2 | Field::DSpread4B | Field::DBottom2 | Field::AxisLine => 24.0,
                 Field::NatWin(_) | Field::LocalWin(_) => 6.0,
                 Field::Motor2(_) | Field::Boat2(_) => 40.0,
                 Field::Exh(_) => 6.75,
@@ -581,11 +599,23 @@ impl RaceView<'_> {
                 let w = win_probs(self.pred?, self.perms);
                 (0..6).max_by(|a, b| w[*a].partial_cmp(&w[*b]).unwrap().then(b.cmp(a)))? as f64 + 1.0
             }
-            InFour | InTop3 => return None, // matches_cond() が扱う(値は 1 つでなく集合)
+            InFour | InTop3 | DInTop3 => return None, // matches_cond() が扱う(値は 1 つでなく集合)
             Axis => self.pred?.axis()? as f64 + 1.0,
             Spread45 => pct(self.pred?.spread()?.0),
             Spread4B => pct(self.pred?.spread()?.1),
             Bottom2 => pct(self.pred?.spread()?.2),
+            DSpread45 | DSpread4B | DBottom2 => {
+                let late = self.late?;
+                if late.et.iter().any(|x| x.is_none()) {
+                    return None; // 欠場の艇があるレースには、5・6位がそろわない
+                }
+                let (d45, d4b, bot) = late.pred.as_ref()?.spread()?;
+                pct(match f {
+                    DSpread45 => d45,
+                    DSpread4B => d4b,
+                    _ => bot,
+                })
+            }
             AxisLine => {
                 let p = self.pred?;
                 let ax = p.axis()?;
@@ -639,8 +669,9 @@ impl RaceView<'_> {
     }
 
     pub fn matches_cond(&self, c: &Cond) -> bool {
-        if c.field == Field::InFour || c.field == Field::InTop3 {
-            let Some(p) = self.pred else { return false };
+        if matches!(c.field, Field::InFour | Field::InTop3 | Field::DInTop3) {
+            let p = if c.field == Field::DInTop3 { self.late.and_then(|l| l.pred.as_ref()) } else { self.pred };
+            let Some(p) = p else { return false };
             let boat = (c.value as usize).saturating_sub(1);
             let has = if c.field == Field::InFour { p.four.contains(&boat) } else { p.four.iter().take(3).any(|&b| b == boat) };
             return match c.op {
@@ -1260,7 +1291,7 @@ mod tests {
     fn share_codes_keep_the_old_field_numbers_and_carry_the_new_fields() {
         let f = code_fields();
         assert_eq!((f[0], f[12], f[13], f[60]), (Field::Star, Field::InFour, Field::BoatGrade(0), Field::WinProb(5)), "今までの項目の番号は変えない");
-        assert_eq!(f.len(), 61 + NEW_FIELDS.len() + late_fields().len() + PICK_FIELDS.len() + EV_FIELDS.len() + 12);
+        assert_eq!(f.len(), 61 + NEW_FIELDS.len() + late_fields().len() + PICK_FIELDS.len() + EV_FIELDS.len() + 16);
         assert_eq!(&f[61..61 + NEW_FIELDS.len()], &NEW_FIELDS);
         let late_at = 61 + NEW_FIELDS.len();
         assert_eq!(&f[late_at..late_at + late_fields().len()], &late_fields()[..], "直前情報の項目は、そのあとに続ける");
@@ -1303,6 +1334,7 @@ mod tests {
         let r = race();
         let mut p = pred(&perms);
         p.top3 = [0.796, 0.62, 0.5, 0.4, 0.35, 0.334];
+        p.raw_top3 = [0.9, 0.7, 0.6, 0.5, 0.2, 0.1];
         let c = |f, op, value| Cond { field: f, op, value, or: false, open: 0, close: 0 };
         let none = RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, late: None };
         assert!(none.matches_cond(&c(Field::Top3Prob(0), Op::Ge, 80.0)), "画面に 80 と出る艇は、80 以上に入る");
@@ -1318,6 +1350,33 @@ mod tests {
         assert!(!v.matches_cond(&c(Field::DTop3Prob(5), Op::Le, 10.0)));
         let m = Macro { name: "3着内".into(), conds: vec![c(Field::Top3Prob(0), Op::Ge, 80.0), c(Field::DTop3Prob(5), Op::Le, 30.0)], actions: Actions::default() };
         assert!(m.uses_late());
+        assert_eq!(from_share_code(&share_code(&m)).unwrap(), m);
+        // 5・6位の平均は、前日と直前を別の項目で選ぶ
+        let mut late = late_values();
+        late.pred = Some(Prediction { raw_top3: [0.9, 0.6, 0.5, 0.4, 0.35, 0.25], ..p.clone() });
+        let v = RaceView { late: Some(&late), ..RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, late: None } };
+        assert!(v.matches_cond(&c(Field::Bottom2, Op::Eq, 15.0)) && v.matches_cond(&c(Field::DBottom2, Op::Eq, 30.0)));
+        late.et[5] = None;
+        let v = RaceView { late: Some(&late), ..RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, late: None } };
+        assert!(!v.matches_cond(&c(Field::DBottom2, Op::Le, 100.0)), "欠場の艇があるレース");
+        // 順位の項目は、どれも前日と直前を別に選ぶ。直前は 4位 0.40、5位 0.35、6位 0.25
+        late.et[5] = Some(6.95);
+        late.pred.as_mut().unwrap().four = vec![1, 3, 4, 0];
+        let v = RaceView { late: Some(&late), ..RaceView { race: &r, pred: Some(&p), grade: "G1", perms: &perms, late: None } };
+        assert!(v.matches_cond(&c(Field::Spread45, Op::Eq, 30.0)) && v.matches_cond(&c(Field::DSpread45, Op::Eq, 5.0)));
+        assert!(v.matches_cond(&c(Field::Spread4B, Op::Eq, 35.0)) && v.matches_cond(&c(Field::DSpread4B, Op::Eq, 10.0)));
+        assert!(v.matches_cond(&c(Field::InTop3, Op::Eq, 1.0)) && !v.matches_cond(&c(Field::DInTop3, Op::Eq, 1.0)));
+        assert!(v.matches_cond(&c(Field::DInTop3, Op::Eq, 5.0)) && v.matches_cond(&c(Field::DInTop3, Op::Ne, 1.0)));
+        for f in RANK_FIELDS {
+            let x = Cond::new(f);
+            assert!(!none.matches_cond(&x) && !none.matches_cond(&Cond { op: Op::Ne, ..x.clone() }), "直前情報がないレース");
+            let m = Macro { conds: vec![x], ..m.clone() };
+            assert!(is_late(f) && m.uses_late() && none.may_match(&m));
+            assert_eq!(from_share_code(&share_code(&m)).unwrap(), m);
+        }
+        assert!(is_late(Field::DBottom2) && !is_late(Field::Bottom2));
+        assert_eq!((field_name(Field::Bottom2), field_name(Field::DBottom2)), ("前日の5・6位の3着内平均(%)".into(), "直前の5・6位の3着内平均(%)".into()));
+        let m = Macro { conds: vec![c(Field::DBottom2, Op::Le, 24.0)], ..m };
         assert_eq!(from_share_code(&share_code(&m)).unwrap(), m);
         let ui = all_fields();
         let next = |f| ui[ui.iter().position(|x| *x == f).unwrap() + 1];
