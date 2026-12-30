@@ -90,6 +90,8 @@ pub enum Field {
     RankProb(Lane),
     /// 直前の予想で、その順位の艇の 3着内率(%)。
     DRankProb(Lane),
+    /// A 級(A1・A2)の選手の人数。0 は 6 艇とも B 級。
+    ACount,
     /// 直前の予想の厳選の EV(確率 × 確定オッズの見込み。2 点のときは高いほう)。オッズを読んだレースだけ。
     DEv,
 }
@@ -152,6 +154,7 @@ fn code_fields() -> Vec<Field> {
     v.extend(EV_FIELDS);
     v.extend(top3_fields());
     v.extend(rank_prob_fields());
+    v.push(Field::ACount);
     v
 }
 
@@ -180,6 +183,9 @@ pub fn all_fields() -> Vec<Field> {
     // 直前の順位の項目は、直前の厳選の EV の次
     let at = v.iter().position(|f| *f == Field::DEv).map(|i| i + 1).unwrap_or(v.len());
     v.splice(at..at, RANK_FIELDS);
+    // A 級の人数は、1 号艇の級の前
+    let at = v.iter().position(|f| *f == Field::BoatGrade(0)).unwrap_or(v.len());
+    v.insert(at, Field::ACount);
     // 順位ごとの 3 着内率は、5・6位の平均の次
     for (prev, f) in [(Field::Bottom2, Field::RankProb as fn(Lane) -> Field), (Field::DBottom2, Field::DRankProb)] {
         let at = v.iter().position(|x| *x == prev).map(|i| i + 1).unwrap_or(v.len());
@@ -232,6 +238,7 @@ fn kind(f: Field) -> Kind {
         Motor2(_) | Boat2(_) => Kind::Num(0.0, 100.0, 5.0),
         Age(_) => Kind::Num(15.0, 70.0, 1.0),
         Weight(_) => Kind::Num(40.0, 70.0, 1.0),
+        ACount => Kind::Num(0.0, 6.0, 1.0),
         Exh(_) => Kind::Num(6.0, 7.5, 0.05),
         ExhRank(_) => Kind::Num(1.0, 6.0, 1.0),
         Wind => Kind::Num(0.0, 15.0, 1.0),
@@ -275,6 +282,7 @@ pub fn field_name(f: Field) -> String {
         AxisLine => "軸1着流しの確率(%)".into(),
         DayGuide => "本日の目安(全レース)".into(),
         YellowGuide => "本日の目安(黄色の★)".into(),
+        ACount => "A級の人数(0 は全員B級)".into(),
         BoatGrade(l) => format!("{}級", lane(l)),
         NatWin(l) => format!("{}全国勝率", lane(l)),
         LocalWin(l) => format!("{}当地勝率", lane(l)),
@@ -440,7 +448,7 @@ impl Cond {
                 Field::DStar => 4.0,
                 Field::YellowN | Field::DYellowN => 1.0,
                 Field::DPLine => 50.0,
-                Field::Picks | Field::DPicks => 1.0,
+                Field::Picks | Field::DPicks | Field::ACount => 1.0,
                 Field::DEv => 1.0,
                 _ => lo.max(hi.min(lo)),
             },
@@ -648,6 +656,18 @@ impl RaceView<'_> {
                 pct(self.perms.iter().enumerate().filter(|(_, c)| c[0] == ax && c.iter().all(|j| p.four.contains(j))).map(|(i, _)| p.p[i]).sum())
             }
             DayGuide | YellowGuide => return None, // 廃止(古いマクロは、読み込むときに読み替える)
+            ACount => {
+                // 級の分からない艇があるときは、数えない
+                let mut n = 0;
+                for l in 0..6 {
+                    match boat(l)?.grade.as_str() {
+                        "A1" | "A2" => n += 1,
+                        "B1" | "B2" => {}
+                        _ => return None,
+                    }
+                }
+                n as f64
+            }
             BoatGrade(l) => {
                 let g = boat(l)?.grade.clone();
                 BOAT_GRADES.iter().position(|x| *x == g)? as f64
@@ -1316,7 +1336,7 @@ mod tests {
     fn share_codes_keep_the_old_field_numbers_and_carry_the_new_fields() {
         let f = code_fields();
         assert_eq!((f[0], f[12], f[13], f[60]), (Field::Star, Field::InFour, Field::BoatGrade(0), Field::WinProb(5)), "今までの項目の番号は変えない");
-        assert_eq!(f.len(), 61 + NEW_FIELDS.len() + late_fields().len() + PICK_FIELDS.len() + EV_FIELDS.len() + 16 + 12);
+        assert_eq!(f.len(), 61 + NEW_FIELDS.len() + late_fields().len() + PICK_FIELDS.len() + EV_FIELDS.len() + 16 + 12 + 1);
         assert_eq!(&f[61..61 + NEW_FIELDS.len()], &NEW_FIELDS);
         let late_at = 61 + NEW_FIELDS.len();
         assert_eq!(&f[late_at..late_at + late_fields().len()], &late_fields()[..], "直前情報の項目は、そのあとに続ける");
@@ -1352,6 +1372,31 @@ mod tests {
             x.next_field(1);
         }
         assert_eq!(x.field, Field::Star);
+    }
+
+    /// A 級の人数: 「1 以上」で、6 艇とも B 級のレースを外せる。
+    #[test]
+    fn the_number_of_a_class_racers_is_a_condition() {
+        let perms = crate::model::perms();
+        let mut r = race(); // A1 B1 A2 B1 B2 B1
+        let count = |r: &Race| RaceView { race: r, pred: None, grade: "G1", perms: &perms, late: None }.value(Field::ACount);
+        assert_eq!(count(&r), Some(2.0));
+        let c = Cond::new(Field::ACount);
+        assert_eq!((c.op, c.value), (Op::Ge, 1.0));
+        let hit = |r: &Race, c: &Cond| RaceView { race: r, pred: None, grade: "G1", perms: &perms, late: None }.matches_cond(c);
+        assert!(hit(&r, &c));
+        for b in r.boats.iter_mut().flatten() {
+            b.grade = "B1".into();
+        }
+        assert!(count(&r) == Some(0.0) && !hit(&r, &c) && hit(&r, &Cond { op: Op::Eq, value: 0.0, ..c.clone() }));
+        r.boats[3] = None;
+        assert!(count(&r).is_none() && !hit(&r, &c), "艇の情報がないレース");
+        let m = Macro { conds: vec![c], ..Macro::default() };
+        assert!(!m.uses_late());
+        assert_eq!(from_share_code(&share_code(&m)).unwrap().conds, m.conds);
+        let ui = all_fields();
+        assert_eq!(ui[ui.iter().position(|f| *f == Field::ACount).unwrap() + 1], Field::BoatGrade(0));
+        assert_eq!(field_name(Field::ACount), "A級の人数(0 は全員B級)");
     }
 
     /// 差と平均は、画面に出る整数の「3着内%」から計算した値と同じになる。
