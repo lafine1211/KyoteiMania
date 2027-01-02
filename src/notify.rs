@@ -689,7 +689,7 @@ pub fn jst_label(epoch: i64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let _ = (era, yoe);
-    format!("{:02}/{:02} {:02}:{:02}", m, d, sod / 3600, sod / 60 % 60)
+    format!("{}/{} {:02}:{:02}", m, d, sod / 3600, sod / 60 % 60)
 }
 
 /// 送れなかった通知を知らせる文。
@@ -1199,6 +1199,6 @@ mod tests {
         // 2026-12-20 15:30 JST = 06:30 UTC
         assert_eq!(jst_label(1_797_748_200), "12/20 15:30");
         // 日付をまたぐ: 2026-12-31 23:30 UTC = 2027-01-01 08:30 JST
-        assert_eq!(jst_label(1_798_759_800), "01/01 08:30");
+        assert_eq!(jst_label(1_798_759_800), "1/1 08:30");
     }
 }

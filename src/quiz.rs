@@ -868,7 +868,7 @@ fn fit(t: &Text, s: &str, size: f32, w: f32) -> String {
 }
 
 fn draw_result(fb: &mut Fb, t: &Text, g: &Quiz, q: &Question) {
-    let day = format!("{}/{}({}) {} {}R {}", q.ymd[4..6].trim_start_matches('0'), q.ymd[6..].trim_start_matches('0'), crate::weekday(&q.ymd), crate::venue_name(q.venue), q.rno, q.title);
+    let day = format!("{}({}) {} {}R {}", crate::month_day(&q.ymd), crate::weekday(&q.ymd), crate::venue_name(q.venue), q.rno, q.title);
     t.draw(fb, 4.0, 17.0, &fit(t, &day, 12.0, 312.0), 12.0, FOOT);
     for (i, &j) in q.combo.iter().enumerate() {
         let x = 4 + i as i32 * 78;

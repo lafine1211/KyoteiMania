@@ -449,6 +449,11 @@ fn table_for<'a>(ymd: &str, tables: &'a Tables, past: &'a mut Option<data::Table
     }
 }
 
+/// 画面に出す月日(YYYYMMDD → 「1/2」)。どの画面でも 0 は付けない。
+fn month_day(ymd: &str) -> String {
+    format!("{}/{}", ymd[4..6].trim_start_matches('0'), ymd[6..8].trim_start_matches('0'))
+}
+
 /// Day of the week of YYYYMMDD in Japanese (日 to 土), by Sakamoto's method.
 fn weekday(ymd: &str) -> &'static str {
     const T: [i64; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
@@ -1003,7 +1008,7 @@ fn loader(store: Arc<Mutex<Store>>, refresh: Arc<AtomicBool>) {
                     None => {
                         // 置いてあるものを読むだけなら通信しないので、取得中と出すのは、取りに行くときだけ
                         if ymd == today || Some(&ymd) == past_view.as_ref() {
-                            store.lock().unwrap().message = format!("{}/{} の番組表を取得中", &ymd[4..6], &ymd[6..]);
+                            store.lock().unwrap().message = format!("{} の番組表を取得中", month_day(&ymd));
                         }
                         let b = data::fetch(&data::program_url(&ymd))?;
                         data::unlzh(&b)?; // 保存の前に確かめる
@@ -1445,7 +1450,7 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
         1 => "明日 ",
         _ => "",
     };
-    let dlabel = format!("{}{}/{}({})", dname, ymd[4..6].trim_start_matches('0'), &ymd[6..], weekday(&ymd));
+    let dlabel = format!("{}{}({})", dname, month_day(&ymd), weekday(&ymd));
     if app.screen == Screen::Help {
         draw_help(fb, t, app, pr);
         return;
@@ -1514,7 +1519,7 @@ fn draw(fb: &mut Fb, t: &Text, app: &mut App, store: &Store, pr: &Params, perms:
         } else if app.day_ofs == 1 {
             "明日の番組表はまだ出ていません".to_string()
         } else if app.day_ofs < 0 {
-            format!("{}/{} の番組表を取得中", ymd[4..6].trim_start_matches('0'), &ymd[6..])
+            format!("{} の番組表を取得中", month_day(&ymd))
         } else {
             "番組表を待っています".to_string()
         };
@@ -5047,6 +5052,8 @@ mod day_tests {
     #[test]
     fn weekdays() {
         assert_eq!(weekday("20261215"), "火");
+        // 月日は、どの画面でも 0 を付けない
+        assert_eq!((month_day("20270102"), month_day("20271010"), month_day("20261231")), ("1/2".into(), "10/10".into(), "12/31".into()));
         assert_eq!(weekday("20240229"), "木");
         assert_eq!(weekday("20000101"), "土");
         let _ = weekday("20261399"); // 不正な月でも panic しない
